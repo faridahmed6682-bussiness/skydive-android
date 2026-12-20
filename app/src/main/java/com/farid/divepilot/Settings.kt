@@ -219,7 +219,7 @@ class Settings(context: Context) {
     var githubRepo: String
         get() = prefs.getString("githubRepo", "") ?: ""
         set(v) = prefs.edit().putString("githubRepo", v.trim()).apply()
-    fun saveGithubToken(t: String) = saveEncrypted("githubTokenEnc", t)
+    fun saveGithubToken(t: String) { saveEncrypted("githubTokenEnc", t) }
     fun githubToken(): String = readEncrypted("githubTokenEnc")
     fun hasGithubToken(): Boolean = githubToken().isNotBlank()
     var showBubble: Boolean
@@ -238,8 +238,8 @@ class Settings(context: Context) {
         get() = prefs.getString("omniParserUrl", "") ?: ""
         set(v) = prefs.edit().putString("omniParserUrl", v.trim()).apply()
     var debugOverlay: Boolean
-        get() = prefs.getBoolean("debugOverlay", false)
-        set(v) = prefs.edit().putBoolean("debugOverlay", v).apply()
+        get() = prefs.getBoolean("debugOverlayV2", false)
+        set(v) = prefs.edit().putBoolean("debugOverlayV2", v).apply()
     var ocrFallbackEnabled: Boolean
         get() = prefs.getBoolean("ocrFallbackEnabled", true)
         set(v) = prefs.edit().putBoolean("ocrFallbackEnabled", v).apply()
@@ -258,25 +258,27 @@ class Settings(context: Context) {
     var groundingModel: String
         get() = prefs.getString("groundingModel", "UI-TARS-1.5-7B") ?: "UI-TARS-1.5-7B"
         set(v) = prefs.edit().putString("groundingModel", v.trim()).apply()
-    fun saveGroundingKey(key: String) = saveEncrypted("groundingKeyEnc", key)
+    fun saveGroundingKey(key: String) { saveEncrypted("groundingKeyEnc", key) }
     fun groundingKey(): String = readEncrypted("groundingKeyEnc").ifBlank { apiKey() }
     fun hasGroundingKey(): Boolean = readEncrypted("groundingKeyEnc").isNotBlank()
 
-    fun saveApiKey(key: String) = saveEncrypted("apiKeyEnc", key)
-    fun saveGeminiKey(key: String) = saveEncrypted("geminiKeyEnc", key)
-    fun saveGroqKey(key: String) = saveEncrypted("groqKeyEnc", key)
-    fun saveOpenRouterKey(key: String) = saveEncrypted("openRouterKeyEnc", key)
-    private fun saveEncrypted(pref: String, key: String) {
-        if (key.isBlank()) { prefs.edit().remove(pref).apply(); return }
-        try {
+    fun saveApiKey(key: String) { saveEncrypted("apiKeyEnc", key) }
+    fun saveGeminiKey(key: String) { saveEncrypted("geminiKeyEnc", key) }
+    fun saveGroqKey(key: String) { saveEncrypted("groqKeyEnc", key) }
+    fun saveOpenRouterKey(key: String) { saveEncrypted("openRouterKeyEnc", key) }
+    private fun saveEncrypted(pref: String, key: String): Boolean {
+        if (key.isBlank()) { prefs.edit().remove(pref).apply(); return true }
+        return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, secretKey())
             val ct = cipher.doFinal(key.trim().toByteArray(Charsets.UTF_8))
             val blob = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
                 Base64.encodeToString(ct, Base64.NO_WRAP)
             prefs.edit().putString(pref, blob).apply()
+            true
         } catch (e: Exception) {
             android.util.Log.w("DivePilot", "Keystore encryption failed for $pref", e)
+            false
         }
     }
 
@@ -343,8 +345,9 @@ class Settings(context: Context) {
         for ((provider, keys) in parsed.byProvider) {
             if (keys.isEmpty()) continue
             val merged = (keyPool(provider) + keys).distinct()
-            saveEncrypted("pool_${provider}Enc", merged.joinToString("\n"))
-            counts[provider] = keys.size
+            if (saveEncrypted("pool_${provider}Enc", merged.joinToString("\n"))) {
+                counts[provider] = keys.size
+            }
         }
         return counts
     }

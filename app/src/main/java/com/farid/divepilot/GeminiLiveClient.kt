@@ -29,6 +29,26 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Pure helpers (unit-testable; no org.json). */
 object LiveProtocol {
     const val DEFAULT_MODEL = "gemini-4-live"
+    val SUPPORTED_MODELS = listOf(
+        "gemini-3.8-live",
+        "gemini-4-live",
+        "gemini-live-1"
+    )
+
+    fun modelCandidates(requested: String): List<String> {
+        val clean = requested.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
+        return (listOf(clean) + SUPPORTED_MODELS).distinct()
+    }
+
+    fun wsUrl(apiKey: String): String {
+        val encoded = java.net.URLEncoder.encode(apiKey.trim(), "UTF-8")
+        return "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encoded"
+    }
+
+    fun sanitizeReason(reason: String, apiKey: String): String {
+        val safe = if (apiKey.isNotBlank()) reason.replace(apiKey, "***") else reason
+        return safe.replace(Regex("key=[A-Za-z0-9_.\\-%]+"), "key=***").take(140)
+    }
 
     fun esc(s: String): String = buildString {
         for (c in s) when (c) {
@@ -38,7 +58,7 @@ object LiveProtocol {
         }
     }
 
-    fun setupJson(model: String, resumptionHandle: String = ""): String {
+    fun setupJson(model: String, resumptionHandle: String = "", minimal: Boolean = false): String {
         val m = model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
         val instruction = "তুমি DivePilot-এর কণ্ঠ। সবসময় বাংলায় ছোট করে কথা বলো। " +
             "ব্যবহারকারী ফোনে কোনো কাজ করতে বললে run_phone_task টুলে পুরো কাজটা বাংলায় পাঠাও, নিজে screen চালানোর ভান করো না। " +
@@ -49,7 +69,14 @@ object LiveProtocol {
             "DivePilot status বার্তা তথ্য মাত্র, সেটা থেকে নতুন টুল ডাকবে না।"
         val resumption = if (resumptionHandle.isBlank()) "{}"
             else """{"handle":"${esc(resumptionHandle)}"}"""
-        return """{"setup":{"model":"models/${esc(m)}","generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"languageCode":"bn-BD","voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Aoede"}}}},"systemInstruction":{"parts":[{"text":"${esc(instruction)}"}]},"inputAudioTranscription":{},"outputAudioTranscription":{},"sessionResumption":$resumption,"contextWindowCompression":{"slidingWindow":{}},"tools":[{"functionDeclarations":[{"name":"run_phone_task","description":"Run a task on the user phone screen via the DivePilot agent loop.","behavior":"NON_BLOCKING","parameters":{"type":"OBJECT","properties":{"goal":{"type":"STRING","description":"Complete task in Bengali"}},"required":["goal"]}},{"name":"stop_phone_task","description":"Stop the phone task currently running.","behavior":"NON_BLOCKING","parameters":{"type":"OBJECT","properties":{}}},{"name":"training_scan","description":"Start or stop background training scan that learns app element locations.","behavior":"NON_BLOCKING","parameters":{"type":"OBJECT","properties":{"start":{"type":"BOOLEAN"}},"required":["start"]}}]}]}}"""
+        val speechConfig = if (minimal) {
+            """"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Aoede"}}}"""
+        } else {
+            """"speechConfig":{"languageCode":"bn-BD","voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Aoede"}}}"""
+        }
+        val behaviorField = if (minimal) "" else """"behavior":"NON_BLOCKING","""
+        val extraConfig = if (minimal) "" else """"sessionResumption":$resumption,"contextWindowCompression":{"slidingWindow":{}},"""
+        return """{"setup":{"model":"models/${esc(m)}","generationConfig":{"responseModalities":["AUDIO"],$speechConfig},"systemInstruction":{"parts":[{"text":"${esc(instruction)}"}]},"inputAudioTranscription":{},"outputAudioTranscription":{},$extraConfig"tools":[{"functionDeclarations":[{"name":"run_phone_task","description":"Run a task on the user phone screen via the DivePilot agent loop.",$behaviorField"parameters":{"type":"OBJECT","properties":{"goal":{"type":"STRING","description":"Complete task in Bengali"}},"required":["goal"]}},{"name":"stop_phone_task","description":"Stop the phone task currently running.",$behaviorField"parameters":{"type":"OBJECT","properties":{}}},{"name":"training_scan","description":"Start or stop background training scan that learns app element locations.",$behaviorField"parameters":{"type":"OBJECT","properties":{"start":{"type":"BOOLEAN"}},"required":["start"]}}]}]}}"""
     }
 
     fun audioJson(pcm: ByteArray, length: Int): String {
@@ -94,6 +121,12 @@ object LiveProtocol {
         return code == 401 || code == 403 || code == 404 || code == 1007 || "not found" in r
     }
 
+    /** True when falling back to the next Live model (e.g. gemini-3.8-live) can recover. */
+    fun isModelFallbackClose(code: Int, reason: String): Boolean {
+        val r = reason.lowercase()
+        return code == 404 || code == 1007 || "not found" in r || "unsupported" in r || "model" in r && "not" in r
+    }
+
     /** True when switching to another Gemini API key from the pool can recover the Live session. */
     fun isKeyRotatableClose(code: Int, reason: String): Boolean {
         val r = reason.lowercase()
@@ -103,10 +136,10 @@ object LiveProtocol {
 }
 
 /**
- * Full Gemini Live conversation (gemini-4-live default, permanent voice mode):
+ * Full Gemini Live conversation (gemini-4-live default, gemini-3.8-live / gemini-live-1 fallback):
  * mic 16kHz PCM up, 24kHz spoken audio down, native VAD + barge-in,
  * session resumption/reconnect, multi-key Gemini pool rotation,
- * tool calls into the existing AgentEngine.
+ * automatic model & minimal-setup fallback, tool calls into AgentEngine.
  * Approval gate/STOP/OTP protections live in the engine and cannot be
  * bypassed from here — there is deliberately no approve tool.
  */
@@ -119,7 +152,7 @@ class GeminiLiveClient(
     @Volatile var onTraining: (Boolean) -> String = { "training unavailable" }
 ) {
     private val http = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -131,11 +164,15 @@ class GeminiLiveClient(
     @Volatile private var userWantsStop = false
     @Volatile private var muted = false
     @Volatile private var pausedByFocus = false
+    @Volatile private var loggedFirstAudio = false
     @Volatile private var apiKey = ""
     @Volatile private var keyPool: List<String> = emptyList()
     @Volatile private var keyIndex = 0
     private val keyCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var modelQueue: List<String> = LiveProtocol.SUPPORTED_MODELS
+    @Volatile private var modelIndex = 0
     @Volatile private var model = LiveProtocol.DEFAULT_MODEL
+    @Volatile private var minimalSetup = false
     @Volatile private var resumptionHandle = ""
     @Volatile private var reconnectAttempts = 0
     private val cancelledCallIds = HashSet<String>()
@@ -185,40 +222,56 @@ class GeminiLiveClient(
         keyPool = cleanKeys
         keyIndex = pickNextHealthyKeyIndex(excludeIndex = -1).let { if (it >= 0) it else 0 }
         apiKey = keyPool[keyIndex]
-        model = requestedModel.trim().ifBlank { LiveProtocol.DEFAULT_MODEL }
+        modelQueue = LiveProtocol.modelCandidates(requestedModel)
+        modelIndex = 0
+        model = modelQueue.first()
+        minimalSetup = false
         userWantsStop = false; muted = false; pausedByFocus = false
-        resumptionHandle = ""; reconnectAttempts = 0; everEstablished = false
+        resumptionHandle = ""; reconnectAttempts = 0; everEstablished = false; loggedFirstAudio = false
         connect()
     }
 
     private fun connect() {
         val gen = generation.incrementAndGet()
         setupDone = false
+        val closedHandled = AtomicBoolean(false)
         val keyLabel = if (keyPool.size > 1) " [key #${keyIndex + 1}/${keyPool.size}]" else ""
-        log("🎙️ Gemini Live ($model)$keyLabel connect হচ্ছে…")
+        val modeLabel = if (minimalSetup) " (compat)" else ""
+        log("🎙️ Gemini Live ($model$modeLabel)$keyLabel connect হচ্ছে…")
         val request = Request.Builder()
-            .url("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
-            .header("x-goog-api-key", apiKey)
+            .url(LiveProtocol.wsUrl(apiKey))
             .build()
         ws = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (gen == generation.get()) webSocket.send(LiveProtocol.setupJson(model, resumptionHandle))
+                if (gen == generation.get()) {
+                    webSocket.send(LiveProtocol.setupJson(model, resumptionHandle, minimal = minimalSetup))
+                }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (gen == generation.get()) handle(text, gen)
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                if (gen == generation.get()) handleClose(code, reason)
+                if (gen == generation.get() && closedHandled.compareAndSet(false, true)) {
+                    handleClose(code, reason)
+                }
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (gen == generation.get() && closedHandled.compareAndSet(false, true)) {
+                    handleClose(code, reason)
+                }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (gen == generation.get()) handleClose(response?.code ?: 0, t.message ?: "network error")
+                if (gen == generation.get() && closedHandled.compareAndSet(false, true)) {
+                    handleClose(response?.code ?: 0, t.message ?: "network error")
+                }
             }
         })
     }
 
-    private fun handleClose(code: Int, reason: String) {
+    private fun handleClose(code: Int, rawReason: String) {
         if (!active.get() || userWantsStop) return
+        val reason = LiveProtocol.sanitizeReason(rawReason, apiKey)
         stopAudio()
 
         // Rotate across the Gemini key pool on auth/quota errors (429/401/403).
@@ -232,43 +285,83 @@ class GeminiLiveClient(
                 apiKey = keyPool[nextIdx]
                 resumptionHandle = "" // resumption handle belongs to the previous key/project
                 everEstablished = false
+                minimalSetup = false
+                modelIndex = 0
+                model = modelQueue.first()
                 reconnectAttempts = 0
                 val scheduledGen = generation.get()
                 log("🔀 Live key #${oldIdx + 1} ব্যর্থ ($code) — key #${nextIdx + 1}/${keyPool.size}-এ যাচ্ছি…")
                 Thread {
-                    try { Thread.sleep(1000L) } catch (_: InterruptedException) { return@Thread }
+                    try { Thread.sleep(700L) } catch (_: InterruptedException) { return@Thread }
                     if (scheduledGen == generation.get() && active.get() && !userWantsStop) connect()
                 }.apply { isDaemon = true; start() }
                 return
             }
-            active.set(false); setupDone = false
-            log("❌ সব Gemini Live key (${keyPool.size}টা) সীমাবদ্ধ/ব্যর্থ — fallback voice ব্যবহার হবে")
-            onState(false, "সব Gemini key ব্যর্থ — fallback voice")
+            failToFallback("সব Gemini Live key (${keyPool.size}টা) সীমাবদ্ধ/ব্যর্থ", "সব Gemini key ব্যর্থ — fallback voice")
             return
         }
 
-        // Model/schema mismatch won't be fixed by changing keys.
+        // Before setup completes, retry 1007 once with minimal compatible setup JSON.
+        if (!everEstablished && code == 1007 && !minimalSetup) {
+            minimalSetup = true
+            val scheduledGen = generation.get()
+            log("⚠️ $model setup গ্রহণ করেনি (1007) — compat mode-এ আবার চেষ্টা করছি…")
+            Thread {
+                try { Thread.sleep(300L) } catch (_: InterruptedException) { return@Thread }
+                if (scheduledGen == generation.get() && active.get() && !userWantsStop) connect()
+            }.apply { isDaemon = true; start() }
+            return
+        }
+
+        // Fallback to the next Live model (e.g. gemini-4-live -> gemini-3.8-live -> gemini-live-1).
+        if (!everEstablished && LiveProtocol.isModelFallbackClose(code, reason) && modelIndex + 1 < modelQueue.size) {
+            val prevModel = model
+            modelIndex++
+            model = modelQueue[modelIndex]
+            minimalSetup = false
+            resumptionHandle = ""
+            reconnectAttempts = 0
+            val scheduledGen = generation.get()
+            log("🔀 $prevModel কাজ করেনি ($code) — $model দিয়ে চেষ্টা করছি…")
+            Thread {
+                try { Thread.sleep(400L) } catch (_: InterruptedException) { return@Thread }
+                if (scheduledGen == generation.get() && active.get() && !userWantsStop) connect()
+            }.apply { isDaemon = true; start() }
+            return
+        }
+
+        // Model/schema mismatch won't be fixed by retrying same model/key.
         val wasEstablished = everEstablished
         if (!wasEstablished && LiveProtocol.isFatalClose(code, reason)) {
-            active.set(false); setupDone = false
-            log("❌ ${LiveProtocol.classifyClose(code, reason)} — fallback voice (recognizer/TTS) ব্যবহার হবে")
-            onState(false, "Live ব্যর্থ — fallback voice")
+            failToFallback(LiveProtocol.classifyClose(code, reason), "Live ব্যর্থ — fallback voice")
             return
         }
         if (wasEstablished || reconnectAttempts < 2) {
             val scheduledGen = generation.get()
             reconnectAttempts++
             val waitMs = LiveProtocol.reconnectDelayMs(reconnectAttempts)
-            log("🔄 Live reconnect চেষ্টা $reconnectAttempts (${waitMs / 1000}s পরে)…")
+            log("🔄 Live reconnect চেষ্টা $reconnectAttempts (${waitMs / 1000}s পরে)… [$code ${reason.take(40)}]")
             Thread {
                 try { Thread.sleep(waitMs) } catch (_: InterruptedException) { return@Thread }
                 if (scheduledGen == generation.get() && active.get() && !userWantsStop) connect()
             }.apply { isDaemon = true; start() }
             return
         }
-        active.set(false); setupDone = false
-        log("❌ ${LiveProtocol.classifyClose(code, reason)} — fallback voice (recognizer/TTS) ব্যবহার হবে")
-        onState(false, "Live ব্যর্থ — fallback voice")
+        failToFallback(LiveProtocol.classifyClose(code, reason), "Live ব্যর্থ — fallback voice")
+    }
+
+    private fun failToFallback(logDetail: String, stateLabel: String) {
+        userWantsStop = true
+        generation.incrementAndGet()
+        active.set(false)
+        setupDone = false
+        everEstablished = false
+        resumptionHandle = ""
+        stopAudio()
+        try { ws?.close(1000, "fallback") } catch (_: Exception) {}
+        ws = null
+        log("❌ $logDetail — fallback voice (recognizer/TTS) ব্যবহার হবে")
+        onState(false, stateLabel)
     }
 
     fun stop() {
@@ -371,6 +464,10 @@ class GeminiLiveClient(
             val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
             val data = inline.optString("data")
             if (data.isNotBlank()) {
+                if (!loggedFirstAudio) {
+                    loggedFirstAudio = true
+                    log("🔊 Live voice উত্তর আসছে ($model)…")
+                }
                 val pcm = Base64.decode(data, Base64.DEFAULT)
                 if (!playQueue.offer(playGeneration.get() to pcm)) {
                     playQueue.poll(); playQueue.offer(playGeneration.get() to pcm)
@@ -379,9 +476,7 @@ class GeminiLiveClient(
         }
     }
 
-    private fun assistantUsage(): Int =
-        if (Build.VERSION.SDK_INT >= 26) AudioAttributes.USAGE_ASSISTANT
-        else AudioAttributes.USAGE_MEDIA
+    private fun assistantUsage(): Int = AudioAttributes.USAGE_MEDIA
 
     private fun requestAudioFocus() {
         try {
@@ -435,6 +530,24 @@ class GeminiLiveClient(
         audioFocus = null
     }
 
+    private fun openRecorder(minIn: Int, source: Int): AudioRecord? {
+        val rec = try {
+            AudioRecord(
+                source, 16000,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minIn * 2
+            )
+        } catch (_: SecurityException) {
+            return null
+        } catch (_: Exception) {
+            return null
+        }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            try { rec.release() } catch (_: Exception) {}
+            return null
+        }
+        return rec
+    }
+
     private fun startAudio(gen: Int) {
         stopAudio()
         requestAudioFocus()
@@ -458,8 +571,8 @@ class GeminiLiveClient(
                 .build()
                 .also { it.play() }
         } catch (_: Exception) {
-            log("❌ Speaker/AudioTrack চালু হয়নি — fallback voice ব্যবহার হবে")
-            stop(); return
+            failToFallback("Speaker/AudioTrack চালু হয়নি", "Live ব্যর্থ — fallback voice")
+            return
         }
         track = t
         playThread = Thread {
@@ -474,43 +587,56 @@ class GeminiLiveClient(
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            log("❌ Mic অনুমতি নেই — Setup থেকে Mic চালু করুন, fallback voice ব্যবহার হবে")
-            stop(); return
+            failToFallback("Mic অনুমতি নেই — Setup থেকে Mic চালু করুন", "Live ব্যর্থ — fallback voice")
+            return
         }
         val minIn = AudioRecord.getMinBufferSize(
             16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
-        val rec = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minIn * 2
-            )
-        } catch (_: SecurityException) {
-            null
-        } catch (_: Exception) { null }
-        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+        var usedSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        var rec = openRecorder(minIn, usedSource)
+        if (rec == null) {
+            usedSource = MediaRecorder.AudioSource.MIC
+            rec = openRecorder(minIn, usedSource)
+        }
+        if (rec == null) {
+            failToFallback("Mic চালু হয়নি — Mic অনুমতি দেখুন", "Live ব্যর্থ — fallback voice")
+            return
+        }
+        var started = try {
+            rec.startRecording()
+            rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+        } catch (_: Exception) { false }
+        if (!started && usedSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+            try { rec.release() } catch (_: Exception) {}
+            usedSource = MediaRecorder.AudioSource.MIC
+            rec = openRecorder(minIn, usedSource)
+            started = if (rec != null) {
+                try {
+                    rec.startRecording()
+                    rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                } catch (_: Exception) { false }
+            } else false
+        }
+        if (!started || rec == null) {
             try { rec?.release() } catch (_: Exception) {}
-            log("❌ Mic চালু হয়নি — Mic অনুমতি দেখুন, fallback voice ব্যবহার হবে")
-            stop(); return
+            failToFallback("Mic রেকর্ড শুরু করা যায়নি (অন্য app ব্যবহার করছে হতে পারে)", "Live ব্যর্থ — fallback voice")
+            return
         }
         recorder = rec
-        if (AcousticEchoCanceler.isAvailable()) {
+        if (usedSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION && AcousticEchoCanceler.isAvailable()) {
             try {
                 aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
             } catch (_: Exception) {}
         }
-        val started = try {
-            rec.startRecording()
-            rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
-        } catch (_: Exception) { false }
-        if (!started) {
-            log("❌ Mic রেকর্ড শুরু করা যায়নি (অন্য app ব্যবহার করছে হতে পারে)")
-            stop(); return
+        if (usedSource == MediaRecorder.AudioSource.MIC) {
+            log("🎙️ Mic fallback mode-এ শুনছে")
         }
+        val activeRec = rec
         Thread {
             val buf = ByteArray(3200) // 100ms @16kHz PCM16
             while (gen == generation.get() && active.get() && setupDone) {
-                val n = try { rec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
+                val n = try { activeRec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
                 if (n > 0) {
                     if (!muted && !pausedByFocus) {
                         val sent = ws?.send(LiveProtocol.audioJson(buf, n)) ?: false
@@ -524,8 +650,7 @@ class GeminiLiveClient(
                     }
                 } else if (n < 0) {
                     if (gen == generation.get() && active.get()) {
-                        log("❌ Mic পড়া বন্ধ হয়ে গেছে — Live বন্ধ, fallback voice")
-                        stop()
+                        failToFallback("Mic পড়া বন্ধ হয়ে গেছে", "Live ব্যর্থ — fallback voice")
                     }
                     break
                 }

@@ -38,6 +38,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
@@ -140,6 +141,65 @@ fun ModelsTab(
             onTestAllLanes = actions.onTestAllLanes,
             fieldColors = fieldColors
         )
+
+        // Gemini Live Voice Model quick selector
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, CockpitBorder),
+            shape = RoundedCornerShape(20.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "ভয়েস Live মডেল",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = PilotCyan
+                    )
+                    Text(
+                        if (state.liveActive) "চালু" else "অটো ফলব্যাক সহ",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.liveActive) PilotEmerald else PilotMuted
+                    )
+                }
+                Text(
+                    "একটা কাজ না করলে অন্য Live মডেলে (gemini-3.8-live ↔ gemini-4-live ↔ gemini-live-1) নিজে থেকে সুইচ করবে।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+                val activeLive = state.liveModel.trim().removePrefix("models/")
+                    .ifBlank { com.farid.divepilot.LiveProtocol.DEFAULT_MODEL }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    com.farid.divepilot.LiveProtocol.SUPPORTED_MODELS.forEach { m ->
+                        val selected = activeLive == m
+                        FilterChip(
+                            selected = selected,
+                            onClick = { actions.onSelectLiveModel(m) },
+                            label = {
+                                Text(
+                                    text = m.removePrefix("gemini-"),
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("live_model_chip_$m")
+                        )
+                    }
+                }
+            }
+        }
 
         SectionLabel("অ্যাডভান্সড সেটিংস (ঐচ্ছিক)")
 

@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
     @Volatile private var liveActive = false
     @Volatile private var liveFailedOnce = false
     @Volatile private var pendingCaptureAfterNotif = false
+    @Volatile private var pendingVoiceAfterMic = false
     @Volatile private var isActivityResumed = false
     @Volatile private var lastCursorHintMs = 0L
 
@@ -138,11 +139,18 @@ class MainActivity : ComponentActivity() {
             }
             runOnUiThread {
                 if (isDestroyed || isFinishing) return@runOnUiThread
+                val wasFailedFallback = !active && label.contains("fallback voice")
                 if (active) liveFailedOnce = false
                 else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
                 liveActive = active
                 updateState { it.copy(liveActive = active, liveStatusLabel = label) }
                 refreshAllState()
+                if (wasFailedFallback && isActivityResumed &&
+                    checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                    !engine.isRunning()
+                ) {
+                    startRecognizer()
+                }
             }
         }
         liveClient.onGoal = { goal ->
@@ -389,10 +397,24 @@ class MainActivity : ComponentActivity() {
             appendLog("ℹ️ ${preset.note}")
             refreshAllState()
         },
+        onSelectLiveModel = { chosen ->
+            val clean = chosen.trim().removePrefix("models/").ifBlank { LiveProtocol.DEFAULT_MODEL }
+            settings.liveModel = clean
+            liveFailedOnce = false
+            live?.resetKeyCooldowns()
+            appendLog("🎙️ Live মডেল নির্বাচিত: $clean")
+            if (liveActive || live?.isActive() == true) {
+                live?.stop()
+                window.decorView.postDelayed({ if (!isFinishing && !isDestroyed) startLive() }, 250)
+            }
+            refreshAllState()
+        },
         onSaveModels = { baseUrl, model, mainKey, geminiKey, groqKey, openRouterKey, liveModel ->
             settings.baseUrl = baseUrl
             settings.model = model
             settings.liveModel = liveModel
+            liveFailedOnce = false
+            live?.resetKeyCooldowns()
             try {
                 if (mainKey.isNotBlank()) settings.saveApiKey(mainKey)
                 if (geminiKey.isNotBlank()) settings.saveGeminiKey(geminiKey)
@@ -421,6 +443,7 @@ class MainActivity : ComponentActivity() {
                     else {
                         ModelClient.resetCooldowns()
                         live?.resetKeyCooldowns()
+                        liveFailedOnce = false
                         val liveHint = if (counts.containsKey("gemini")) " (Gemini Live-ও চালু!)" else ""
                         appendLog("✅ Import: " + counts.entries.joinToString { "${it.key} ${it.value}টা" } + liveHint)
                     }
@@ -685,8 +708,9 @@ class MainActivity : ComponentActivity() {
 
     private fun startLive() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingVoiceAfterMic = true
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
-            toast("Mic অনুমতি দিন, তারপর আবার Live চালু করুন"); return
+            toast("Mic অনুমতি দিন — সাথে সাথেই ভয়েস চালু হবে"); return
         }
         if (!settings.hasGeminiKey()) {
             toast("Model ট্যাবে Gemini API key বসান — Live-এর জন্য লাগবে")
@@ -826,6 +850,12 @@ class MainActivity : ComponentActivity() {
         if (requestCode == REQ_NOTIF && pendingCaptureAfterNotif) {
             pendingCaptureAfterNotif = false
             window.decorView.postDelayed({ launchCaptureIntent() }, 180)
+        }
+        if (requestCode == REQ_MIC && pendingVoiceAfterMic) {
+            pendingVoiceAfterMic = false
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                window.decorView.postDelayed({ startListening() }, 180)
+            }
         }
         refreshAllState()
     }

@@ -64,7 +64,13 @@ class OverlayController(private val context: Context) {
         if (!focusable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         return WindowManager.LayoutParams(
             w, h, type, flags, PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            if (Build.VERSION.SDK_INT >= 30) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
     }
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
@@ -170,8 +176,8 @@ class OverlayController(private val context: Context) {
             cursorBar?.visibility = View.INVISIBLE
             latch.countDown()
         }
-        try { latch.await(120, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
-        try { Thread.sleep(36) } catch (_: InterruptedException) {}
+        try { latch.await(80, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        try { Thread.sleep(24) } catch (_: InterruptedException) {}
     }
 
     /** Restore floating chrome hidden by [prepareForCapture]. */
@@ -301,7 +307,7 @@ class OverlayController(private val context: Context) {
             val startY = if (pointerY >= 0) pointerY else py
             pointerAnimator?.cancel()
             pointerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 520
+                duration = 220
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
                     // ease-out cubic for a natural mouse glide
@@ -807,16 +813,37 @@ class OverlayController(private val context: Context) {
             invalidate()
         }
 
+        private val winLoc = IntArray(2)
+
+        private fun realScreenBounds(): Pair<Float, Float> {
+            val wm = context.getSystemService(WindowManager::class.java)
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val b = wm.maximumWindowMetrics.bounds
+                    return b.width().coerceAtLeast(1).toFloat() to b.height().coerceAtLeast(1).toFloat()
+                } else {
+                    val metrics = android.util.DisplayMetrics()
+                    @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+                    return metrics.widthPixels.coerceAtLeast(1).toFloat() to metrics.heightPixels.coerceAtLeast(1).toFloat()
+                }
+            }
+            return width.coerceAtLeast(1).toFloat() to height.coerceAtLeast(1).toFloat()
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
+            val vw = width.toFloat()
+            val vh = height.toFloat()
+            if (vw <= 0f || vh <= 0f) return
+            val (sw, sh) = realScreenBounds()
+            getLocationOnScreen(winLoc)
+            val ox = winLoc[0].toFloat()
+            val oy = winLoc[1].toFloat()
             for (el in elements) {
-                val l = el.left * w / 1000f
-                val t = el.top * h / 1000f
-                val r = el.right * w / 1000f
-                val b = el.bottom * h / 1000f
+                val l = el.left * sw / 1000f - ox
+                val t = el.top * sh / 1000f - oy
+                val r = el.right * sw / 1000f - ox
+                val b = el.bottom * sh / 1000f - oy
                 if (r - l < 8f || b - t < 8f) continue
                 val paint = when {
                     el.id.startsWith("v") -> visualPaint
@@ -826,8 +853,8 @@ class OverlayController(private val context: Context) {
                 }
                 canvas.drawRect(l, t, r, b, paint)
                 val tw = tagText.measureText(el.id)
-                val bx = l.coerceIn(0f, (w - tw - 12f).coerceAtLeast(0f))
-                val by = t.coerceIn(0f, (h - 30f).coerceAtLeast(0f))
+                val bx = l.coerceIn(0f, (vw - tw - 12f).coerceAtLeast(0f))
+                val by = t.coerceIn(0f, (vh - 30f).coerceAtLeast(0f))
                 canvas.drawRoundRect(bx, by, bx + tw + 12f, by + 30f, 6f, 6f, tagBg)
                 canvas.drawText(el.id, bx + 6f, by + 22f, tagText)
             }

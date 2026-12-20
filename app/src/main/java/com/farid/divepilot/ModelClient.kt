@@ -116,6 +116,12 @@ object ModelClient {
         .callTimeout(18, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+    private val fastHttpClient = httpClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .build()
     private val testHttpClient = httpClient.newBuilder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
@@ -481,7 +487,11 @@ Rules:
         val body = JSONObject().apply {
             put("model", model)
             put("temperature", 0)
-            put("max_tokens", if (tokenSaver) 260 else 380)
+            put("max_tokens", when {
+                jpegBase64 == null && tokenSaver -> 160
+                tokenSaver -> 220
+                else -> 340
+            })
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system"); put("content", sys)
@@ -496,7 +506,8 @@ Rules:
             .post(body.toString().toRequestBody(jsonMediaType))
             .header("X-Title", "DivePilot")
         if (apiKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer $apiKey")
-        val call = httpClient.newCall(reqBuilder.build())
+        val client = if (jpegBase64 == null) fastHttpClient else httpClient
+        val call = client.newCall(reqBuilder.build())
         activeCall = call
         try {
             call.execute().use { resp ->

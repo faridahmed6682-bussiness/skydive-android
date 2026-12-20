@@ -117,6 +117,31 @@ class LiveAndFailoverTest {
         assertTrue(setup.contains("handle123"))
         assertTrue(setup.contains("bn-BD"))
     }
+    @Test fun liveModelCandidatesAndMinimalSetupAndWsAuth() {
+        assertTrue("gemini-3.8-live" in LiveProtocol.SUPPORTED_MODELS)
+        assertTrue("gemini-4-live" in LiveProtocol.SUPPORTED_MODELS)
+        assertTrue("gemini-live-1" in LiveProtocol.SUPPORTED_MODELS)
+
+        val from38 = LiveProtocol.modelCandidates("models/gemini-3.8-live")
+        assertEquals("gemini-3.8-live", from38.first())
+        assertEquals(from38.size, from38.distinct().size)
+        assertTrue("gemini-4-live" in from38)
+
+        val minimal = LiveProtocol.setupJson("gemini-3.8-live", minimal = true)
+        assertTrue(minimal.contains("\"model\":\"models/gemini-3.8-live\""))
+        assertFalse(minimal.contains("languageCode"))
+        assertFalse(minimal.contains("NON_BLOCKING"))
+        assertFalse(minimal.contains("contextWindowCompression"))
+        assertTrue(minimal.contains("run_phone_task"))
+
+        val url = LiveProtocol.wsUrl("AIza+Test/Key=")
+        assertTrue(url.contains("BidiGenerateContent?key=AIza%2BTest%2FKey%3D"))
+        val safe = LiveProtocol.sanitizeReason("failed key=AIzaSecret123 on socket", "AIzaSecret123")
+        assertFalse(safe.contains("AIzaSecret123"))
+
+        assertTrue(LiveProtocol.isModelFallbackClose(404, "not found"))
+        assertTrue(LiveProtocol.isModelFallbackClose(1007, "invalid"))
+    }
     @Test fun failoverCooldowns() {
         assertTrue(FailoverPolicy.cooldownMs(429) > FailoverPolicy.cooldownMs(500))
         assertTrue(FailoverPolicy.shouldFailover(429))

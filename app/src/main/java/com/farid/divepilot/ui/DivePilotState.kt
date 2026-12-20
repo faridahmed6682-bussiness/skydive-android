@@ -108,6 +108,7 @@ class DivePilotActions(
     val onRequestBattery: () -> Unit,
 
     val onSelectPreset: (Int) -> Unit,
+    val onSelectLiveModel: (String) -> Unit,
     val onSaveModels: (baseUrl: String, model: String, mainKey: String, geminiKey: String, groqKey: String, openRouterKey: String, liveModel: String) -> Unit,
     val onImportBulkKeys: (String) -> Unit,
     val onClearKeyPools: () -> Unit,

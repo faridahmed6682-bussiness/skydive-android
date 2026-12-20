@@ -200,7 +200,7 @@ class AgentEngine(
                 }
                 // Let animations settle briefly.
                 overlay.hideMarker(); overlay.hidePointer()
-                Thread.sleep(if (step == resumeStep) 180 else 80)
+                Thread.sleep(if (step == resumeStep) 100 else 35)
                 if (stopRequested) return
 
                 val beforePkg = PilotAccessibilityService.currentPackage
@@ -450,7 +450,7 @@ class AgentEngine(
                     action.action in setOf("tap", "long_press", "type")
                 ) {
                     overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
-                    if (needsGate) Thread.sleep(150) else Thread.sleep(80)
+                    if (needsGate) Thread.sleep(100)
                 }
                 if (needsGate) {
                     val approved = awaitApproval(action, targetText)
@@ -479,7 +479,7 @@ class AgentEngine(
                     val ey = if (action.action == "swipe") action.y2 * h / 1000
                         else if (action.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
                     overlay.animatePointer(sx, sy)
-                    Thread.sleep(140)
+                    Thread.sleep(70)
                     overlay.animatePointer(ex, ey)
                 }
                 val beforeText = elementsText
@@ -487,7 +487,7 @@ class AgentEngine(
                 val ok = res.ok
                 overlay.hideMarker()
                 if (ok && action.action in setOf("tap", "long_press")) {
-                    var finalChanged = waitForScreenChange(a11y, beforeText, 650L)
+                    var finalChanged = waitForScreenChange(a11y, beforeText, 500L)
                     if (!finalChanged && beforeText.isNotBlank()) {
                         if (!res.viaNodeClick) {
                             // Gesture may have been swallowed (overlay/app quirk):
@@ -600,7 +600,7 @@ class AgentEngine(
     private fun waitForScreenChange(a11y: PilotAccessibilityService, before: String, maxWaitMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (!stopRequested && System.currentTimeMillis() < deadline) {
-            Thread.sleep(100)
+            Thread.sleep(45)
             if (a11y.screenText() != before) return true
         }
         return false
@@ -609,7 +609,7 @@ class AgentEngine(
     private fun waitForPackageChange(beforePkg: String, maxWaitMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (!stopRequested && System.currentTimeMillis() < deadline) {
-            Thread.sleep(100)
+            Thread.sleep(50)
             if (PilotAccessibilityService.currentPackage != beforePkg &&
                 PilotAccessibilityService.currentPackage.isNotBlank()
             ) return true
@@ -681,7 +681,7 @@ class AgentEngine(
                 action.action in setOf("tap", "long_press", "type")
             ) {
                 overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, step.targetLabel.take(30))
-                Thread.sleep(60)
+                Thread.sleep(30)
                 overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
             }
             val before = a11y.screenText()
@@ -693,8 +693,8 @@ class AgentEngine(
                 macroStore.recordReplayOutcome(macro.id, false, System.currentTimeMillis() - t0)
                 return false
             }
-            waitForScreenChange(a11y, before, 900L)
-            Thread.sleep(100)
+            waitForScreenChange(a11y, before, 750L)
+            Thread.sleep(50)
         }
         val elapsed = System.currentTimeMillis() - t0
         macroStore.recordReplayOutcome(macro.id, true, elapsed)
