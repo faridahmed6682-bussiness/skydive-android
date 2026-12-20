@@ -48,6 +48,11 @@ class AgentEngine(
         val history = ArrayList<String>()
         try {
             log("🎯 কাজ: $goal")
+            AppLauncher.tryLaunch(context, goal)?.let { app ->
+                log("📱 $app খুললাম")
+                history.add("opened app $app directly")
+                Thread.sleep(1800)
+            }
             overlay.showStatus("🪂 ভাবছি…")
             val maxSteps = settings.maxSteps
             var lastSignature = ""
@@ -90,6 +95,13 @@ class AgentEngine(
                     fail("একই ধাপ বারবার হচ্ছে — থামলাম, নিজে দেখুন"); return
                 }
                 log("ধাপ $step: ${describe(action)}")
+                if (action.action in setOf("tap", "long_press", "type") &&
+                    (action.x !in 0..1000 || action.y !in 0..1000)
+                ) {
+                    history.add("invalid coordinates for ${action.action}; use screen element centre")
+                    log("⚠️ Model ভুল জায়গা দিয়েছে — আবার দেখছি")
+                    continue
+                }
                 when (action.action) {
                     "done" -> {
                         overlay.showStatus("✅ শেষ")
@@ -148,8 +160,21 @@ class AgentEngine(
                     Thread.sleep(560)
                     overlay.animatePointer(ex, ey)
                 }
-                val ok = execute(action, a11y, w, h)
+                val beforeText = a11y.screenText()
+                var ok = execute(action, a11y, w, h)
                 overlay.hideMarker()
+                if (ok && action.action in setOf("tap", "long_press")) {
+                    Thread.sleep(900)
+                    val afterText = a11y.screenText()
+                    if (afterText == beforeText && beforeText.isNotBlank()) {
+                        // Gesture may have been swallowed (overlay/app quirk):
+                        // retry via accessibility click on the real node.
+                        val clicked = a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
+                        log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
+                            else "⚠️ Tap-এ screen বদলায়নি")
+                        if (clicked) Thread.sleep(900)
+                    }
+                }
                 history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
                 if (!ok) log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
                 Thread.sleep(900)
@@ -200,6 +225,9 @@ class AgentEngine(
         return when (action.action) {
             "tap", "long_press" -> {
                 if (action.x !in 0..1000 || action.y !in 0..1000) false
+                else if (action.action == "tap" &&
+                    a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
+                ) true
                 else awaitGesture { done ->
                     a11y.tap(px(action.x, w), px(action.y, h), action.action == "long_press", done)
                 }

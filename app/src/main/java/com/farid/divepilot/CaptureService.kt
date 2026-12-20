@@ -104,6 +104,7 @@ class CaptureService : Service() {
     }
 
     @Volatile private var lastBitmap: Bitmap? = null
+    @Volatile var lastFrameAtMs: Long = 0
 
     /** Latest frame as a Bitmap; falls back to the last frame on a static screen. */
     fun captureBitmap(): Bitmap? {
@@ -126,6 +127,7 @@ class CaptureService : Service() {
                     if (cropped !== bmp) bmp.recycle()
                     lastBitmap?.recycle()
                     lastBitmap = cropped.copy(Bitmap.Config.ARGB_8888, false)
+                    lastFrameAtMs = System.currentTimeMillis()
                     return cropped
                 } catch (e: Exception) {
                     return null

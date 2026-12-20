@@ -52,6 +52,14 @@ class PilotAccessibilityService : AccessibilityService() {
         if (!queued) onDone(false)
     }
 
+    /** Accessibility click on the real clickable node under a point (more reliable than gesture for buttons). */
+    fun clickAt(px: Int, py: Int): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val node = deepestAt(root, px, py) ?: return false
+        if (!node.isClickable) return false
+        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
     fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
     fun home() = performGlobalAction(GLOBAL_ACTION_HOME)
     fun recents() = performGlobalAction(GLOBAL_ACTION_RECENTS)
@@ -127,23 +135,55 @@ class PilotAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /** Compact visible-text dump to ground the model alongside the screenshot. */
-    fun screenText(limit: Int = 60): String {
-        val root = rootInActiveWindow ?: return ""
+    /**
+     * Rich screen content for the model: every visible element with its
+     * normalized centre (0..1000), kind and label, across ALL windows
+     * (dialogs/keyboard included), so taps can be grounded exactly.
+     * Password node text is never included.
+     */
+    fun screenText(limit: Int = 90): String {
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels.coerceAtLeast(1)
+        val h = metrics.heightPixels.coerceAtLeast(1)
         val out = ArrayList<String>()
-        collect(root, out, limit)
-        return out.distinct().joinToString("\n")
+        val seen = HashSet<String>()
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        try { windows?.forEach { win -> win.root?.let { roots.add(it) } } } catch (_: Exception) {}
+        if (roots.isEmpty()) rootInActiveWindow?.let { roots.add(it) }
+        for (root in roots) collect(root, out, seen, limit, w, h)
+        return out.joinToString("\n")
     }
 
-    private fun collect(node: AccessibilityNodeInfo, out: MutableList<String>, limit: Int) {
+    private fun collect(
+        node: AccessibilityNodeInfo, out: MutableList<String>, seen: MutableSet<String>,
+        limit: Int, screenW: Int, screenH: Int
+    ) {
         if (out.size >= limit) return
-        if (node.isPassword) return // never send password text to the provider
-        val t = node.text?.toString()?.trim()
-        val d = node.contentDescription?.toString()?.trim()
-        if (!t.isNullOrEmpty()) out.add(if (node.isClickable) "[button] $t" else t)
-        else if (!d.isNullOrEmpty() && node.isClickable) out.add("[button] $d")
+        if (!node.isPassword) {
+            val label = listOfNotNull(
+                node.text?.toString()?.trim(),
+                node.contentDescription?.toString()?.trim(),
+                node.hintText?.toString()?.trim()
+            ).firstOrNull { !it.isNullOrEmpty() }
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            val visible = bounds.width() > 0 && bounds.height() > 0 &&
+                bounds.right > 0 && bounds.bottom > 0 &&
+                bounds.left < screenW && bounds.top < screenH
+            if (visible && (!label.isNullOrEmpty() || node.isClickable || node.isEditable)) {
+                val cx = (bounds.centerX() * 1000 / screenW).coerceIn(0, 1000)
+                val cy = (bounds.centerY() * 1000 / screenH).coerceIn(0, 1000)
+                val kind = when {
+                    node.isEditable -> "input"
+                    node.isClickable -> "button"
+                    else -> "text"
+                }
+                val line = "[$kind @ $cx,$cy] ${label ?: ""}".trim()
+                if (seen.add(line)) out.add(line)
+            }
+        }
         for (i in 0 until node.childCount) {
-            node.getChild(i)?.let { collect(it, out, limit) }
+            node.getChild(i)?.let { collect(it, out, seen, limit, screenW, screenH) }
             if (out.size >= limit) return
         }
     }

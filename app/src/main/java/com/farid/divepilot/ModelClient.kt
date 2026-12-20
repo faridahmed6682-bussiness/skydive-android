@@ -97,6 +97,8 @@ Rules:
 - Never type passwords or OTPs yourself; use ask.
 - If a loading spinner is visible, wait.
 - Prefer the smallest safe next step. Do not repeat a tap that clearly already worked.
+- "Screen elements" lists real elements as [button @ x,y] label / [input @ x,y] label with exact 0..1000 centres. When you tap/type on a listed element, copy its x,y exactly instead of estimating from the screenshot.
+- If the needed app is not on screen, tap its icon if listed/visible; otherwise scroll or use back/home to find it. Never say done unless the goal is visibly achieved.
 """.trimIndent()
 
     /** Blocking call; run on a background thread. */
@@ -112,8 +114,8 @@ Rules:
                 history.takeLast(12).forEach { append("- ").append(it).append("\n") }
             }
             if (screenText.isNotBlank()) {
-                append("Visible text on screen (accessibility):\n")
-                append(screenText.take(2500)).append("\n")
+                append("Screen elements (accessibility, exact centres):\n")
+                append(screenText.take(6000)).append("\n")
             }
             append("Screenshot attached. Reply with the single JSON action now.")
         }
@@ -163,9 +165,19 @@ Rules:
                 }
                 throw ModelException("$hint (HTTP $code)", code)
             }
-            val content = JSONObject(text)
+            val message = JSONObject(text)
                 .getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").optString("content", "")
+                .getJSONObject("message")
+            val content = when (val c = message.opt("content")) {
+                is String -> c
+                is JSONArray -> buildString {
+                    for (i in 0 until c.length()) {
+                        val part = c.optJSONObject(i) ?: continue
+                        append(part.optString("text", ""))
+                    }
+                }
+                else -> ""
+            }
             return ActionParser.parse(content)
                 ?: throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")
         } finally {
