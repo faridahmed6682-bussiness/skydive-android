@@ -128,3 +128,29 @@ class TrainingPrivacyTest {
         assertFalse(TrainingPrivacy.isSafeLabel("user@example.com"))
     }
 }
+
+class CheckpointTest {
+    @org.junit.Test fun roundTrip() {
+        val cp = TaskCheckpoint(
+            "Facebook খুলে post করো\tএখনই", 7,
+            listOf("tap ok", "type \"hello\nworld\" -> ok", "back\\slash"),
+            123456L, "paused"
+        )
+        val decoded = CheckpointCodec.decode(CheckpointCodec.encode(cp))
+        org.junit.Assert.assertEquals(cp.goal, decoded?.goal)
+        org.junit.Assert.assertEquals(7, decoded?.nextStep)
+        org.junit.Assert.assertEquals(cp.history, decoded?.history)
+        org.junit.Assert.assertEquals("paused", decoded?.state)
+    }
+
+    @org.junit.Test fun rejectsBlankAndGarbage() {
+        org.junit.Assert.assertNull(CheckpointCodec.decode(null))
+        org.junit.Assert.assertNull(CheckpointCodec.decode(""))
+        org.junit.Assert.assertNull(CheckpointCodec.decode("garbage"))
+    }
+
+    @org.junit.Test fun reconnectBackoffCaps() {
+        org.junit.Assert.assertEquals(1000L, LiveProtocol.reconnectDelayMs(1))
+        org.junit.Assert.assertEquals(30000L, LiveProtocol.reconnectDelayMs(100))
+    }
+}

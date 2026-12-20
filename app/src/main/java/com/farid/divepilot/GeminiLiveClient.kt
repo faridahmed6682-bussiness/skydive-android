@@ -6,6 +6,8 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.util.Base64
@@ -58,6 +60,18 @@ object LiveProtocol {
     fun toolResponseJson(id: String, name: String, result: String): String =
         """{"toolResponse":{"functionResponses":[{"id":"${esc(id)}","name":"${esc(name)}","response":{"result":"${esc(result)}"}}]}}"""
 
+    /** Reconnect backoff: 1s,2s,5s,10s,20s then 30s cap — never gives up
+     *  while the user wants Live on (background voice must survive network
+     *  drops, carrier NAT timeouts and server goAway renewals). */
+    fun reconnectDelayMs(attempt: Int): Long = when {
+        attempt <= 1 -> 1000L
+        attempt == 2 -> 2000L
+        attempt == 3 -> 5000L
+        attempt == 4 -> 10000L
+        attempt == 5 -> 20000L
+        else -> 30000L
+    }
+
     /** Bengali explanation for a failed Live connection. */
     fun classifyClose(code: Int, reason: String): String {
         val r = reason.lowercase()
@@ -81,20 +95,22 @@ object LiveProtocol {
  */
 class GeminiLiveClient(
     private val context: Context,
-    private val log: (String) -> Unit,
-    private val onState: (Boolean, String) -> Unit,
-    private val onGoal: (String) -> String,
-    private val onStopTask: () -> Unit,
-    private val onTraining: (Boolean) -> String = { "training unavailable" }
+    @Volatile var log: (String) -> Unit,
+    @Volatile var onState: (Boolean, String) -> Unit,
+    @Volatile var onGoal: (String) -> String,
+    @Volatile var onStopTask: () -> Unit,
+    @Volatile var onTraining: (Boolean) -> String = { "training unavailable" }
 ) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
     @Volatile private var ws: WebSocket? = null
     private val active = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
     @Volatile private var setupDone = false
+    @Volatile private var everEstablished = false
     @Volatile private var userWantsStop = false
     @Volatile private var muted = false
     @Volatile private var apiKey = ""
@@ -103,6 +119,7 @@ class GeminiLiveClient(
     @Volatile private var reconnectAttempts = 0
     private val cancelledCallIds = HashSet<String>()
     private var recorder: AudioRecord? = null
+    private var audioFocus: AudioFocusRequest? = null
     private var aec: AcousticEchoCanceler? = null
     private var track: AudioTrack? = null
     private val playQueue = LinkedBlockingQueue<Pair<Int, ByteArray>>(64)
@@ -121,7 +138,7 @@ class GeminiLiveClient(
         apiKey = key.trim()
         model = requestedModel.trim().ifBlank { LiveProtocol.DEFAULT_MODEL }
         userWantsStop = false; muted = false
-        resumptionHandle = ""; reconnectAttempts = 0
+        resumptionHandle = ""; reconnectAttempts = 0; everEstablished = false
         connect()
     }
 
@@ -153,14 +170,23 @@ class GeminiLiveClient(
     private fun handleClose(code: Int, reason: String) {
         if (!active.get() || userWantsStop) return
         stopAudio()
-        // Established session dropped (goAway/network): resume transparently.
-        if (setupDone && reconnectAttempts < 5) {
+        // Established session dropped (goAway/network/background kill of the
+        // socket): resume transparently, forever, with capped backoff —
+        // background voice must not silently die after a few drops.
+        // A session that never established (bad key/model) still fails fast.
+        if (setupDone || reconnectAttempts < 3) {
+            val wasEstablished = everEstablished
             reconnectAttempts++
-            val waitMs = 1000L * reconnectAttempts
-            log("🔄 Live reconnect চেষ্টা $reconnectAttempts/5…")
-            Thread { Thread.sleep(waitMs); if (active.get() && !userWantsStop) connect() }
-                .apply { isDaemon = true; start() }
-            return
+            val waitMs = LiveProtocol.reconnectDelayMs(reconnectAttempts)
+            log("🔄 Live reconnect চেষ্টা $reconnectAttempts (${waitMs / 1000}s পরে)…")
+            if (!wasEstablished && reconnectAttempts >= 3) {
+                // fall through to failure below after this last wait
+            }
+            Thread {
+                Thread.sleep(waitMs)
+                if (active.get() && !userWantsStop) connect()
+            }.apply { isDaemon = true; start() }
+            if (wasEstablished || reconnectAttempts < 3) return
         }
         active.set(false); setupDone = false
         log("❌ ${LiveProtocol.classifyClose(code, reason)} — fallback voice (recognizer/TTS) ব্যবহার হবে")
@@ -173,7 +199,7 @@ class GeminiLiveClient(
         val was = active.getAndSet(false)
         stopAudio()
         try { ws?.close(1000, "bye") } catch (_: Exception) {}
-        ws = null; setupDone = false; resumptionHandle = ""
+        ws = null; setupDone = false; everEstablished = false; resumptionHandle = ""
         if (was) { log("🎙️ Gemini Live বন্ধ (mic off)"); onState(false, "Live বন্ধ") }
     }
 
@@ -186,7 +212,7 @@ class GeminiLiveClient(
     private fun handle(text: String, gen: Int) {
         val root = try { JSONObject(text) } catch (_: Exception) { return }
         if (root.has("setupComplete")) {
-            setupDone = true; reconnectAttempts = 0
+            setupDone = true; everEstablished = true; reconnectAttempts = 0
             log("✅ Gemini Live চালু ($model) — বাংলায় কথা বলুন, মাঝখানে থামিয়েও বলতে পারবেন")
             onState(true, "Gemini Live: $model")
             startAudio(gen)
@@ -266,8 +292,37 @@ class GeminiLiveClient(
     }
 
     @SuppressLint("MissingPermission")
+    private fun requestAudioFocus() {
+        try {
+            val am = context.getSystemService(AudioManager::class.java) ?: return
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+                )
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS) {
+                        log("🔇 অন্য app audio নিয়েছে — Live mic pause, ফিরলে আবার শুনবে")
+                    }
+                }
+                .build()
+            audioFocus = req
+            am.requestAudioFocus(req)
+        } catch (_: Exception) {}
+    }
+
+    private fun abandonAudioFocus() {
+        try {
+            val am = context.getSystemService(AudioManager::class.java)
+            audioFocus?.let { am?.abandonAudioFocusRequest(it) }
+        } catch (_: Exception) {}
+        audioFocus = null
+    }
+
     private fun startAudio(gen: Int) {
         stopAudio()
+        requestAudioFocus()
         val minOut = AudioTrack.getMinBufferSize(
             24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(9600)
@@ -320,7 +375,13 @@ class GeminiLiveClient(
                 if (n > 0) {
                     if (!muted) {
                         val sent = ws?.send(LiveProtocol.audioJson(buf, n)) ?: false
-                        if (!sent) { log("⚠️ Live audio পাঠানো যাচ্ছে না"); break }
+                        if (!sent) {
+                            // Dead socket (background/NAT drop): close it so
+                            // handleClose reconnects with the resumption handle.
+                            log("⚠️ Live audio যাচ্ছে না — reconnect হচ্ছে…")
+                            try { ws?.close(1012, "audio send failed") } catch (_: Exception) {}
+                            break
+                        }
                     }
                 } else if (n < 0) {
                     if (gen == generation.get() && active.get()) {
@@ -334,6 +395,7 @@ class GeminiLiveClient(
     }
 
     private fun stopAudio() {
+        abandonAudioFocus()
         playGeneration.incrementAndGet()
         playQueue.clear()
         try { recorder?.stop() } catch (_: Exception) {}

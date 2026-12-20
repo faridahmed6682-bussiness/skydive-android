@@ -9,12 +9,14 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings as AndroidSettings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -38,6 +40,9 @@ class MainActivity : Activity() {
     @Volatile private var liveFailedOnce = false
 
     private lateinit var statusView: TextView
+    private lateinit var checkpointView: TextView
+    private lateinit var resumeButton: Button
+    private lateinit var clearCheckpointButton: Button
     private lateinit var logView: TextView
     private lateinit var goalInput: EditText
     private lateinit var keyInput: EditText
@@ -69,8 +74,18 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
         trainingStore = TrainingStore(this)
-        overlay = OverlayController(this)
-        engine = AgentEngine(this, settings, overlay, { line -> appendLog(line) }, { speak(it) })
+        overlay = retainedOverlay ?: OverlayController(applicationContext)
+            .also { retainedOverlay = it }
+        engine = retainedEngine ?: AgentEngine(
+            applicationContext, settings, overlay,
+            { line -> appendLog(line) }, { speak(it) }
+        ).also { retainedEngine = it }
+        engine.log = { line -> appendLog(line) }
+        engine.speak = { speak(it) }
+        engine.onFinished = {
+            runOnUiThread { refreshCheckpoint(); refreshStatus(); maybeStopAgentService() }
+        }
+        AgentService.onStopAll = { engine.stop(); live?.stop() }
         overlay.onStop = { engine.stop(); live?.stop() }
         overlay.onBubbleTap = { runOnUiThread {
             if (engine.isRunning()) engine.stop()
@@ -80,14 +95,14 @@ class MainActivity : Activity() {
                 overlay.showStatus(if (m) "🔇 Mic mute" else "🎙️ Mic চালু")
             } else startListening()
         } }
-        live = GeminiLiveClient(
-            this,
+        live = retainedLive ?: GeminiLiveClient(
+            applicationContext,
             log = { appendLog(it) },
             onState = { active, label -> runOnUiThread {
                 if (active) liveFailedOnce = false
                 else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
                 liveActive = active
-                if (!active) LiveVoiceService.stop(this)
+                if (!active) { LiveVoiceService.stop(this); maybeStopAgentService() }
                 if (::liveStatusView.isInitialized) liveStatusView.text =
                     if (active) "🟢 Voice mode: $label (default)" else "⚪ Voice mode: fallback recognizer/TTS — $label"
                 if (::liveButton.isInitialized) liveButton.text =
@@ -107,6 +122,34 @@ class MainActivity : Activity() {
             onStopTask = { engine.stop() },
             onTraining = { start -> setTraining(start) }
         )
+        retainedLive = live
+        live?.let { client ->
+            client.log = { appendLog(it) }
+            client.onState = { active, label -> runOnUiThread {
+                if (active) liveFailedOnce = false
+                else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
+                liveActive = active
+                if (!active) { LiveVoiceService.stop(this); maybeStopAgentService() }
+                if (::liveStatusView.isInitialized) liveStatusView.text =
+                    if (active) "🟢 Voice mode: $label (default)" else "⚪ Voice mode: fallback recognizer/TTS — $label"
+                if (::liveButton.isInitialized) liveButton.text =
+                    if (active) "⏹️ Gemini Live বন্ধ করুন" else "🎙️ Gemini Live চালু করুন (default voice)"
+                refreshStatus()
+            } }
+            client.onGoal = { goal ->
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var result = "কাজ শুরু করা যায়নি"
+                runOnUiThread {
+                    try { goalInput.setText(goal); result = startGoal(goal) }
+                    finally { latch.countDown() }
+                }
+                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                result
+            }
+            client.onStopTask = { engine.stop() }
+            client.onTraining = { start -> setTraining(start) }
+            liveActive = client.isActive()
+        }
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val bn = Locale("bn", "BD")
@@ -119,12 +162,13 @@ class MainActivity : Activity() {
             registerReceiver(stopReceiver, android.content.IntentFilter(ACTION_STOP_ALL))
         }
         setContentView(buildUi())
-        refreshStatus(); refreshPoolStatus()
+        refreshStatus(); refreshPoolStatus(); refreshCheckpoint()
     }
 
     override fun onResume() {
         super.onResume()
         refreshStatus()
+        refreshCheckpoint()
         if (settings.showBubble && overlay.canDraw()) overlay.showBubble()
     }
 
@@ -136,12 +180,57 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
-        live?.stop(); LiveVoiceService.stop(this)
-        engine.stop()
-        overlay.hideBubble()
+        if (isFinishing) {
+            live?.stop(); LiveVoiceService.stop(this)
+            engine.stop()
+            AgentService.stop(this)
+            overlay.hideBubble()
+            retainedLive = null; retainedEngine = null; retainedOverlay = null
+        }
+        // Not finishing (system reclaim): background voice/task keep
+        // running in foreground services; callbacks rebind on recreate.
         recognizer?.destroy()
         tts?.shutdown()
         super.onDestroy()
+    }
+
+    private fun maybeStopAgentService() {
+        if (!liveActive && !engine.isRunning() && !trainingActive) AgentService.stop(this)
+    }
+
+    private fun batteryExempt(): Boolean {
+        if (Build.VERSION.SDK_INT < 23) return true
+        val pm = getSystemService(PowerManager::class.java) ?: return false
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestBatteryExemption() {
+        try {
+            startActivity(
+                Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:$packageName"))
+            )
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                toast("Settings > Battery > DivePilot > Unrestricted করুন")
+            }
+        }
+    }
+
+    private fun refreshCheckpoint() {
+        if (!::checkpointView.isInitialized) return
+        val cp = try { CheckpointStore(this).load() } catch (_: Exception) { null }
+        val show = cp != null && !engine.isRunning()
+        checkpointView.visibility = if (show) View.VISIBLE else View.GONE
+        resumeButton.visibility = if (show) View.VISIBLE else View.GONE
+        clearCheckpointButton.visibility = if (show) View.VISIBLE else View.GONE
+        if (show && cp != null) {
+            checkpointView.text = "🔄 অসম্পূর্ণ কাজ: “${cp.goal.take(100)}” — " +
+                "ধাপ ${cp.nextStep} থেকে resume হবে। Screen আবার দেখবে; " +
+                "টাকা/পাঠানোর কাজে আবার অনুমতি চাইবে।"
+        }
     }
 
     // ---------- UI ----------
@@ -209,6 +298,18 @@ class MainActivity : Activity() {
         ))
         statusView = label("", 14f, Color.parseColor("#F59E0B"))
         root.addView(statusView)
+        checkpointView = label("", 14f, Color.parseColor("#F59E0B"))
+        root.addView(checkpointView)
+        resumeButton = button("▶️ অসম্পূর্ণ কাজ resume করুন") {
+            val cp = CheckpointStore(this).load()
+            if (cp != null) startGoal(cp.goal, cp)
+        }
+        root.addView(resumeButton)
+        clearCheckpointButton = button("🗑️ অসম্পূর্ণ কাজ মুছুন") {
+            CheckpointStore(this).clear(); refreshCheckpoint()
+            toast("Checkpoint মোছা হয়েছে")
+        }
+        root.addView(clearCheckpointButton)
 
         root.addView(label("১) Setup (একবার)", 17f, ink, true))
         root.addView(button("♿ Accessibility চালু করুন (tap/type-এর জন্য)") {
@@ -232,6 +333,15 @@ class MainActivity : Activity() {
         root.addView(button("⏹️ Screen দেখা বন্ধ") {
             CaptureService.stop(this); refreshStatus()
         })
+        root.addView(button("🔋 Battery Unrestricted করুন (background voice-এর জন্য)") {
+            requestBatteryExemption()
+        })
+        root.addView(label(
+            "Background-এ বন্ধ হলে Samsung-এ আরো করুন: Settings > Battery > " +
+                "Background usage limits > Never sleeping apps > DivePilot; " +
+                "Apps > DivePilot > Battery > Unrestricted; Recent apps-এ lock করুন।",
+            13f, dim
+        ))
 
         root.addView(label("২) Free model / API key", 17f, ink, true))
         presetSpinner = Spinner(this).apply {
@@ -441,7 +551,7 @@ class MainActivity : Activity() {
         val key = settings.hasApiKey()
         val ovl = overlay.canDraw()
         statusView.text = "Accessibility ${mark(a11y)}  •  Screen ${mark(cap)}  •  " +
-            "Bubble ${mark(ovl)}  •  API key ${mark(key)}  •  " +
+            "Bubble ${mark(ovl)}  •  API key ${mark(key)}  •  Battery ${mark(batteryExempt())}  •  " +
             if (liveActive) "Voice: Gemini Live 🟢" else "Voice: fallback ⚪"
     }
 
@@ -458,7 +568,12 @@ class MainActivity : Activity() {
 
     // ---------- Actions ----------
     fun setTraining(start: Boolean): String {
+        if (start && PilotAccessibilityService.instance == null) {
+            val msg = "🎓 Training চালু হয়নি — আগে Accessibility চালু করুন"
+            appendLog(msg); return msg
+        }
         trainingActive = start
+        if (start) AgentService.start(this, "Training scan") else maybeStopAgentService()
         PilotAccessibilityService.trainingListener = if (start) { pkg, label, x, y ->
             trainingStore.record(pkg, label, x, y)
         } else null
@@ -521,6 +636,7 @@ class MainActivity : Activity() {
             return
         }
         recognizer?.destroy(); recognizer = null
+        AgentService.start(this, "Gemini Live")
         try { LiveVoiceService.start(this) } catch (e: Exception) {
             appendLog("⚠️ Background-এ Live চালু করা যায় না — app খুলে Live চালু করুন, fallback voice ব্যবহার হচ্ছে")
             startRecognizer(); return
@@ -528,7 +644,7 @@ class MainActivity : Activity() {
         live?.start(settings.geminiKey(), settings.liveModel)
     }
 
-    private fun startGoal(goal: String): String {
+    private fun startGoal(goal: String, resume: TaskCheckpoint? = null): String {
         val g = goal.trim()
         if (g.isBlank()) { toast("আগে কাজটা লিখুন বা বলুন"); return "কাজ খালি" }
         if (g.lowercase() in setOf("stop", "থামো", "বন্ধ করো", "থামাও")) { engine.stop(); return "থামানো হয়েছে" }
@@ -557,10 +673,14 @@ class MainActivity : Activity() {
             toast("Overlay/bubble অনুমতি দিন — অনুমতির card-এর জন্য লাগবে")
             return "Overlay অনুমতি নেই, ব্যবহারকারীকে দিতে বলো"
         }
+        if (engine.isRunning()) return "আগের কাজ চলছে — আগে থামাতে হবে"
         if (settings.showBubble) overlay.showBubble()
+        AgentService.start(this, "কাজ চলছে")
         // Background ourselves FIRST so the first screenshot is not DivePilot.
         moveTaskToBack(true)
-        if (!engine.start(g)) return "আগের কাজ চলছে — আগে থামাতে হবে"
+        val started = if (resume != null) engine.start(g, resume.history, resume.nextStep)
+            else engine.start(g)
+        if (!started) return "আগের কাজ চলছে — আগে থামাতে হবে"
         return "কাজ শুরু হয়েছে: $g"
     }
 
@@ -655,5 +775,8 @@ class MainActivity : Activity() {
         private const val REQ_MIC = 1002
         private const val REQ_NOTIF = 1003
         const val ACTION_STOP_ALL = "com.farid.divepilot.STOP_ALL"
+        @Volatile private var retainedLive: GeminiLiveClient? = null
+        @Volatile private var retainedEngine: AgentEngine? = null
+        @Volatile private var retainedOverlay: OverlayController? = null
     }
 }

@@ -15,27 +15,39 @@ class AgentEngine(
     private val context: Context,
     private val settings: Settings,
     private val overlay: OverlayController,
-    private val log: (String) -> Unit,
-    private val speak: (String) -> Unit
+    @Volatile var log: (String) -> Unit,
+    @Volatile var speak: (String) -> Unit,
+    @Volatile var onFinished: () -> Unit = {}
 ) {
+    private val checkpoints = CheckpointStore(context)
+    @Volatile private var outcome = "running" // running|done|paused|stopped
     private val main = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
-    @Volatile private var stopRequested = false
+    @Volatile private var stopRequested = true
     private var worker: Thread? = null
 
     fun isRunning(): Boolean = running.get()
 
-    fun start(goal: String): Boolean {
+    fun start(
+        goal: String,
+        resumeHistory: List<String> = emptyList(),
+        resumeStep: Int = 1
+    ): Boolean {
         if (!running.compareAndSet(false, true)) {
             log("আগের কাজ চলছে — আগে STOP করুন"); return false
         }
         stopRequested = false
-        worker = Thread { runLoop(goal) }.apply { name = "divepilot-agent"; start() }
+        outcome = "running"
+        worker = Thread { runLoop(goal, resumeHistory, resumeStep) }
+            .apply { name = "divepilot-agent"; start() }
         return true
     }
 
     fun stop() {
+        if (stopRequested && !running.get()) return // idle STOP: no-op, no spam
         stopRequested = true
+        outcome = "stopped"
+        checkpoints.clear()
         ModelClient.cancelActive()
         overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval()
         overlay.showStatus("🛑 থামানো হয়েছে")
@@ -44,10 +56,27 @@ class AgentEngine(
         main.postDelayed({ overlay.hideStatus() }, 1600)
     }
 
-    private fun runLoop(goal: String) {
-        val history = ArrayList<String>()
+    private fun saveCheckpoint(goal: String, nextStep: Int, history: List<String>, state: String) {
         try {
-            log("🎯 কাজ: $goal")
+            checkpoints.save(TaskCheckpoint(goal, nextStep, history, System.currentTimeMillis(), state))
+        } catch (_: Exception) {}
+    }
+
+    private fun runLoop(goal: String, resumeHistory: List<String>, resumeStep: Int) {
+        val history = ArrayList<String>(resumeHistory)
+        var currentStep = resumeStep
+        try {
+            if (resumeHistory.isNotEmpty()) {
+                log("🔄 আগের কাজ resume হচ্ছে ধাপ $resumeStep থেকে: $goal")
+                history.add(
+                    "RESUMED after interruption at step $resumeStep. Re-observe the current " +
+                        "screen first; earlier steps above may already be done — do not repeat " +
+                        "payment/send/delete/post actions, and approval gates still apply."
+                )
+            } else {
+                log("🎯 কাজ: $goal")
+            }
+            saveCheckpoint(goal, resumeStep, history, "running")
             AppLauncher.tryLaunch(context, goal)?.let { app ->
                 log("📱 $app খুললাম")
                 history.add("opened app $app directly by package intent")
@@ -56,9 +85,11 @@ class AgentEngine(
             }
             overlay.showStatus("🪂 ভাবছি…")
             val maxSteps = settings.maxSteps
+            val endStep = resumeStep - 1 + maxSteps
             var lastSignature = ""
             var repeatCount = 0
-            for (step in 1..maxSteps) {
+            for (step in resumeStep..endStep) {
+                currentStep = step
                 if (stopRequested) return
                 val capture = CaptureService.instance
                 if (capture == null) {
@@ -71,7 +102,7 @@ class AgentEngine(
                 // Let animations settle, and keep our own status pill out of the shot briefly.
                 overlay.hideStatus(); overlay.hideMarker(); overlay.hidePointer()
                 overlay.setBubbleVisible(false)
-                Thread.sleep(if (step == 1) 900 else 250)
+                Thread.sleep(if (step == resumeStep) 900 else 250)
                 if (stopRequested) return
                 var bitmap = capture.captureBitmap()
                 if (bitmap == null) { Thread.sleep(800); bitmap = capture.captureBitmap() }
@@ -90,7 +121,7 @@ class AgentEngine(
                     fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
                     return
                 }
-                overlay.showStatus("🪂 ধাপ $step/$maxSteps — দেখছি…")
+                overlay.showStatus("🪂 ধাপ $step/$endStep — দেখছি…")
                 val action = try {
                     ModelClient.nextActionWithFailover(
                         settings.lanes(), goal, history,
@@ -126,6 +157,7 @@ class AgentEngine(
                 }
                 when (action.action) {
                     "done" -> {
+                        outcome = "done"
                         overlay.showStatus("✅ শেষ")
                         log("✅ ${action.reason.ifBlank { "কাজ শেষ" }}")
                         speak("কাজ শেষ হয়েছে")
@@ -133,6 +165,9 @@ class AgentEngine(
                         return
                     }
                     "ask" -> {
+                        outcome = "paused"
+                        history.add("ask: ${action.reason}")
+                        saveCheckpoint(goal, step + 1, history, "paused")
                         overlay.showStatus("❓ ${action.reason}")
                         log("❓ ${action.reason}")
                         speak("আপনার সিদ্ধান্ত লাগবে, app-এ দেখুন")
@@ -161,6 +196,11 @@ class AgentEngine(
                     val approved = awaitApproval(action, targetText)
                     overlay.hideMarker()
                     if (!approved || stopRequested) {
+                        if (!stopRequested) {
+                            outcome = "paused"
+                            history.add("user DENIED this action; do not retry it on resume")
+                            saveCheckpoint(goal, step + 1, history, "paused")
+                        }
                         log("🛑 অনুমতি মেলেনি — থামলাম")
                         speak("অনুমতি না পেয়ে থামলাম")
                         overlay.hideStatus()
@@ -198,15 +238,24 @@ class AgentEngine(
                     }
                 }
                 history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
+                saveCheckpoint(goal, step + 1, history, "running")
                 if (!ok) log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
                 Thread.sleep(500)
             }
             fail("ধাপের limit শেষ — কাজ অসম্পূর্ণ থাকতে পারে")
         } finally {
+            if (outcome == "done" || outcome == "stopped") {
+                try { checkpoints.clear() } catch (_: Exception) {}
+            } else if (outcome == "running") {
+                // Interrupted without a clean outcome (error/kill path):
+                // keep the checkpoint so the task can resume.
+                saveCheckpoint(goal, currentStep, history, "paused")
+            }
             overlay.setBubbleVisible(true)
             running.set(false)
             overlay.hideMarker()
             overlay.hidePointer()
+            try { onFinished() } catch (_: Exception) {}
         }
     }
 
@@ -328,6 +377,7 @@ class AgentEngine(
     }
 
     private fun fail(message: String) {
+        if (outcome == "running") outcome = "paused"
         log(message)
         overlay.showStatus(message.take(90))
         speak("কাজটা হয়নি, app-এর log দেখুন")

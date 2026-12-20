@@ -90,3 +90,21 @@ Flutter-without-semantics expose little accessibility tree (screenshot+vision
 fallback); sideloaded accessibility may need restricted-settings allowance.
 So: near-Skydive for normal apps, not exact parity on secure/biometric screens.
 minSdk 24 (Android 7+) for old phones; APK stays lightweight (~250KB).
+
+## Long-running / background voice
+- `AgentService` foreground service (specialUse) + partial wake lock
+  (2h cap, heartbeat re-acquire) while a task, Gemini Live, or training
+  scan runs; notification STOP works even if the activity is destroyed.
+  Live/task session is retained across activity recreation; only an
+  explicit finish stops it.
+- Gemini Live: WebSocket ping (20s), unlimited reconnect with capped
+  backoff (1s→30s) + session resumption once established, audio-focus
+  request, dead-socket detection on mic send failure triggers reconnect.
+- Battery: Setup checks/requests battery-optimization exemption and
+  shows Samsung guidance (Never sleeping apps, Unrestricted, recents lock).
+- Checkpoint/resume: goal + step + action history saved after every step
+  (private prefs, no screenshots/passwords). Interrupted tasks offer
+  Resume from the next step with a fresh budget; resume re-observes the
+  screen and approval gates still apply. Done/STOP clears it.
+  MediaProjection consent cannot survive process death — re-allow
+  Screen once after a kill, then Resume.
