@@ -90,14 +90,3 @@ Flutter-without-semantics expose little accessibility tree (screenshot+vision
 fallback); sideloaded accessibility may need restricted-settings allowance.
 So: near-Skydive for normal apps, not exact parity on secure/biometric screens.
 minSdk 24 (Android 7+) for old phones; APK stays lightweight (~250KB).
-
-## UI (v1.0.12+)
-Tab-based professional UI: **কাজ** (readiness card with next-step button,
-Gemini Live voice, goal + suggestions, STOP), **Setup** (checklist with
-status dots), **API** (model preset, keys, bulk import, test-all with
-progress), **Training**, **Log** (timestamped, copy/clear). Primary/
-secondary/danger button hierarchy, 52dp touch targets, dark theme,
-goal draft + tab persist across restarts. Overlay: bubble snaps to edge
-and remembers position, status pill auto-hides terminal messages,
-approval card is a full-screen modal with equal buttons and a visible
-60s countdown; hiding the bubble never cancels a pending approval.
