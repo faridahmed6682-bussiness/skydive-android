@@ -33,6 +33,9 @@ class MainActivity : Activity() {
     private lateinit var engine: AgentEngine
     private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
+    private var live: GeminiLiveClient? = null
+    @Volatile private var liveActive = false
+    @Volatile private var liveFailedOnce = false
 
     private lateinit var statusView: TextView
     private lateinit var logView: TextView
@@ -42,6 +45,12 @@ class MainActivity : Activity() {
     private lateinit var modelInput: EditText
     private lateinit var presetSpinner: Spinner
     private lateinit var approveAll: CheckBox
+    private lateinit var liveModelInput: EditText
+    private lateinit var geminiKeyInput: EditText
+    private lateinit var groqKeyInput: EditText
+    private lateinit var openRouterKeyInput: EditText
+    private lateinit var liveStatusView: TextView
+    private lateinit var liveButton: Button
 
     private val bg = Color.parseColor("#0B1220")
     private val card = Color.parseColor("#111827")
@@ -54,8 +63,41 @@ class MainActivity : Activity() {
         settings = Settings(this)
         overlay = OverlayController(this)
         engine = AgentEngine(this, settings, overlay, { line -> appendLog(line) }, { speak(it) })
-        overlay.onStop = { engine.stop() }
-        overlay.onBubbleTap = { runOnUiThread { startListening() } }
+        overlay.onStop = { engine.stop(); live?.stop() }
+        overlay.onBubbleTap = { runOnUiThread {
+            if (engine.isRunning()) engine.stop()
+            else if (liveActive) {
+                val m = live?.toggleMute() ?: false
+                appendLog(if (m) "🔇 Live mic mute" else "🎙️ Live mic চালু")
+                overlay.showStatus(if (m) "🔇 Mic mute" else "🎙️ Mic চালু")
+            } else startListening()
+        } }
+        live = GeminiLiveClient(
+            this,
+            log = { appendLog(it) },
+            onState = { active, label -> runOnUiThread {
+                if (active) liveFailedOnce = false
+                else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
+                liveActive = active
+                if (!active) LiveVoiceService.stop(this)
+                if (::liveStatusView.isInitialized) liveStatusView.text =
+                    if (active) "🟢 Voice mode: $label (default)" else "⚪ Voice mode: fallback recognizer/TTS — $label"
+                if (::liveButton.isInitialized) liveButton.text =
+                    if (active) "⏹️ Gemini Live বন্ধ করুন" else "🎙️ Gemini Live চালু করুন (default voice)"
+                refreshStatus()
+            } },
+            onGoal = { goal ->
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var result = "কাজ শুরু করা যায়নি"
+                runOnUiThread {
+                    try { goalInput.setText(goal); result = startGoal(goal) }
+                    finally { latch.countDown() }
+                }
+                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                result
+            },
+            onStopTask = { engine.stop() }
+        )
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val bn = Locale("bn", "BD")
@@ -73,6 +115,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        live?.stop(); LiveVoiceService.stop(this)
         engine.stop()
         overlay.hideBubble()
         recognizer?.destroy()
@@ -90,8 +133,18 @@ class MainActivity : Activity() {
             setPadding(0, dp(10), 0, dp(4))
         }
 
+    private fun rounded(fill: Int, radiusDp: Int = 14) =
+        android.graphics.drawable.GradientDrawable().apply {
+            setColor(fill); cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), Color.parseColor("#1E293B"))
+        }
+
     private fun button(text: String, onClick: () -> Unit) = Button(this).apply {
         this.text = text
+        isAllCaps = false; textSize = 15f
+        setTextColor(ink)
+        background = rounded(Color.parseColor("#16233B"))
+        setPadding(dp(14), dp(12), dp(14), dp(12))
         setOnClickListener { onClick() }
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -102,7 +155,7 @@ class MainActivity : Activity() {
         EditText(this).apply {
             this.hint = hint; setText(value)
             setTextColor(ink); setHintTextColor(dim)
-            setBackgroundColor(card)
+            background = rounded(card)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             if (password) inputType =
                 android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -117,7 +170,17 @@ class MainActivity : Activity() {
             setBackgroundColor(bg)
             setPadding(dp(18), dp(18), dp(18), dp(28))
         }
-        root.addView(label("🪂 DivePilot", 26f, accent, true))
+        val hero = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#0E2A3F"), Color.parseColor("#123B2A"))
+            ).apply { cornerRadius = dp(20).toFloat() }
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        hero.addView(label("🪂 DivePilot", 28f, accent, true))
+        hero.addView(label("Gemini Live voice • screen agent • API failover", 13f, dim))
+        root.addView(hero)
         root.addView(label(
             "কথা বলুন বা লিখুন — screen দেখে tap, type, scroll করবে। " +
                 "টাকা/পাঠানো/মোছার মতো কাজে আগে আপনার অনুমতি চাইবে। Bubble long-press বা কাজ চলার সময় bubble tap = STOP।",
@@ -181,14 +244,19 @@ class MainActivity : Activity() {
             "", password = true
         )
         root.addView(keyInput)
+        geminiKeyInput = input(
+            if (settings.hasGeminiKey()) "Gemini key সেভ আছে (Live+vision) — বদলাতে নতুনটা" else "Gemini API key (Live-এর জন্য)",
+            "", password = true); root.addView(geminiKeyInput)
+        groqKeyInput = input("Groq API key (failover, optional)", "", password = true); root.addView(groqKeyInput)
+        openRouterKeyInput = input("OpenRouter API key (failover, optional)", "", password = true); root.addView(openRouterKeyInput)
         root.addView(button("💾 Key + model সেভ করুন") {
             settings.baseUrl = baseInput.text.toString()
             settings.model = modelInput.text.toString()
             val key = keyInput.text.toString()
-            if (key.isNotBlank()) {
-                try { settings.saveApiKey(key); keyInput.setText("") }
-                catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@button }
-            }
+            try {
+                if (key.isNotBlank()) { settings.saveApiKey(key); keyInput.setText("") }
+                saveExtraKeys()
+            } catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@button }
             toast("সেভ হয়েছে (key encrypted থাকে)")
             refreshStatus()
         })
@@ -211,6 +279,18 @@ class MainActivity : Activity() {
             12f, Color.parseColor("#F59E0B")
         ))
 
+        root.addView(label("🎙️ Gemini Live voice (সবসময় default)", 17f, ink, true))
+        root.addView(label(
+            "পুরো live কথোপকথন: কথা শুনবে, বাংলায় বলবে, মাঝখানে থামিয়ে বলা যাবে। " +
+                "কাজ বললে screen-agent চালাবে; অনুমতির card নিজে tap করতে হবে। " +
+                "Live না চললে fallback recognizer/TTS। Audio Google-এর কাছে যায়।",
+            13f, dim))
+        liveModelInput = input("Live model", settings.liveModel); root.addView(liveModelInput)
+        liveStatusView = label("⚪ Voice mode: fallback recognizer/TTS", 14f, accent)
+        root.addView(liveStatusView)
+        liveButton = button("🎙️ Gemini Live চালু করুন (default voice)") { toggleLive() }
+        root.addView(liveButton)
+
         root.addView(label("৩) কাজ দিন", 17f, ink, true))
         goalInput = input("যেমন: YouTube খুলে cricket লিখে search করো")
         root.addView(goalInput)
@@ -220,9 +300,9 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, checked -> settings.approveEveryTap = checked }
         }
         root.addView(approveAll)
-        root.addView(button("🎙️ কথা বলে কাজ দিন") { startListening() })
+        root.addView(button("🎙️ কথা বলুন (Gemini Live default)") { startListening() })
         root.addView(button("▶️ লেখা কাজ শুরু করুন") { startGoal(goalInput.text.toString()) })
-        root.addView(button("🛑 STOP (সব থামাও)") { engine.stop() })
+        root.addView(button("🛑 STOP (কাজ + Live mic সব থামাও)") { engine.stop(); live?.stop() })
 
         root.addView(label("Log", 17f, ink, true))
         logView = label("", 13f, dim)
@@ -237,7 +317,8 @@ class MainActivity : Activity() {
         val key = settings.hasApiKey()
         val ovl = overlay.canDraw()
         statusView.text = "Accessibility ${mark(a11y)}  •  Screen ${mark(cap)}  •  " +
-            "Bubble ${mark(ovl)}  •  API key ${mark(key)}"
+            "Bubble ${mark(ovl)}  •  API key ${mark(key)}  •  " +
+            if (liveActive) "Voice: Gemini Live 🟢" else "Voice: fallback ⚪"
     }
 
     private fun mark(ok: Boolean) = if (ok) "✅" else "❌"
@@ -252,30 +333,70 @@ class MainActivity : Activity() {
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
     // ---------- Actions ----------
-    private fun startGoal(goal: String) {
+    private fun saveExtraKeys() {
+        geminiKeyInput.text.toString().takeIf { it.isNotBlank() }
+            ?.let { settings.saveGeminiKey(it); geminiKeyInput.setText("") }
+        groqKeyInput.text.toString().takeIf { it.isNotBlank() }
+            ?.let { settings.saveGroqKey(it); groqKeyInput.setText("") }
+        openRouterKeyInput.text.toString().takeIf { it.isNotBlank() }
+            ?.let { settings.saveOpenRouterKey(it); openRouterKeyInput.setText("") }
+        if (::liveModelInput.isInitialized) settings.liveModel = liveModelInput.text.toString()
+    }
+
+    private fun toggleLive() {
+        if (liveActive || live?.isActive() == true) { live?.stop(); return }
+        startLive()
+    }
+
+    private fun startLive() {
+        if (Build.VERSION.SDK_INT >= 23 &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+            toast("Mic অনুমতি দিন, তারপর আবার Live চালু করুন"); return
+        }
+        try { saveExtraKeys() } catch (e: Exception) { toast("Key সেভ হয়নি"); return }
+        val typed = keyInput.text.toString()
+        if (typed.isNotBlank()) { settings.saveApiKey(typed); keyInput.setText("") }
+        settings.baseUrl = baseInput.text.toString(); settings.model = modelInput.text.toString()
+        if (!settings.hasGeminiKey()) {
+            toast("Gemini API key বসান — Live-এর জন্য লাগবে"); appendLog("❌ Gemini key নেই, Live চালু হয়নি")
+            return
+        }
+        recognizer?.destroy(); recognizer = null
+        try { LiveVoiceService.start(this) } catch (e: Exception) {
+            appendLog("⚠️ Background-এ Live চালু করা যায় না — app খুলে Live চালু করুন, fallback voice ব্যবহার হচ্ছে")
+            startRecognizer(); return
+        }
+        live?.start(settings.geminiKey(), settings.liveModel)
+    }
+
+    private fun startGoal(goal: String): String {
         val g = goal.trim()
-        if (g.isBlank()) { toast("আগে কাজটা লিখুন বা বলুন"); return }
-        if (g.lowercase() in setOf("stop", "থামো", "বন্ধ করো", "থামাও")) { engine.stop(); return }
+        if (g.isBlank()) { toast("আগে কাজটা লিখুন বা বলুন"); return "কাজ খালি" }
+        if (g.lowercase() in setOf("stop", "থামো", "বন্ধ করো", "থামাও")) { engine.stop(); return "থামানো হয়েছে" }
         // Save whatever is currently typed so an unsaved key/model is never ignored.
         settings.baseUrl = baseInput.text.toString()
         settings.model = modelInput.text.toString()
         val typedKey = keyInput.text.toString()
         if (typedKey.isNotBlank()) {
             try { settings.saveApiKey(typedKey); keyInput.setText("") }
-            catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return }
+            catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return "key সেভ হয়নি" }
         }
-        if (!settings.hasApiKey()) { toast("আগে API key সেভ করুন"); return }
+        try { saveExtraKeys() } catch (_: Exception) {}
+        if (settings.lanes().isEmpty()) { toast("আগে API key সেভ করুন"); return "API key নেই" }
         if (PilotAccessibilityService.instance == null) {
-            toast("Accessibility চালু করুন"); return
+            toast("Accessibility চালু করুন"); return "Accessibility চালু নেই, ব্যবহারকারীকে চালু করতে বলো"
         }
         if (CaptureService.instance == null) {
             toast("আগে 'Screen দেখা চালু' করুন, তারপর আবার শুরু করুন")
-            requestCapture(); return
+            requestCapture(); return "Screen দেখা চালু নেই, ব্যবহারকারীকে অনুমতি দিতে বলো"
         }
         if (overlay.canDraw()) overlay.showBubble()
-        engine.start(g)
+        if (!engine.start(g)) return "আগের কাজ চলছে — আগে থামাতে হবে"
         // Move ourselves out of the way so the agent sees the target app.
         moveTaskToBack(true)
+        return "কাজ শুরু হয়েছে: $g"
     }
 
     private fun requestCapture() {
@@ -305,6 +426,16 @@ class MainActivity : Activity() {
     }
 
     private fun startListening() {
+        // Gemini Live is the permanent default voice mode.
+        if (liveActive) { appendLog("🎙️ Live শুনছে — কথা বলুন"); return }
+        try { saveExtraKeys() } catch (_: Exception) {}
+        if (settings.hasGeminiKey() && !liveFailedOnce) { startLive(); return }
+        if (liveFailedOnce) { liveFailedOnce = false; appendLog("⚪ Live ব্যর্থ হয়েছিল — এবার fallback recognizer, পরেরবার আবার Live") }
+        appendLog("⚪ Gemini key নেই — fallback recognizer ব্যবহার হচ্ছে")
+        startRecognizer()
+    }
+
+    private fun startRecognizer() {
         if (Build.VERSION.SDK_INT >= 23 &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -350,7 +481,8 @@ class MainActivity : Activity() {
 
     private fun speak(text: String) {
         if (text.isBlank()) return
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "divepilot")
+        if (liveActive) live?.sendStatus(text)
+        else tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "divepilot")
     }
 
     companion object {

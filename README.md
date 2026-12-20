@@ -37,3 +37,16 @@ API key ফোনে Android Keystore দিয়ে AES-GCM encrypted থা�
 Android-এর accessibility সীমার কারণে desktop Skydive-এর হুবহু হবে না:
 কিছু app (banking, DRM video) screenshot block করে, gesture সব জায়গায় কাজ নাও
 করতে পারে, আর model ভুল জায়গায় tap করতে পারে — তাই annotation + approval gate।
+
+
+## Gemini Live voice (default) + API failover
+- Voice default is full Gemini Live conversation (`gemini-4-live`, editable in app;
+  session resumption/reconnect across the ~10 min connection limit).
+  Mic audio streams to Google; spoken Bengali replies, barge-in, tool call
+  `run_phone_task` into the existing screenshot agent loop. Approval card and OTP/password protections are unchanged — Live cannot approve.
+  Bubble long-press / STOP stops the task AND the Live mic; bubble tap mutes/unmutes.
+- Without a Gemini key / if Live fails: bn-BD recognizer + TTS fallback.
+- Failover: selected lane first, then Gemini Flash-Lite → Gemini Flash →
+  Groq Qwen → OpenRouter Gemma (lanes with keys only). 429/401/403/404/5xx/
+  network failures cool the lane down and switch provider/model/key.
+  Keys are Keystore-encrypted on the phone, never in the APK.

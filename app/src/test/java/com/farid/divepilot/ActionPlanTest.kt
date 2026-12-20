@@ -78,3 +78,39 @@ class ActionPlanTest {
         assertTrue(SafetyGate.needsApproval(a, "login"))
     }
 }
+
+class LiveAndFailoverTest {
+    @Test fun liveDefaultIsGemini4Live() {
+        assertEquals("gemini-4-live", LiveProtocol.DEFAULT_MODEL)
+        val setup = LiveProtocol.setupJson("gemini-4-live")
+        assertTrue(setup.contains("\"model\":\"models/gemini-4-live\""))
+        assertTrue(setup.contains("run_phone_task"))
+        assertTrue(setup.contains("stop_phone_task"))
+        assertTrue(setup.contains("inputAudioTranscription"))
+    }
+    @Test fun liveSetupEscapesModelAndStripsPrefix() {
+        assertTrue(LiveProtocol.setupJson("models/gemini-live-1").contains("models/gemini-live-1"))
+        assertFalse(LiveProtocol.setupJson("x\"y").contains("\"x\"y\""))
+    }
+    @Test fun closeClassification() {
+        assertTrue(LiveProtocol.classifyClose(401, "").contains("key"))
+        assertTrue(LiveProtocol.classifyClose(404, "").contains("model"))
+        assertTrue(LiveProtocol.classifyClose(429, "").contains("limit"))
+        assertTrue(LiveProtocol.classifyClose(1007, "").contains("1007"))
+    }
+    @Test fun setupSchemaUppercaseAndResumption() {
+        val setup = LiveProtocol.setupJson("gemini-4-live", "handle123")
+        assertTrue(setup.contains("\"type\":\"OBJECT\""))
+        assertTrue(setup.contains("\"type\":\"STRING\""))
+        assertTrue(setup.contains("NON_BLOCKING"))
+        assertTrue(setup.contains("sessionResumption"))
+        assertTrue(setup.contains("handle123"))
+        assertTrue(setup.contains("bn-BD"))
+    }
+    @Test fun failoverCooldowns() {
+        assertTrue(FailoverPolicy.cooldownMs(429) > FailoverPolicy.cooldownMs(500))
+        assertTrue(FailoverPolicy.shouldFailover(429))
+        assertTrue(FailoverPolicy.shouldFailover(401))
+        assertFalse(FailoverPolicy.shouldFailover(400))
+    }
+}

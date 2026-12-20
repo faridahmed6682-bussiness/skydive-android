@@ -25,12 +25,13 @@ class AgentEngine(
 
     fun isRunning(): Boolean = running.get()
 
-    fun start(goal: String) {
+    fun start(goal: String): Boolean {
         if (!running.compareAndSet(false, true)) {
-            log("আগের কাজ চলছে — আগে STOP করুন"); return
+            log("আগের কাজ চলছে — আগে STOP করুন"); return false
         }
         stopRequested = false
         worker = Thread { runLoop(goal) }.apply { name = "divepilot-agent"; start() }
+        return true
     }
 
     fun stop() {
@@ -72,9 +73,9 @@ class AgentEngine(
                 bitmap.recycle()
                 overlay.showStatus("🪂 ধাপ $step/$maxSteps — দেখছি…")
                 val action = try {
-                    ModelClient.nextAction(
-                        settings.baseUrl, settings.apiKey(), settings.model,
-                        goal, history, a11y.screenText(), b64
+                    ModelClient.nextActionWithFailover(
+                        settings.lanes(), goal, history, a11y.screenText(), b64,
+                        log = { log(it) }, isStopped = { stopRequested }
                     )
                 } catch (e: ModelException) {
                     fail("❌ ${e.message}"); return
@@ -93,14 +94,14 @@ class AgentEngine(
                     "done" -> {
                         overlay.showStatus("✅ শেষ")
                         log("✅ ${action.reason.ifBlank { "কাজ শেষ" }}")
-                        speak(action.reason.ifBlank { "কাজ শেষ হয়েছে" })
+                        speak("কাজ শেষ হয়েছে")
                         main.postDelayed({ overlay.hideStatus() }, 2500)
                         return
                     }
                     "ask" -> {
                         overlay.showStatus("❓ ${action.reason}")
                         log("❓ ${action.reason}")
-                        speak(action.reason)
+                        speak("আপনার সিদ্ধান্ত লাগবে, app-এ দেখুন")
                         return
                     }
                     "wait" -> {
@@ -246,7 +247,7 @@ class AgentEngine(
     private fun fail(message: String) {
         log(message)
         overlay.showStatus(message.take(90))
-        speak(message.removePrefix("❌ ").take(120))
+        speak("কাজটা হয়নি, app-এর log দেখুন")
         main.postDelayed({ overlay.hideStatus() }, 3000)
     }
 }

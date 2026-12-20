@@ -10,8 +10,62 @@ import java.net.URL
 
 class ModelException(message: String, val httpCode: Int = 0) : Exception(message)
 
+data class ModelLane(val label: String, val baseUrl: String, val model: String, val apiKey: String)
+
+object FailoverPolicy {
+    /** Cooldown after a lane failure; 0 = do not retry other lanes for this error. */
+    fun cooldownMs(httpCode: Int): Long = when (httpCode) {
+        429 -> 10 * 60_000L
+        401, 403, 404 -> 60 * 60_000L
+        in 500..599 -> 2 * 60_000L
+        0 -> 60_000L // network / unparseable reply
+        else -> 5 * 60_000L
+    }
+    fun shouldFailover(httpCode: Int): Boolean = httpCode != 400
+}
+
 object ModelClient {
     @Volatile private var activeConn: HttpURLConnection? = null
+    private val cooldownUntil = HashMap<String, Long>()
+
+    private fun laneId(lane: ModelLane) = lane.baseUrl + "|" + lane.model
+
+    /**
+     * Try lanes in order; on limit/auth/model/server/network failure cool that
+     * lane down and switch to the next provider/model/key automatically.
+     */
+    fun nextActionWithFailover(
+        lanes: List<ModelLane>, goal: String, history: List<String>,
+        screenText: String, jpegBase64: String,
+        log: (String) -> Unit, isStopped: () -> Boolean
+    ): AgentAction {
+        if (lanes.isEmpty()) throw ModelException("কোনো API key নেই — Gemini/Groq/OpenRouter key বসান")
+        val now = System.currentTimeMillis()
+        val ordered = lanes.sortedBy { if ((cooldownUntil[laneId(it)] ?: 0L) > now) 1 else 0 }
+        var lastError: Exception? = null
+        for ((index, lane) in ordered.withIndex()) {
+            if (isStopped()) throw ModelException("থামানো হয়েছে")
+            try {
+                val action = nextAction(lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText, jpegBase64)
+                if (index > 0) log("✅ Failover সফল: ${lane.label}")
+                return action
+            } catch (e: ModelException) {
+                if (isStopped()) throw e
+                lastError = e
+                if (!FailoverPolicy.shouldFailover(e.httpCode)) throw e
+                cooldownUntil[laneId(lane)] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(e.httpCode)
+                val next = ordered.getOrNull(index + 1)
+                if (next != null) log("🔀 ${lane.label} ব্যর্থ (${e.message}) — ${next.label}-এ যাচ্ছি")
+            } catch (e: Exception) {
+                if (isStopped()) throw e
+                lastError = e
+                cooldownUntil[laneId(lane)] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(0)
+                val next = ordered.getOrNull(index + 1)
+                if (next != null) log("🔀 ${lane.label} ব্যর্থ (${e.message}) — ${next.label}-এ যাচ্ছি")
+            }
+        }
+        throw ModelException("সব provider/model ব্যর্থ — শেষ error: ${lastError?.message}")
+    }
 
     /** Interrupt a hung model call immediately (STOP). */
     fun cancelActive() {
