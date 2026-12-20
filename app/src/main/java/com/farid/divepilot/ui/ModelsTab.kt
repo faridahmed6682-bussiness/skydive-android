@@ -57,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.farid.divepilot.Presets
@@ -94,6 +95,7 @@ fun ModelsTab(
     var groqKey by remember { mutableStateOf("") }
     var openRouterKey by remember { mutableStateOf("") }
     var bulkText by remember { mutableStateOf("") }
+    var serverToken by remember { mutableStateOf("") }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = PilotCyan,
@@ -141,6 +143,50 @@ fun ModelsTab(
             onTestAllLanes = actions.onTestAllLanes,
             fieldColors = fieldColors
         )
+
+        // Server free lanes: keys stay on the Website Builder server.
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, if (state.hasServerPairing) PilotEmerald.copy(alpha = 0.45f) else CockpitBorder),
+            shape = RoundedCornerShape(20.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Server Free Lane (key server-এ)", style = MaterialTheme.typography.titleMedium, color = PilotCyan)
+                Text(
+                    if (state.hasServerPairing)
+                        "চালু আছে — provider: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকে, এই ফোনে আসে না।"
+                    else
+                        "Website Builder server-এর token একবার বসালে ৯টা provider চালু হবে: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকবে।",
+                    style = MaterialTheme.typography.bodySmall, color = PilotMuted
+                )
+                if (state.hasServerPairing) {
+                    OutlinedButton(
+                        onClick = actions.onUnpairServer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.height(48.dp).testTag("server_unpair_button")
+                    ) { Text("Server pairing মুছুন") }
+                } else {
+                    OutlinedTextField(
+                        value = serverToken,
+                        onValueChange = { serverToken = it },
+                        placeholder = { Text("Server token বসান…") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        colors = fieldColors,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("server_token_input")
+                    )
+                    Button(
+                        onClick = { actions.onPairServer(serverToken); serverToken = "" },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("server_pair_button")
+                    ) { Text("Server-এর সঙ্গে Pair করুন") }
+                }
+            }
+        }
 
         // Gemini Live Voice Model quick selector
         Card(

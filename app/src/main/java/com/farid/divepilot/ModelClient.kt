@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
 class ModelException(message: String, val httpCode: Int = 0) : Exception(message)
 
 data class ModelLane(val label: String, val baseUrl: String, val model: String, val apiKey: String,
-                     val priority: Int = 0, val vision: Boolean = true)
+                     val priority: Int = 0, val vision: Boolean = true, val pairingId: String = "")
 
 data class LaneHealth(
     val label: String,
@@ -74,9 +74,11 @@ object FailoverPolicy {
         val seenKeys = HashSet<String>()
         val byProvider = LinkedHashMap<String, MutableList<ModelLane>>()
         for (lane in lanes) {
-            if (lane.apiKey.isBlank()) continue
             val provider = providerKeyOf(lane.baseUrl)
-            val uniq = "$provider|${lane.apiKey}"
+            // Keyless/server lanes have no key: sample each model once so
+            // every provider name (Kilo, Server FreeAI, ...) is tested/shown.
+            val uniq = if (lane.apiKey.isBlank()) "$provider|${lane.model}"
+                       else "$provider|${lane.apiKey}"
             if (seenKeys.add(uniq)) {
                 byProvider.getOrPut(provider) { ArrayList() }.add(lane)
             }
@@ -127,8 +129,8 @@ object ModelClient {
         .build()
     private val testHttpClient = httpClient.newBuilder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(75, TimeUnit.SECONDS)
         .build()
 
     @Volatile private var activeCall: Call? = null
@@ -246,7 +248,7 @@ object ModelClient {
         screenText: String, jpegBase64: String?,
         log: (String) -> Unit, isStopped: () -> Boolean,
         onTiming: (String, Long) -> Unit = { _, _ -> },
-        tokenSaver: Boolean = true
+        tokenSaver: Boolean = true, pairingId: String = ""
     ): AgentAction {
         if (lanes.isEmpty()) throw ModelException("কোনো lane নেই — key বসান বা keyless lane চালু করুন")
         val now = System.currentTimeMillis()
@@ -283,7 +285,7 @@ object ModelClient {
                 val action = nextAction(
                     lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText,
                     if (lane.vision) jpegBase64 else null,
-                    tokenSaver = tokenSaver
+                    tokenSaver = tokenSaver, pairingId = lane.pairingId
                 )
                 if (action.action == "need_screenshot" && !lane.vision && jpegBase64 != null) {
                     throw ModelException("text lane screenshot চেয়েছে — vision lane-এ যাচ্ছি")
@@ -574,7 +576,7 @@ Rules:
     }
 
     /** Tiny key/model check without a screenshot. Blocking. */
-    fun testConnection(baseUrl: String, apiKey: String, model: String): String {
+    fun testConnection(baseUrl: String, apiKey: String, model: String, pairingId: String = ""): String {
         val url = FailoverPolicy.chatCompletionsUrl(baseUrl)
         val body = JSONObject().apply {
             put("model", model); put("temperature", 0); put("max_tokens", 16)
@@ -586,6 +588,7 @@ Rules:
             .url(url)
             .post(body.toString().toRequestBody(jsonMediaType))
         if (apiKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer $apiKey")
+        if (pairingId.isNotBlank()) reqBuilder.header("x-nexus-pairing", pairingId)
         val t0 = System.currentTimeMillis()
         testHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val code = resp.code

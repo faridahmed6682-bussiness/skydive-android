@@ -30,6 +30,7 @@ data class DivePilotUiState(
     val hasOpenRouterKey: Boolean = false,
     val hasGithubToken: Boolean = false,
     val hasGroundingKey: Boolean = false,
+    val hasServerPairing: Boolean = false,
 
     val presetIndex: Int = 0,
     val baseUrl: String = "",
@@ -114,6 +115,8 @@ class DivePilotActions(
     val onClearKeyPools: () -> Unit,
     val onTestSelectedModel: (baseUrl: String, model: String, mainKey: String) -> Unit,
     val onTestAllLanes: () -> Unit,
+    val onPairServer: (String) -> Unit,
+    val onUnpairServer: () -> Unit,
 
     val onToggleTraining: () -> Unit,
     val onClearTraining: () -> Unit,

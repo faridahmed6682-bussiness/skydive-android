@@ -335,6 +335,12 @@ class Settings(context: Context) {
     fun groundingKey(): String = readEncrypted("groundingKeyEnc").ifBlank { apiKey() }
     fun hasGroundingKey(): Boolean = readEncrypted("groundingKeyEnc").isNotBlank()
 
+    var serverBaseUrl: String
+        get() = prefs.getString("serverBaseUrl", ServerFreeClient.DEFAULT_BASE) ?: ServerFreeClient.DEFAULT_BASE
+        set(v) = prefs.edit().putString("serverBaseUrl", v.trim().trimEnd('/')).apply()
+    fun saveServerPairing(id: String) = saveEncrypted("serverPairingEnc", id)
+    fun serverPairing(): String = readEncrypted("serverPairingEnc")
+    fun hasServerPairing(): Boolean = serverPairing().isNotBlank()
     fun saveApiKey(key: String) { saveEncrypted("apiKeyEnc", key) }
     fun saveGeminiKey(key: String) { saveEncrypted("geminiKeyEnc", key) }
     fun saveGroqKey(key: String) { saveEncrypted("groqKeyEnc", key) }
@@ -438,11 +444,12 @@ class Settings(context: Context) {
     fun lanes(): List<ModelLane> {
         val out = ArrayList<ModelLane>()
         fun add(label: String, base: String, model: String, key: String,
-                priority: Int = 0, vision: Boolean = true, keyless: Boolean = false) {
+                priority: Int = 0, vision: Boolean = true, keyless: Boolean = false,
+                pairingId: String = "") {
             if (base.isBlank() || model.isBlank()) return
             if (key.isBlank() && !keyless) return
             if (out.any { it.baseUrl == base && it.model == model && it.apiKey == key }) return
-            out.add(ModelLane(label, base, model, key, priority, vision))
+            out.add(ModelLane(label, base, model, key, priority, vision, pairingId))
         }
         // Selected inherits its provider tier/vision; a stored generic key is
         // never sent to a known free-provider host (key-leak guard).
@@ -475,6 +482,15 @@ class Settings(context: Context) {
                     val key = rawKey
                     add(if (keys.size > 1) "$label #${i + 1}" else label, base, m, key, p.priority, m in p.visionModels)
                 }
+            }
+        }
+        // Server free lanes: keys stay on the Website Builder server;
+        // this app only presents its pairing id. Text-only (no screenshot).
+        val pairing = serverPairing()
+        if (pairing.isNotBlank()) {
+            for ((laneId, label, prio) in ServerFreeClient.lanes) {
+                add(label, serverBaseUrl, "free:$laneId", "", prio,
+                    vision = false, keyless = true, pairingId = pairing)
             }
         }
         return out

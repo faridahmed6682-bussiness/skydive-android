@@ -52,6 +52,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         settings = Settings(this)
+        // Wake the Website Builder server immediately on open so server
+        // free lanes are ready by the time a task starts.
+        ServerFreeClient.wake(settings.serverBaseUrl)
         trainingStore = TrainingStore.get(this)
         macroStore = MacroStore.get(this)
 
@@ -501,6 +504,28 @@ class MainActivity : ComponentActivity() {
             }.start()
         },
         onTestAllLanes = { testAllLanes() },
+        onPairServer = { token ->
+            if (token.isBlank()) { toast("Server token দিন"); return@DivePilotActions }
+            appendLog("🔗 Server-এর সঙ্গে pair হচ্ছে… (Render জাগতে সময় লাগতে পারে)")
+            Thread {
+                try {
+                    val id = ServerFreeClient.pair(settings.serverBaseUrl, token)
+                    settings.saveServerPairing(id)
+                    runOnUiThread {
+                        appendLog("✅ Server pair হয়েছে — ৯টা server free lane চালু (key server-এই থাকে)")
+                        toast("Server free lane চালু")
+                        refreshAllState()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { appendLog("❌ Pairing ব্যর্থ: ${e.message}"); refreshAllState() }
+                }
+            }.start()
+        },
+        onUnpairServer = {
+            settings.saveServerPairing("")
+            appendLog("🔌 Server pairing মুছে ফেলা হয়েছে")
+            refreshAllState()
+        },
         onToggleTraining = { setTraining(!trainingActive) },
         onClearTraining = {
             trainingStore.clear()
@@ -587,6 +612,7 @@ class MainActivity : ComponentActivity() {
                 hasOpenRouterKey = settings.openRouterKey().isNotBlank(),
                 hasGithubToken = settings.hasGithubToken(),
                 hasGroundingKey = settings.hasGroundingKey(),
+                hasServerPairing = settings.hasServerPairing(),
                 presetIndex = settings.presetIndex,
                 baseUrl = settings.baseUrl,
                 model = settings.model,
@@ -652,7 +678,7 @@ class MainActivity : ComponentActivity() {
             var ok = 0
             for (lane in lanes) {
                 val result = try {
-                    ModelClient.testConnection(lane.baseUrl, lane.apiKey, lane.model)
+                    ModelClient.testConnection(lane.baseUrl, lane.apiKey, lane.model, lane.pairingId)
                 } catch (e: Exception) { "❌ ${e.message}" }
                 if (result.startsWith("✅")) ok++
                 appendLog("${if (result.startsWith("✅")) "✅" else "❌"} ${lane.label} — ${result.take(90)}")

@@ -34,6 +34,18 @@ class FreeProvidersTest {
         }
     }
 
+    @Test fun serverLanesNineProvidersCautionLast() {
+        assertEquals(
+            listOf("zai","freeai","bazaarlink","aihorde","sealion","kilo","xkiro","agnes","nara"),
+            ServerFreeClient.lanes.map { it.first }
+        )
+        assertTrue(ServerFreeClient.lanes.all { it.second.isNotBlank() })
+        val cleanMax = ServerFreeClient.lanes.take(5).maxOf { it.third }
+        assertTrue(ServerFreeClient.lanes.drop(5).all { it.third > cleanMax })
+        assertEquals("https://website-builder-agent-1vp3.onrender.com",
+            ServerFreeClient.originOf(ServerFreeClient.DEFAULT_BASE))
+    }
+
     @Test fun everyProviderHasHttpsBaseAndModel() {
         for (p in FreeProviders.all) {
             assertTrue(p.id, p.baseUrl.startsWith("https://"))
