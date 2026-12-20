@@ -602,6 +602,9 @@ class OverlayController(private val context: Context) {
         private val visualPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#AA34D399"); style = Paint.Style.STROKE; strokeWidth = 2.5f
         }
+        private val ocrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#AAA78BFA"); style = Paint.Style.STROKE; strokeWidth = 2.5f
+        }
         private val tagBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#CC070D18"); style = Paint.Style.FILL
         }
@@ -610,7 +613,9 @@ class OverlayController(private val context: Context) {
         }
 
         fun update(list: List<ScreenElement>) {
-            elements = list.filter { it.kind == "button" || it.kind == "input" }.take(35)
+            elements = list.filter {
+                it.kind == "button" || it.kind == "input" || it.id.startsWith("v") || it.id.startsWith("o")
+            }.take(40)
             invalidate()
         }
 
@@ -627,6 +632,7 @@ class OverlayController(private val context: Context) {
                 if (r - l < 8f || b - t < 8f) continue
                 val paint = when {
                     el.id.startsWith("v") -> visualPaint
+                    el.id.startsWith("o") -> ocrPaint
                     el.kind == "input" -> inputPaint
                     else -> btnPaint
                 }

@@ -1,8 +1,11 @@
 package com.farid.divepilot.ui
 
+import com.farid.divepilot.BenchmarkReport
 import com.farid.divepilot.LaneHealth
 import com.farid.divepilot.LearnedSpot
+import com.farid.divepilot.SavedMacro
 import com.farid.divepilot.TaskCheckpoint
+import com.farid.divepilot.TokenStats
 
 enum class DivePilotTab(val label: String) {
     HOME("হোম"),
@@ -24,6 +27,7 @@ data class DivePilotUiState(
     val hasGroqKey: Boolean = false,
     val hasOpenRouterKey: Boolean = false,
     val hasGithubToken: Boolean = false,
+    val hasGroundingKey: Boolean = false,
 
     val presetIndex: Int = 0,
     val baseUrl: String = "",
@@ -43,6 +47,13 @@ data class DivePilotUiState(
     val approveEveryTap: Boolean = false,
     val showBubble: Boolean = false,
     val debugOverlay: Boolean = false,
+    val ocrFallbackEnabled: Boolean = true,
+    val macrosEnabled: Boolean = true,
+    val tokenSaverEnabled: Boolean = true,
+    val tokenStats: TokenStats = TokenStats(),
+    val groundingEnabled: Boolean = false,
+    val groundingBaseUrl: String = "",
+    val groundingModel: String = "UI-TARS-1.5-7B",
     val omniParserUrl: String = "",
     val onboardingDone: Boolean = true,
 
@@ -54,6 +65,9 @@ data class DivePilotUiState(
     val trainingActive: Boolean = false,
     val trainingSummary: String = "",
     val learnedSpots: List<LearnedSpot> = emptyList(),
+    val savedMacros: List<SavedMacro> = emptyList(),
+    val benchmarkReport: BenchmarkReport? = null,
+    val runningBenchmark: Boolean = false,
     val logs: List<String> = emptyList()
 ) {
     val readinessCount: Int
@@ -72,6 +86,11 @@ class DivePilotActions(
     val onApproveEveryTapChange: (Boolean) -> Unit,
     val onShowBubbleChange: (Boolean) -> Unit,
     val onDebugOverlayChange: (Boolean) -> Unit,
+    val onOcrFallbackChange: (Boolean) -> Unit,
+    val onMacrosEnabledChange: (Boolean) -> Unit,
+    val onTokenSaverChange: (Boolean) -> Unit,
+    val onResetTokenStats: () -> Unit,
+    val onSaveGrounding: (enabled: Boolean, baseUrl: String, model: String, key: String) -> Unit,
     val onSaveOmniParserUrl: (String) -> Unit,
     val onFinishOnboarding: () -> Unit,
 
@@ -92,6 +111,11 @@ class DivePilotActions(
     val onToggleTraining: () -> Unit,
     val onClearTraining: () -> Unit,
     val onDeleteSpot: (LearnedSpot) -> Unit,
+    val onRunMacro: (SavedMacro) -> Unit,
+    val onToggleMacro: (SavedMacro, Boolean) -> Unit,
+    val onDeleteMacro: (SavedMacro) -> Unit,
+    val onClearMacros: () -> Unit,
+    val onRunBenchmark: () -> Unit,
     val onUploadGithub: (repo: String, token: String) -> Unit,
     val onClearLogs: () -> Unit
 )

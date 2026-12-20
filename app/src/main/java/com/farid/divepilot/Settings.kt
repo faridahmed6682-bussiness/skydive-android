@@ -113,6 +113,27 @@ class Settings(context: Context) {
     var debugOverlay: Boolean
         get() = prefs.getBoolean("debugOverlay", false)
         set(v) = prefs.edit().putBoolean("debugOverlay", v).apply()
+    var ocrFallbackEnabled: Boolean
+        get() = prefs.getBoolean("ocrFallbackEnabled", true)
+        set(v) = prefs.edit().putBoolean("ocrFallbackEnabled", v).apply()
+    var macrosEnabled: Boolean
+        get() = prefs.getBoolean("macrosEnabled", true)
+        set(v) = prefs.edit().putBoolean("macrosEnabled", v).apply()
+    var tokenSaverEnabled: Boolean
+        get() = prefs.getBoolean("tokenSaverEnabled", true)
+        set(v) = prefs.edit().putBoolean("tokenSaverEnabled", v).apply()
+    var groundingEnabled: Boolean
+        get() = prefs.getBoolean("groundingEnabled", false)
+        set(v) = prefs.edit().putBoolean("groundingEnabled", v).apply()
+    var groundingBaseUrl: String
+        get() = prefs.getString("groundingBaseUrl", "") ?: ""
+        set(v) = prefs.edit().putString("groundingBaseUrl", v.trim()).apply()
+    var groundingModel: String
+        get() = prefs.getString("groundingModel", "UI-TARS-1.5-7B") ?: "UI-TARS-1.5-7B"
+        set(v) = prefs.edit().putString("groundingModel", v.trim()).apply()
+    fun saveGroundingKey(key: String) = saveEncrypted("groundingKeyEnc", key)
+    fun groundingKey(): String = readEncrypted("groundingKeyEnc").ifBlank { apiKey() }
+    fun hasGroundingKey(): Boolean = readEncrypted("groundingKeyEnc").isNotBlank()
 
     fun saveApiKey(key: String) = saveEncrypted("apiKeyEnc", key)
     fun saveGeminiKey(key: String) = saveEncrypted("geminiKeyEnc", key)

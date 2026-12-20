@@ -18,12 +18,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AssistChip
@@ -40,6 +42,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -73,11 +76,16 @@ fun ModelsTab(
     var keysExpanded by remember { mutableStateOf(!state.hasApiKey && state.lanes.isEmpty()) }
     var bulkExpanded by remember { mutableStateOf(false) }
     var omniExpanded by remember { mutableStateOf(false) }
+    var groundingExpanded by remember { mutableStateOf(false) }
 
     var baseUrl by remember(state.baseUrl) { mutableStateOf(state.baseUrl) }
     var model by remember(state.model) { mutableStateOf(state.model) }
     var liveModel by remember(state.liveModel) { mutableStateOf(state.liveModel) }
     var omniUrl by remember(state.omniParserUrl) { mutableStateOf(state.omniParserUrl) }
+    var groundingEnabled by remember(state.groundingEnabled) { mutableStateOf(state.groundingEnabled) }
+    var groundingUrl by remember(state.groundingBaseUrl) { mutableStateOf(state.groundingBaseUrl) }
+    var groundingModel by remember(state.groundingModel) { mutableStateOf(state.groundingModel) }
+    var groundingKey by remember { mutableStateOf("") }
     var mainKey by remember { mutableStateOf("") }
     var geminiKey by remember { mutableStateOf("") }
     var groqKey by remember { mutableStateOf("") }
@@ -432,6 +440,154 @@ fun ModelsTab(
                                 .height(48.dp)
                                 .testTag("save_omniparser_button")
                         ) { Text("URL সেভ করুন") }
+                    }
+                }
+            }
+        }
+
+        // On-Device ML Kit OCR Fallback Card (Zero-server, offline)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(
+                1.dp,
+                if (state.ocrFallbackEnabled) PilotEmerald.copy(alpha = 0.45f) else CockpitBorder
+            ),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { actions.onOcrFallbackChange(!state.ocrFallbackEnabled) }
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.TextFields,
+                    contentDescription = null,
+                    tint = if (state.ocrFallbackEnabled) PilotEmerald else PilotMuted,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("On-Device OCR Fallback (ML Kit)", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "সার্ভার ছাড়াই গেম/Flutter/Canvas স্ক্রিনের লেখা পড়ে (o# বক্স)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PilotMuted
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = state.ocrFallbackEnabled,
+                    onCheckedChange = actions.onOcrFallbackChange,
+                    modifier = Modifier.testTag("ocr_fallback_switch")
+                )
+            }
+        }
+
+        // Dual-Model Split (Planner + Grounding) Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(
+                1.dp,
+                if (state.groundingEnabled && state.groundingBaseUrl.isNotBlank())
+                    PilotEmerald.copy(alpha = 0.45f) else CockpitBorder
+            ),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { groundingExpanded = !groundingExpanded }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.CenterFocusStrong,
+                        contentDescription = null,
+                        tint = if (state.groundingEnabled && state.groundingBaseUrl.isNotBlank()) PilotEmerald else PilotCyan,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Dual-Model Grounding (UI-TARS)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (state.groundingEnabled && state.groundingBaseUrl.isNotBlank())
+                                "চালু — ${state.groundingModel}"
+                            else "Planner + আলাদা Grounding মডেলে নির্ভুল (x,y) ট্যাপ",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                    Icon(
+                        imageVector = if (groundingExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = PilotMuted
+                    )
+                }
+                AnimatedVisibility(visible = groundingExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Grounding লেন সক্রিয় করুন", style = MaterialTheme.typography.bodyMedium)
+                            Switch(
+                                checked = groundingEnabled,
+                                onCheckedChange = { groundingEnabled = it },
+                                modifier = Modifier.testTag("grounding_enabled_switch")
+                            )
+                        }
+                        Text(
+                            "অনিশ্চিত ট্যাপ বা NO_CHANGE হলে আলাদা ভিশন মডেল (UI-TARS-1.5 / AutoGLM-Phone-9B) সঠিক x,y বের করবে।",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                        OutlinedTextField(
+                            value = groundingUrl,
+                            onValueChange = { groundingUrl = it },
+                            label = { Text("Grounding Base URL (OpenAI-compatible)") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("grounding_url_input")
+                        )
+                        OutlinedTextField(
+                            value = groundingModel,
+                            onValueChange = { groundingModel = it },
+                            label = { Text("Model (e.g. UI-TARS-1.5-7B)") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("grounding_model_input")
+                        )
+                        SecretField(
+                            value = groundingKey,
+                            onValueChange = { groundingKey = it },
+                            label = if (state.hasGroundingKey) "Grounding Key (সেভ আছে)" else "Grounding Key (খালি রাখলে Primary key ব্যবহার)",
+                            colors = fieldColors
+                        )
+                        Button(
+                            onClick = {
+                                actions.onSaveGrounding(groundingEnabled, groundingUrl, groundingModel, groundingKey)
+                                groundingKey = ""
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("save_grounding_button")
+                        ) { Text("Grounding সেভ করুন") }
                     }
                 }
             }

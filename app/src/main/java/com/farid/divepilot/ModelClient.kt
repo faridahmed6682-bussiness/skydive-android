@@ -109,7 +109,8 @@ object ModelClient {
         lanes: List<ModelLane>, goal: String, history: List<String>,
         screenText: String, jpegBase64: String?,
         log: (String) -> Unit, isStopped: () -> Boolean,
-        onTiming: (String, Long) -> Unit = { _, _ -> }
+        onTiming: (String, Long) -> Unit = { _, _ -> },
+        tokenSaver: Boolean = true
     ): AgentAction {
         if (lanes.isEmpty()) throw ModelException("কোনো API key নেই — Gemini/Groq/OpenRouter key বসান")
         val now = System.currentTimeMillis()
@@ -123,7 +124,10 @@ object ModelClient {
             val id = laneId(lane)
             val t0 = System.currentTimeMillis()
             try {
-                val action = nextAction(lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText, jpegBase64)
+                val action = nextAction(
+                    lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText, jpegBase64,
+                    tokenSaver = tokenSaver
+                )
                 val elapsed = System.currentTimeMillis() - t0
                 recordLatency(id, elapsed)
                 onTiming(lane.label, elapsed)
@@ -152,15 +156,20 @@ object ModelClient {
         try { activeCall?.cancel() } catch (_: Exception) {}
     }
 
-    fun screenshotBase64(bitmap: Bitmap, marks: List<ScreenElement> = emptyList()): String {
-        val maxW = 540
+    fun screenshotBase64(
+        bitmap: Bitmap,
+        marks: List<ScreenElement> = emptyList(),
+        maxDetail: Boolean = false
+    ): String {
+        val maxW = if (maxDetail) 540 else 460
+        val quality = if (maxDetail) 55 else 44
         val scaled = if (bitmap.width > maxW) {
             val h = (bitmap.height.toFloat() * maxW / bitmap.width).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(bitmap, maxW, h, true)
         } else bitmap
         val target = if (marks.isNotEmpty()) drawSetOfMarks(scaled, marks) else scaled
         val out = ByteArrayOutputStream()
-        target.compress(Bitmap.CompressFormat.JPEG, 50, out)
+        target.compress(Bitmap.CompressFormat.JPEG, quality, out)
         if (target !== scaled) target.recycle()
         if (scaled !== bitmap) scaled.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
@@ -172,8 +181,9 @@ object ModelClient {
         val canvas = Canvas(canvasBmp)
         val w = canvasBmp.width.toFloat()
         val h = canvasBmp.height.toFloat()
-        val interactive = elements.filter { it.kind == "button" || it.kind == "input" }.take(40)
-            .ifEmpty { elements.take(30) }
+        val interactive = elements.filter {
+            it.kind == "button" || it.kind == "input" || it.id.startsWith("v") || it.id.startsWith("o")
+        }.take(45).ifEmpty { elements.take(30) }
         val btnStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#CC22D3EE"); style = Paint.Style.STROKE; strokeWidth = 2f
         }
@@ -182,6 +192,9 @@ object ModelClient {
         }
         val visualStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#CC34D399"); style = Paint.Style.STROKE; strokeWidth = 2f
+        }
+        val ocrStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CCA78BFA"); style = Paint.Style.STROKE; strokeWidth = 2f
         }
         val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#DC0B1220"); style = Paint.Style.FILL
@@ -196,13 +209,15 @@ object ModelClient {
             val b = el.bottom * h / 1000f
             if (r - l < 4f || b - t < 4f) continue
             val isVisual = el.id.startsWith("v")
+            val isOcr = el.id.startsWith("o")
             val paint = when {
                 isVisual -> visualStroke
+                isOcr -> ocrStroke
                 el.kind == "input" -> inpStroke
                 else -> btnStroke
             }
             canvas.drawRect(l, t, r, b, paint)
-            val num = if (isVisual) el.id else el.id.removePrefix("e")
+            val num = if (isVisual || isOcr) el.id else el.id.removePrefix("e")
             val tw = badgeText.measureText(num)
             val bw = tw + 10f
             val bh = 22f
@@ -214,12 +229,17 @@ object ModelClient {
         return canvasBmp
     }
 
-    private fun systemPrompt(): String = """
+    private fun systemPrompt(compact: Boolean): String = if (compact) """
+DivePilot Android agent. Reply ONE JSON only (no prose/fence):
+{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
+Elements: "id kind x,y label" (b=button,i=input,t=text,v=visual,o=ocr). Prefer "id" over x,y. Screenshot boxes: cyan/amber=e#, green=v#, violet=o#.
+Rules: type only into focused field. [Reflection] NO_CHANGE=>try other element/scroll/back. Never enter password/OTP/PIN; use takeover for login/OTP/CAPTCHA/payment. sensitive=true for money/send/delete/install. done only when visibly complete; keep reason brief Bengali only for done/ask/takeover/tap. need_screenshot only in text-only mode if visual info needed.
+""".trimIndent() else """
 You are DivePilot, an Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:
 {"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","subgoal":"optional active sub-goal","sensitive":false,"confidence":0.9}
 Rules:
-- Screen elements look like [e1 button @ x,y] Label #resourceId (state). Visual fallback elements (from OmniParser when accessibility is sparse) look like [v1 button @ x,y] label. PREFER returning "id":"e1" or "id":"v1"; fallback to x,y only for unmarked targets.
-- When a screenshot is attached, cyan/amber numbered boxes match e# IDs (badge "3" = "e3") and green boxes match v# visual IDs.
+- Screen elements look like [e1 button @ x,y] Label #resourceId (state). Visual fallback elements (OmniParser) look like [v1 button @ x,y] label. On-device OCR fallback elements look like [o1 text @ x,y] text #ocr. PREFER returning "id":"e1", "id":"v1", or "id":"o1"; fallback to x,y only for unmarked targets.
+- When a screenshot is attached, cyan/amber numbered boxes match e# IDs (badge "3" = "e3"), green boxes match v# visual IDs, and violet boxes match o# OCR text IDs.
 - Pay attention to [Reflection] notes in history — if NO_CHANGE happened, try a DIFFERENT control, scroll, or back instead of repeating the same tap.
 - type: first tap the field in an earlier step; when focused, use type with text. Include id or x,y of the field if listed.
 - swipe: x,y start, x2,y2 end. scroll_down/scroll_up need no coordinates.
@@ -236,23 +256,26 @@ Rules:
     /** Blocking call; run on a background thread. */
     fun nextAction(
         baseUrl: String, apiKey: String, model: String,
-        goal: String, history: List<String>, screenText: String, jpegBase64: String?
+        goal: String, history: List<String>, screenText: String, jpegBase64: String?,
+        tokenSaver: Boolean = true
     ): AgentAction {
         val url = baseUrl.trimEnd('/') + "/chat/completions"
+        val sys = systemPrompt(tokenSaver)
         val userText = buildString {
-            append("Goal: ").append(goal).append("\n")
+            append("Goal: ").append(goal).append('\n')
             if (history.isNotEmpty()) {
-                append("Steps already done:\n")
-                history.takeLast(12).forEach { append("- ").append(it).append("\n") }
+                append(if (tokenSaver) "Done:\n" else "Steps already done:\n")
+                val limit = if (tokenSaver) 7 else 12
+                history.takeLast(limit).forEach { append("- ").append(it).append('\n') }
             }
             if (screenText.isNotBlank()) {
-                append("Screen elements (accessibility, exact centres):\n")
-                append(screenText.take(6000)).append("\n")
+                append(if (tokenSaver) "UI:\n" else "Screen elements (accessibility, exact centres):\n")
+                append(screenText.take(if (tokenSaver) 3400 else 6000)).append('\n')
             }
             if (jpegBase64 != null) {
-                append("Screenshot attached. Reply with the single JSON action now.")
+                append(if (tokenSaver) "Image attached. JSON only." else "Screenshot attached. Reply with the single JSON action now.")
             } else {
-                append("Fast text-only mode (no screenshot). Use Screen elements above, or reply need_screenshot if visual info is required. Reply with the single JSON action now.")
+                append(if (tokenSaver) "Text-only. Use UI or need_screenshot. JSON only." else "Fast text-only mode (no screenshot). Use Screen elements above, or reply need_screenshot if visual info is required. Reply with the single JSON action now.")
             }
         }
         val userContent: Any = if (jpegBase64 != null) {
@@ -271,10 +294,10 @@ Rules:
         val body = JSONObject().apply {
             put("model", model)
             put("temperature", 0)
-            put("max_tokens", 280)
+            put("max_tokens", if (tokenSaver) 160 else 280)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
-                    put("role", "system"); put("content", systemPrompt())
+                    put("role", "system"); put("content", sys)
                 })
                 put(JSONObject().apply {
                     put("role", "user"); put("content", userContent)
@@ -301,7 +324,8 @@ Rules:
                     }
                     throw ModelException("$hint (HTTP $code)", code)
                 }
-                val message = JSONObject(text)
+                val root = JSONObject(text)
+                val message = root
                     .getJSONArray("choices").getJSONObject(0)
                     .getJSONObject("message")
                 val content = when (val c = message.opt("content")) {
@@ -313,6 +337,18 @@ Rules:
                         }
                     }
                     else -> ""
+                }
+                // Track real API token usage when provided; fallback to char-based estimate.
+                val usage = root.optJSONObject("usage")
+                val estImg = if (jpegBase64 != null) 258L else 0L
+                val promptTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0L }
+                    ?: (TokenTracker.estimateTokens(sys + userText) + estImg)
+                val completionTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0L }
+                    ?: TokenTracker.estimateTokens(content)
+                TokenTracker.recordCall(promptTok, completionTok)
+                if (tokenSaver) {
+                    val verbosePromptTok = TokenTracker.estimateTokens(systemPrompt(false))
+                    TokenTracker.recordSaved((verbosePromptTok - TokenTracker.estimateTokens(sys)).coerceAtLeast(0L))
                 }
                 return ActionParser.parse(content)
                     ?: throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")

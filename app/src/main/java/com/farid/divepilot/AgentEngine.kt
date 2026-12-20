@@ -70,6 +70,9 @@ class AgentEngine(
     private fun runLoop(goal: String, resumeHistory: List<String>, resumeStep: Int) {
         val history = ArrayList<String>(resumeHistory)
         var currentStep = resumeStep
+        val runStartMs = System.currentTimeMillis()
+        val macroRecorder = if (resumeHistory.isEmpty() && settings.macrosEnabled) MacroRecorder(goal) else null
+        TokenTracker.resetTask()
         try {
             if (resumeHistory.isNotEmpty()) {
                 log("🔄 আগের কাজ resume হচ্ছে ধাপ $resumeStep থেকে: $goal")
@@ -91,12 +94,41 @@ class AgentEngine(
                     log("⚡ Fast-path: ${describe(quick)}")
                     val qRes = execute(quick, a11yQuick, qw, qh)
                     if (qRes.ok) {
+                        TokenTracker.recordZeroLlmHit(700L)
                         outcome = "done"
                         overlay.showStatus("✅ শেষ")
                         log("✅ ${quick.reason}")
                         speak("হয়ে গেছে")
                         main.postDelayed({ overlay.hideStatus() }, 1800)
                         return
+                    }
+                }
+                // Zero-LLM direct label match (e.g. "Search চাপো", "tap Play") — still runs SafetyGate!
+                if (a11yQuick != null) {
+                    val liveElems = a11yQuick.screenElements()
+                    val directTap = DirectLabelMatcher.match(goal, liveElems)
+                    if (directTap != null && directTap.x in 0..1000 && directTap.y in 0..1000) {
+                        val (dw, dh) = a11yQuick.realScreenSize()
+                        val targetText = a11yQuick.nodeTextAt(directTap.x * dw / 1000, directTap.y * dh / 1000)
+                        val needsGate = settings.approveEveryTap || SafetyGate.needsApproval(directTap, goal, targetText)
+                        val approved = if (needsGate) awaitApproval(directTap, targetText) else true
+                        overlay.hideMarker()
+                        if (approved && !stopRequested) {
+                            val dRes = execute(directTap, a11yQuick, dw, dh)
+                            if (dRes.ok) {
+                                TokenTracker.recordZeroLlmHit(850L)
+                                outcome = "done"
+                                overlay.showStatus("✅ ${directTap.reason}")
+                                log("⚡ Direct Tap (0 LLM): ${directTap.reason} [${directTap.targetId}]")
+                                speak("হয়ে গেছে")
+                                main.postDelayed({ overlay.hideStatus() }, 1800)
+                                return
+                            }
+                        } else if (!stopRequested) {
+                            outcome = "stopped"
+                            log("🛑 অনুমতি মেলেনি — থামলাম")
+                            return
+                        }
                     }
                 }
             }
@@ -107,6 +139,7 @@ class AgentEngine(
                     history.add("executed direct Android intent: $desc")
                     waitForPackageChange(pkgBeforeLaunch, 1500L)
                     if (!hasFollowUpAction(goal)) {
+                        TokenTracker.recordZeroLlmHit(1200L)
                         outcome = "done"
                         overlay.showStatus("✅ $desc")
                         log("✅ $desc")
@@ -126,6 +159,7 @@ class AgentEngine(
                 if (resumeHistory.isEmpty() && FastLocalPlanner.isOpenOnlyGoal(goal) &&
                     PilotAccessibilityService.currentPackage != pkgBeforeAppLaunch
                 ) {
+                    TokenTracker.recordZeroLlmHit(900L)
                     outcome = "done"
                     overlay.showStatus("✅ $app খোলা হয়েছে")
                     log("✅ $app খোলা হয়েছে")
@@ -134,6 +168,16 @@ class AgentEngine(
                     return
                 }
                 Thread.sleep(180)
+            }
+            // AppAgentX Macro Replay: zero-LLM replay of previously learned safe multi-step workflows.
+            if (resumeHistory.isEmpty() && settings.macrosEnabled) {
+                val matchedMacro = macroStore.findMatch(goal)
+                if (matchedMacro != null) {
+                    val replayOk = replayMacro(matchedMacro, goal)
+                    if (replayOk) return
+                    if (stopRequested) return
+                    history.add("macro replay did not complete; continue cleanly with the live model")
+                }
             }
             overlay.showStatus("🪂 ভাবছি…", showStop = true)
             val maxSteps = settings.maxSteps
@@ -170,6 +214,7 @@ class AgentEngine(
                 var w: Int
                 var h: Int
                 var b64: String? = null
+                var cleanJpegForGrounding: String? = null
                 var blackFrame = false
                 var combinedElems: List<ScreenElement> = screenElems
 
@@ -199,15 +244,37 @@ class AgentEngine(
                     // Coordinate scaling must match the actual captured frame.
                     w = bitmap.width; h = bitmap.height
                     blackFrame = isNearBlack(bitmap)
-                    if (!blackFrame && !richTree && settings.omniParserUrl.isNotBlank()) {
-                        val rawJpeg = ModelClient.screenshotBase64(bitmap, emptyList())
-                        val visualElems = OmniParserClient.parseScreenshot(settings.omniParserUrl, rawJpeg)
-                        if (visualElems.isNotEmpty()) {
-                            combinedElems = screenElems + visualElems
-                            log("👁️ OmniParser: ${visualElems.size}টা visual element শনাক্ত")
-                        }
+                    val needCleanShot = !blackFrame && (
+                        (!richTree && settings.omniParserUrl.isNotBlank()) ||
+                            (settings.groundingEnabled && settings.groundingBaseUrl.isNotBlank())
+                        )
+                    val rawJpeg = if (needCleanShot) ModelClient.screenshotBase64(bitmap, emptyList()) else null
+                    if (settings.groundingEnabled && settings.groundingBaseUrl.isNotBlank() && !blackFrame) {
+                        cleanJpegForGrounding = rawJpeg
                     }
-                    b64 = ModelClient.screenshotBase64(bitmap, if (blackFrame) emptyList() else combinedElems)
+                    if (!blackFrame && !richTree) {
+                        var extraElems: List<ScreenElement> = emptyList()
+                        if (settings.omniParserUrl.isNotBlank() && rawJpeg != null) {
+                            extraElems = OmniParserClient.parseScreenshot(settings.omniParserUrl, rawJpeg)
+                            if (extraElems.isNotEmpty()) {
+                                log("👁️ OmniParser: ${extraElems.size}টা visual element শনাক্ত")
+                            }
+                        }
+                        if (extraElems.isEmpty() && settings.ocrFallbackEnabled) {
+                            val ocrStart = System.currentTimeMillis()
+                            extraElems = OcrFallback.recognize(bitmap, screenElems)
+                            if (extraElems.isNotEmpty()) {
+                                log("🔤 OCR (on-device): ${extraElems.size}টা লেখা (${System.currentTimeMillis() - ocrStart}ms)")
+                            }
+                        }
+                        if (extraElems.isNotEmpty()) combinedElems = screenElems + extraElems
+                    }
+                    val maxDetailShot = !settings.tokenSaverEnabled || repeatCount >= 2 || lastNoChange
+                    b64 = ModelClient.screenshotBase64(
+                        bitmap,
+                        if (blackFrame) emptyList() else combinedElems,
+                        maxDetail = maxDetailShot
+                    )
                     bitmap.recycle()
                     if (blackFrame && elementsText.isBlank()) {
                         fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
@@ -218,20 +285,34 @@ class AgentEngine(
                     overlay.showStatus("🪂 ধাপ $step/$endStep — দেখছি…", showStop = true)
                     onStepUpdate(step, endStep, goal, phaseLabel)
                 }
-                val combinedText = combinedElems.joinToString("\n") { it.toPromptLine() }
+                val tokenSaver = settings.tokenSaverEnabled
+                val uiPayload = if (tokenSaver) {
+                    val comp = ElementCompressor.compress(combinedElems)
+                    TokenTracker.recordSaved(comp.estimatedSavedTokens)
+                    comp.text
+                } else {
+                    combinedElems.joinToString("\n") { it.toPromptLine() }
+                }
+                val (promptHistory, savedHistTok) = if (tokenSaver) {
+                    HistoryPruner.prune(history, maxRecent = 6)
+                } else {
+                    history to 0L
+                }
+                if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
                 val skillBlock = AppSkillRegistry.promptFor(beforePkg, isStuck = repeatCount >= 2 || lastNoChange)
                 var usedLane = ""
                 var usedMs = 0L
                 val rawAction = try {
                     ModelClient.nextActionWithFailover(
-                        settings.lanes(), goal, history,
-                        "Current app package: $beforePkg\n" +
+                        settings.lanes(), goal, promptHistory,
+                        "Pkg: $beforePkg\n" +
                             plan.promptBlock() +
                             skillBlock +
                             (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
-                            learnedText(screenSig) + combinedText, b64,
+                            learnedText(screenSig, tokenSaver) + uiPayload, b64,
                         log = { log(it) }, isStopped = { stopRequested },
-                        onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms }
+                        onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms },
+                        tokenSaver = tokenSaver
                     )
                 } catch (e: ModelException) {
                     fail("❌ ${e.message}"); return
@@ -239,8 +320,40 @@ class AgentEngine(
                     fail("❌ Network/model error: ${e.message}"); return
                 }
                 if (stopRequested) return
-                val action = ActionParser.resolveTarget(rawAction, combinedElems)
+                var action = ActionParser.resolveTarget(rawAction, combinedElems)
                 val timingTag = if (usedMs > 0) " [${usedMs}ms • $usedLane]" else ""
+                // Dual-Model Split: optional dedicated Grounding lane (UI-TARS / AutoGLM) refines uncertain taps.
+                if (settings.groundingEnabled && settings.groundingBaseUrl.isNotBlank() &&
+                    GroundingClient.shouldGround(action, lastNoChange)
+                ) {
+                    val shot = cleanJpegForGrounding ?: run {
+                        val cap = CaptureService.instance
+                        if (cap != null && !blackFrame) {
+                            overlay.hideStatus(); overlay.hideDebugElements(); overlay.setBubbleVisible(false)
+                            val bmp = cap.captureBitmap()
+                            overlay.setBubbleVisible(true)
+                            if (bmp != null) {
+                                val j = ModelClient.screenshotBase64(bmp, emptyList())
+                                bmp.recycle()
+                                j
+                            } else null
+                        } else null
+                    }
+                    if (!shot.isNullOrBlank()) {
+                        val instruction = action.reason.ifBlank { action.subgoal.ifBlank { goal } }
+                        val grounded = GroundingClient.refineCoordinate(
+                            baseUrl = settings.groundingBaseUrl,
+                            apiKey = settings.groundingKey(),
+                            model = settings.groundingModel,
+                            instruction = instruction,
+                            cleanJpegBase64 = shot
+                        )
+                        if (grounded != null) {
+                            log("🎯 Grounding: (${action.x},${action.y}) → (${grounded.x},${grounded.y}) [${grounded.elapsedMs}ms]")
+                            action = action.copy(x = grounded.x, y = grounded.y, targetId = "")
+                        }
+                    }
+                }
                 if (action.subgoal.isNotBlank()) {
                     onStepUpdate(step, endStep, goal, action.subgoal.take(30))
                 }
@@ -278,6 +391,14 @@ class AgentEngine(
                 when (action.action) {
                     "done" -> {
                         outcome = "done"
+                        macroRecorder?.buildIfSafe(System.currentTimeMillis() - runStartMs)?.let { saved ->
+                            macroStore.saveOrUpdate(saved)
+                            log("⚡ Macro সেভ হয়েছে (${saved.steps.size} ধাপ) — পরেরবার LLM ছাড়াই চলবে!")
+                        }
+                        val stats = TokenTracker.snapshot()
+                        if (stats.lastTaskCalls > 0) {
+                            log("📊 Token: ${stats.lastTaskTotalTokens} used • ~${stats.lastTaskSavedTokens} saved (${stats.lastTaskSavedPercent}%)")
+                        }
                         overlay.showStatus("✅ শেষ")
                         log("✅ ${action.reason.ifBlank { "কাজ শেষ" }}")
                         speak("কাজ শেষ হয়েছে")
@@ -428,6 +549,17 @@ class AgentEngine(
                 ) {
                     plan = plan.advance()
                 }
+                val matchedEl = combinedElems.firstOrNull {
+                    action.targetId.isNotBlank() && it.id.equals(action.targetId, ignoreCase = true)
+                }
+                macroRecorder?.record(
+                    action = action,
+                    pkg = beforePkg,
+                    targetLabel = matchedEl?.label?.ifBlank { targetText } ?: targetText,
+                    resId = matchedEl?.resId.orEmpty(),
+                    gatedOrSensitive = needsGate || a11y.focusedIsPassword(),
+                    ok = ok
+                )
                 history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
                 history.add(reflection.note)
                 if (reflection.verdict == ReflectionVerdict.NO_CHANGE) {
@@ -520,24 +652,86 @@ class AgentEngine(
     }
 
     private val trainingStore by lazy { TrainingStore.get(context) }
-    private fun learnedText(screenSig: String): String {
+    private val macroStore by lazy { MacroStore.get(context) }
+
+    /** Replay a previously learned non-sensitive macro with live element matching & full safety gating. */
+    private fun replayMacro(macro: SavedMacro, goal: String): Boolean {
+        val a11y = PilotAccessibilityService.instance ?: return false
+        val t0 = System.currentTimeMillis()
+        log("⚡ Macro চালু (${macro.steps.size} ধাপ): ${macro.goal}")
+        overlay.showStatus("⚡ Macro: ${macro.goal.take(26)}", showStop = true)
+        onStepUpdate(1, macro.steps.size, goal, "⚡ Macro replay")
+        for ((idx, step) in macro.steps.withIndex()) {
+            if (stopRequested) return false
+            val liveElems = a11y.screenElements()
+            val action = step.toAgentAction(liveElems)
+            val (w, h) = a11y.realScreenSize()
+            val targetText = if (action.x in 0..1000 && action.y in 0..1000)
+                a11y.nodeTextAt(action.x * w / 1000, action.y * h / 1000) else ""
+            val needsGate = settings.approveEveryTap && action.action in setOf("tap", "long_press", "type") ||
+                SafetyGate.needsApproval(action, goal, targetText) ||
+                (action.action == "type" && a11y.focusedIsPassword())
+            if (needsGate) {
+                val approved = awaitApproval(action, targetText)
+                overlay.hideMarker()
+                if (!approved || stopRequested) {
+                    macroStore.recordReplayOutcome(macro.id, false, System.currentTimeMillis() - t0)
+                    return false
+                }
+            }
+            if (action.x in 0..1000 && action.y in 0..1000 &&
+                action.action in setOf("tap", "long_press", "type")
+            ) {
+                overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, step.targetLabel.take(30))
+                Thread.sleep(60)
+                overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
+            }
+            val before = a11y.screenText()
+            onStepUpdate(idx + 1, macro.steps.size, goal, "⚡ ${step.targetLabel.ifBlank { step.action }}")
+            val res = execute(action, a11y, w, h)
+            overlay.hideMarker()
+            if (!res.ok) {
+                log("⚠️ Macro ধাপ ${idx + 1} ব্যর্থ — AI মোডে যাচ্ছি")
+                macroStore.recordReplayOutcome(macro.id, false, System.currentTimeMillis() - t0)
+                return false
+            }
+            waitForScreenChange(a11y, before, 900L)
+            Thread.sleep(100)
+        }
+        val elapsed = System.currentTimeMillis() - t0
+        macroStore.recordReplayOutcome(macro.id, true, elapsed)
+        TokenTracker.recordZeroLlmHit(macro.steps.size * 650L)
+        outcome = "done"
+        overlay.showStatus("✅ Macro শেষ (${elapsed}ms)")
+        log("✅ Macro সম্পন্ন (${elapsed}ms, 0 LLM call)")
+        speak("হয়ে গেছে")
+        main.postDelayed({ overlay.hideStatus() }, 1800)
+        return true
+    }
+    private fun learnedText(screenSig: String, compact: Boolean): String {
         val pkg = PilotAccessibilityService.currentPackage
+        val cap = if (compact) 8 else 30
         val spots = try {
-            trainingStore.spotsFor(pkg, screenSig).take(30)
+            trainingStore.spotsFor(pkg, screenSig).take(cap)
         } catch (_: Exception) { emptyList() }
         val starter = try {
             trainingStore.starterHintsFor(pkg)
         } catch (_: Exception) { emptyList() }
         return buildString {
             if (starter.isNotEmpty()) {
-                append("App starter UI hints:\n")
-                starter.forEach { append("- ").append(it).append('\n') }
+                append(if (compact) "Hints: " else "App starter UI hints:\n")
+                if (compact) append(starter.joinToString("; ")).append('\n')
+                else starter.forEach { append("- ").append(it).append('\n') }
             }
             if (spots.isNotEmpty()) {
-                append("Learned locations in this app (context-ranked, use exact centres):\n")
+                append(if (compact) "Learned:\n" else "Learned locations in this app (context-ranked, use exact centres):\n")
                 spots.forEach {
-                    val res = if (it.resId.isNotBlank()) " #${it.resId}" else ""
-                    append("[learned @ ${it.x},${it.y}] ${it.label}$res (x${it.count})\n")
+                    if (compact) {
+                        append("L ").append(it.x).append(',').append(it.y).append(' ').append(it.label.take(28)).append('\n')
+                    } else {
+                        val res = if (it.resId.isNotBlank()) " #${it.resId}" else ""
+                        append("[learned @ ${it.x},${it.y}] ${it.label}$res (x${it.count})\n")
+                    }
                 }
             }
         }

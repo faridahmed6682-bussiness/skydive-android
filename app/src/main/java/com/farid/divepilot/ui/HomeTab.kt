@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Savings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.Stop
@@ -409,11 +410,63 @@ fun HomeTab(
                 ToggleRow(
                     icon = Icons.Rounded.GridView,
                     title = "Portal UI Overlay (Debug)",
-                    subtitle = "কাজ চলাকালে screen-এ e#/v# element বক্স দেখাবে",
+                    subtitle = "কাজ চলাকালে screen-এ e#/v#/o# element বক্স দেখাবে",
                     checked = state.debugOverlay,
                     onCheckedChange = actions.onDebugOverlayChange,
                     testTag = "debug_overlay_switch"
                 )
+                ToggleRow(
+                    icon = Icons.Rounded.Savings,
+                    title = "Token Saver মোড",
+                    subtitle = "কমপ্যাক্ট UI ও সংক্ষিপ্ত prompt দিয়ে ~৫০–৭৫% টোকেন বাঁচায়",
+                    checked = state.tokenSaverEnabled,
+                    onCheckedChange = actions.onTokenSaverChange,
+                    testTag = "token_saver_switch"
+                )
+            }
+        }
+
+        // Live Token Telemetry Card
+        val tok = state.tokenStats
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(
+                1.dp,
+                if (tok.savedPercent > 0) PilotEmerald.copy(alpha = 0.35f) else CockpitBorder
+            ),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.Savings,
+                    contentDescription = null,
+                    tint = if (tok.savedPercent > 0) PilotEmerald else PilotCyan,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Token ব্যবহার ও সাশ্রয়", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = if (tok.sessionCalls == 0 && tok.zeroLlmHits == 0)
+                            "কাজ চালালে এখানে আসল token ব্যবহার ও সাশ্রয় দেখাবে"
+                        else "${tok.sessionTotalTokens} used • ~${tok.sessionSavedTokens} saved (${tok.savedPercent}%) • ${tok.zeroLlmHits}× 0-LLM",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (tok.savedPercent > 0) PilotEmerald else PilotMuted
+                    )
+                }
+                if (tok.sessionCalls > 0 || tok.zeroLlmHits > 0) {
+                    OutlinedButton(
+                        onClick = actions.onResetTokenStats,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("reset_token_stats_button")
+                    ) { Text("রিসেট") }
+                }
             }
         }
         Spacer(Modifier.height(6.dp))

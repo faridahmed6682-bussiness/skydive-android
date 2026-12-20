@@ -32,6 +32,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var overlay: OverlayController
     private lateinit var engine: AgentEngine
     lateinit var trainingStore: TrainingStore
+    private lateinit var macroStore: MacroStore
 
     private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
 
         settings = Settings(this)
         trainingStore = TrainingStore.get(this)
+        macroStore = MacroStore.get(this)
 
         overlay = retainedOverlay ?: OverlayController(applicationContext)
             .also { retainedOverlay = it }
@@ -218,6 +220,42 @@ class MainActivity : ComponentActivity() {
             updateState { it.copy(debugOverlay = checked) }
             if (!checked) overlay.hideDebugElements()
         },
+        onOcrFallbackChange = { checked ->
+            settings.ocrFallbackEnabled = checked
+            updateState { it.copy(ocrFallbackEnabled = checked) }
+            toast(if (checked) "On-Device OCR চালু" else "On-Device OCR বন্ধ")
+        },
+        onMacrosEnabledChange = { checked ->
+            settings.macrosEnabled = checked
+            updateState { it.copy(macrosEnabled = checked) }
+            toast(if (checked) "Macro auto-save ও replay চালু" else "Macro বন্ধ")
+        },
+        onTokenSaverChange = { checked ->
+            settings.tokenSaverEnabled = checked
+            updateState { it.copy(tokenSaverEnabled = checked) }
+            toast(if (checked) "Token Saver চালু (~৫০–৭৫% সাশ্রয়)" else "Token Saver বন্ধ (ফুল prompt)")
+        },
+        onResetTokenStats = {
+            TokenTracker.resetAll()
+            refreshAllState()
+            toast("Token কাউন্টার রিসেট হয়েছে")
+        },
+        onSaveGrounding = { enabled, baseUrl, model, key ->
+            val cleanUrl = baseUrl.trim()
+            if (cleanUrl.isNotBlank() && !cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) {
+                toast("সঠিক http:// বা https:// Grounding URL দিন")
+            } else {
+                settings.groundingEnabled = enabled
+                settings.groundingBaseUrl = cleanUrl
+                settings.groundingModel = model.trim().ifBlank { "UI-TARS-1.5-7B" }
+                if (key.isNotBlank()) {
+                    try { settings.saveGroundingKey(key) }
+                    catch (e: Exception) { toast("Grounding key সেভ হয়নি: ${e.message}") }
+                }
+                refreshAllState()
+                toast(if (enabled && cleanUrl.isNotBlank()) "Dual-Model Grounding সেভ হয়েছে" else "Grounding সেটিংস সেভ হয়েছে")
+            }
+        },
         onSaveOmniParserUrl = { url ->
             val clean = url.trim()
             if (clean.isNotBlank() && !clean.startsWith("https://") && !clean.startsWith("http://")) {
@@ -322,6 +360,33 @@ class MainActivity : ComponentActivity() {
             trainingStore.removeSpot(spot.pkg, spot.label, spot.screenSig)
             refreshAllState()
         },
+        onRunMacro = { macro ->
+            updateState { it.copy(goalText = macro.goal) }
+            startGoal(macro.goal)
+        },
+        onToggleMacro = { macro, enabled ->
+            macroStore.setEnabled(macro.id, enabled)
+            refreshAllState()
+        },
+        onDeleteMacro = { macro ->
+            macroStore.remove(macro.id)
+            refreshAllState()
+        },
+        onClearMacros = {
+            macroStore.clear()
+            appendLog("🗑️ সব Macro মোছা হয়েছে")
+            refreshAllState()
+        },
+        onRunBenchmark = {
+            updateState { it.copy(runningBenchmark = true) }
+            Thread {
+                val report = BenchmarkRunner.runAll()
+                runOnUiThread {
+                    updateState { it.copy(runningBenchmark = false, benchmarkReport = report) }
+                    appendLog("🏁 Benchmark: ${report.passed}/${report.total} পাস (গড় %.2fms)".format(report.avgMs))
+                }
+            }.start()
+        },
         onUploadGithub = { repo, token ->
             settings.githubRepo = repo
             if (token.isNotBlank()) {
@@ -368,6 +433,7 @@ class MainActivity : ComponentActivity() {
                 hasGroqKey = settings.groqKey().isNotBlank(),
                 hasOpenRouterKey = settings.openRouterKey().isNotBlank(),
                 hasGithubToken = settings.hasGithubToken(),
+                hasGroundingKey = settings.hasGroundingKey(),
                 presetIndex = settings.presetIndex,
                 baseUrl = settings.baseUrl,
                 model = settings.model,
@@ -378,6 +444,13 @@ class MainActivity : ComponentActivity() {
                 approveEveryTap = settings.approveEveryTap,
                 showBubble = settings.showBubble,
                 debugOverlay = settings.debugOverlay,
+                ocrFallbackEnabled = settings.ocrFallbackEnabled,
+                macrosEnabled = settings.macrosEnabled,
+                tokenSaverEnabled = settings.tokenSaverEnabled,
+                tokenStats = TokenTracker.snapshot(),
+                groundingEnabled = settings.groundingEnabled,
+                groundingBaseUrl = settings.groundingBaseUrl,
+                groundingModel = settings.groundingModel,
                 omniParserUrl = settings.omniParserUrl,
                 onboardingDone = settings.onboardingDone,
                 checkpoint = cp,
@@ -386,6 +459,7 @@ class MainActivity : ComponentActivity() {
                 trainingActive = trainingActive,
                 trainingSummary = trainingStore.summary(),
                 learnedSpots = trainingStore.allSpots(),
+                savedMacros = macroStore.all(),
                 logs = logBuffer.toList()
             )
         }
@@ -522,7 +596,9 @@ class MainActivity : ComponentActivity() {
         // Day-1 zero-LLM direct shortcut: works even before Accessibility/API keys are set.
         if (resume == null && !hasFollowUpAction(g)) {
             AppLauncher.tryDirectIntent(this, g)?.let { desc ->
+                TokenTracker.recordZeroLlmHit(1200L)
                 appendLog("⚡ Direct Intent: $desc")
+                refreshAllState()
                 speak("হয়ে গেছে")
                 toast(desc)
                 return desc

@@ -76,12 +76,16 @@ object ActionParser {
         )
     }
 
-    /** Resolve an element ID (e.g. "e3", "v2", or "3") into exact normalized (x,y) coordinates. */
+    /** Resolve an element ID (e.g. "e3", "v2", "o4", or "3") into exact normalized (x,y) coordinates. */
     fun resolveTarget(action: AgentAction, elements: List<ScreenElement>): AgentAction {
         if (action.targetId.isBlank()) return action
-        val normalized = if (action.targetId.startsWith("e") || action.targetId.startsWith("v")) action.targetId
-            else if (action.targetId.all { it.isDigit() }) "e${action.targetId}"
-            else action.targetId
+        val normalized = if (
+            action.targetId.startsWith("e") ||
+            action.targetId.startsWith("v") ||
+            action.targetId.startsWith("o")
+        ) action.targetId
+        else if (action.targetId.all { it.isDigit() }) "e${action.targetId}"
+        else action.targetId
         val match = elements.firstOrNull { it.id.equals(normalized, ignoreCase = true) }
             ?: return action
         return action.copy(x = match.cx, y = match.cy, targetId = match.id)

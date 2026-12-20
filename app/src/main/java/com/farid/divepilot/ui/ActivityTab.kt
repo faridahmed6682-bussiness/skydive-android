@@ -17,12 +17,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -35,6 +40,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -64,6 +70,7 @@ fun ActivityTab(
 ) {
     var search by remember { mutableStateOf("") }
     var githubExpanded by remember { mutableStateOf(false) }
+    var benchExpanded by remember { mutableStateOf(false) }
     var repo by remember(state.githubRepo) { mutableStateOf(state.githubRepo) }
     var token by remember { mutableStateOf("") }
 
@@ -154,6 +161,187 @@ fun ActivityTab(
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = "সব মুছুন", modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("রিসেট")
+                        }
+                    }
+                }
+            }
+        }
+
+        // AppAgentX Macros / Shortcuts Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.macrosEnabled && state.savedMacros.isNotEmpty())
+                        PilotCyan.copy(alpha = 0.45f) else CockpitBorder
+                ),
+                shape = MaterialTheme.shapes.large
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Bolt, contentDescription = null, tint = PilotCyan, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Saved Macros (${state.savedMacros.size})", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "সফল নিরাপদ কাজগুলো অটো-সেভ হয় — পরেরবার LLM ছাড়াই দ্রুত চলে",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PilotMuted
+                            )
+                        }
+                        Switch(
+                            checked = state.macrosEnabled,
+                            onCheckedChange = actions.onMacrosEnabledChange,
+                            modifier = Modifier.testTag("macros_enabled_switch")
+                        )
+                    }
+                    if (state.savedMacros.isEmpty()) {
+                        Text(
+                            "এখনও কোনো Macro তৈরি হয়নি। ২+ ধাপের নিরাপদ কাজ শেষ হলে স্বয়ংক্রিয়ভাবে এখানে যোগ হবে (password/OTP/payment কখনো সেভ হয় না)।",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    } else {
+                        state.savedMacros.take(8).forEach { macro ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = CockpitSurfaceHigh,
+                                border = BorderStroke(1.dp, CockpitBorder)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = macro.goal,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${macro.steps.size} ধাপ • ×${macro.runCount} বার • ${macro.lastDurationMs}ms",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PilotMuted
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { actions.onRunMacro(macro) },
+                                        modifier = Modifier.testTag("run_macro_${macro.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Macro চালান", tint = PilotEmerald)
+                                    }
+                                    Switch(
+                                        checked = macro.enabled,
+                                        onCheckedChange = { actions.onToggleMacro(macro, it) }
+                                    )
+                                    IconButton(onClick = { actions.onDeleteMacro(macro) }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Macro মুছুন", tint = PilotMuted, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                        }
+                        if (state.savedMacros.size > 1) {
+                            OutlinedButton(
+                                onClick = actions.onClearMacros,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("clear_macros_button")
+                            ) { Text("সব Macro মুছুন") }
+                        }
+                    }
+                }
+            }
+        }
+
+        // On-Device Evaluation Benchmark Card (AndroidWorld-inspired)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                border = BorderStroke(1.dp, CockpitBorder),
+                shape = MaterialTheme.shapes.large
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Speed, contentDescription = null, tint = PilotEmerald, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Self-Check Benchmark (২০টি টাস্ক)", style = MaterialTheme.typography.titleMedium)
+                            val rep = state.benchmarkReport
+                            Text(
+                                text = if (rep == null) "Intent, Planner, Safety, OCR ও Macro ইঞ্জিন যাচাই করুন"
+                                else "${rep.passed}/${rep.total} পাস • গড় %.2fms • মোট %.1fms".format(rep.avgMs, rep.totalMs),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (rep != null && rep.passed == rep.total) PilotEmerald else PilotMuted
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                actions.onRunBenchmark()
+                                benchExpanded = true
+                            },
+                            enabled = !state.runningBenchmark,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("run_benchmark_button")
+                        ) {
+                            Text(if (state.runningBenchmark) "চলছে…" else "Benchmark চালান")
+                        }
+                        if (state.benchmarkReport != null) {
+                            OutlinedButton(
+                                onClick = { benchExpanded = !benchExpanded },
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text(if (benchExpanded) "লুকান" else "বিস্তারিত")
+                            }
+                        }
+                    }
+                    AnimatedVisibility(visible = benchExpanded && state.benchmarkReport != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            state.benchmarkReport?.results?.forEach { r ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = if (r.passed) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                        contentDescription = if (r.passed) "পাস" else "ব্যর্থ",
+                                        tint = if (r.passed) PilotEmerald else PilotCoral,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = r.name,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${r.durationUs}µs",
+                                        fontFamily = MonoFont,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PilotMuted
+                                    )
+                                }
+                            }
                         }
                     }
                 }

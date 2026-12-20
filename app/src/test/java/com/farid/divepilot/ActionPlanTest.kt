@@ -356,5 +356,177 @@ class AgentIntelligenceTest {
     }
 }
 
+class ProUpgradeTest {
+    @Test fun ocrBoxMapperNormalizesDedupesAndResolvesOId() {
+        val existing = listOf(
+            ScreenElement("e1", "button", "Play", 200, 200, 100, 160, 300, 240, "btn_play")
+        )
+        val lines = listOf(
+            OcrLine("Play", 100, 160, 300, 240),           // overlaps e1 -> skipped
+            OcrLine("a", 50, 50, 80, 80),                   // too short -> skipped
+            OcrLine("Start Game", 400, 500, 700, 600),      // kept as o1
+            OcrLine("Start Game", 402, 502, 702, 602),      // duplicate -> skipped
+            OcrLine("Options", 400, 700, 650, 760)          // kept as o2
+        )
+        val mapped = OcrBoxMapper.mapLines(lines, 1000, 1000, existing)
+        assertEquals(2, mapped.size)
+        assertEquals("o1", mapped[0].id)
+        assertEquals(550, mapped[0].cx)
+        assertEquals(550, mapped[0].cy)
+        assertEquals("o2", mapped[1].id)
+
+        val resolved = ActionParser.resolveTarget(AgentAction("tap", targetId = "o2"), mapped)
+        assertEquals(525, resolved.x)
+        assertEquals(730, resolved.y)
+    }
+
+    @Test fun macroCodecRoundTripsAndMatcherFindsBengaliGoals() {
+        val m = SavedMacro(
+            id = "m_1",
+            goal = "সকালের খবর খোলো",
+            normalizedGoal = MacroMatcher.normalizeGoal("সকালের খবর খোলো"),
+            steps = listOf(
+                MacroStep("tap", 200, 300, targetLabel = "News", resId = "nav_news", pkg = "com.example.news"),
+                MacroStep("scroll_down", pkg = "com.example.news")
+            ),
+            runCount = 3,
+            failCount = 0,
+            lastDurationMs = 420L,
+            lastUsedMs = 999999L,
+            enabled = true
+        )
+        val decoded = MacroCodec.decode(MacroCodec.encode(listOf(m)))
+        assertEquals(1, decoded.size)
+        assertEquals("m_1", decoded[0].id)
+        assertEquals(2, decoded[0].steps.size)
+        assertEquals("News", decoded[0].steps[0].targetLabel)
+        assertEquals(3, decoded[0].runCount)
+        assertEquals(420L, decoded[0].lastDurationMs)
+
+        val hit = MacroMatcher.findMatch("সকালের খবর খোলো!", decoded)
+        assertEquals("m_1", hit?.id)
+        assertNull(MacroMatcher.findMatch("YouTube এ গান চালাও", decoded))
+
+        // Resilient replay prefers live element coordinates when resId matches.
+        val live = listOf(ScreenElement("e4", "button", "News", 810, 120, 750, 80, 870, 160, "nav_news"))
+        val replayed = decoded[0].steps[0].toAgentAction(live)
+        assertEquals(810, replayed.x)
+        assertEquals(120, replayed.y)
+        assertEquals("e4", replayed.targetId)
+    }
+
+    @Test fun macroRecorderRejectsSensitiveAndShortRuns() {
+        val safeRec = MacroRecorder("YouTube ভিডিও খোঁজো")
+        safeRec.record(AgentAction("tap", 900, 80), "com.google.android.youtube", "Search", "menu_search", false, true)
+        safeRec.record(AgentAction("scroll_down"), "com.google.android.youtube", "", "", false, true)
+        val saved = safeRec.buildIfSafe(650L)
+        assertEquals(2, saved?.steps?.size)
+
+        val taintedByGate = MacroRecorder("টাকা পাঠাও")
+        taintedByGate.record(AgentAction("tap", 500, 500), "com.example.shop", "Buy", "", true, true)
+        taintedByGate.record(AgentAction("tap", 500, 600), "com.example.shop", "Confirm", "", false, true)
+        assertNull(taintedByGate.buildIfSafe(300L))
+
+        val taintedByBank = MacroRecorder("Balance দেখো")
+        taintedByBank.record(AgentAction("tap", 500, 500), "com.bKash.customerapp", "Balance", "", false, true)
+        taintedByBank.record(AgentAction("scroll_down"), "com.bKash.customerapp", "", "", false, true)
+        assertNull(taintedByBank.buildIfSafe(300L))
+
+        val tooShort = MacroRecorder("এক ধাপের কাজ")
+        tooShort.record(AgentAction("scroll_down"), "com.android.chrome", "", "", false, true)
+        assertNull(tooShort.buildIfSafe(100L))
+    }
+
+    @Test fun groundingParserAndTriggerLogicWork() {
+        val jsonPt = GroundingParser.parsePoint("""{"x": 420, "y": 680}""")
+        assertEquals(420, jsonPt?.x); assertEquals(680, jsonPt?.y)
+
+        val fracPt = GroundingParser.parsePoint("""{"x": 0.25, "y": 0.75}""")
+        assertEquals(250, fracPt?.x); assertEquals(750, fracPt?.y)
+
+        val uiTars = GroundingParser.parsePoint("Thought: tap search\nAction: click(start_box='(512,340)')")
+        assertEquals(512, uiTars?.x); assertEquals(340, uiTars?.y)
+
+        val tagPt = GroundingParser.parsePoint("<point>333 666</point>")
+        assertEquals(333, tagPt?.x); assertEquals(666, tagPt?.y)
+
+        assertTrue(GroundingClient.shouldGround(AgentAction("tap", 100, 200), lastNoChange = false))
+        assertFalse(GroundingClient.shouldGround(AgentAction("tap", 100, 200, targetId = "e2", confidence = 0.9), lastNoChange = false))
+        assertTrue(GroundingClient.shouldGround(AgentAction("tap", 100, 200, targetId = "e2", confidence = 0.4), lastNoChange = false))
+        assertTrue(GroundingClient.shouldGround(AgentAction("tap", 100, 200, targetId = "e2", confidence = 0.95), lastNoChange = true))
+        assertFalse(GroundingClient.shouldGround(AgentAction("scroll_down"), lastNoChange = true))
+    }
+
+    @Test fun benchmarkRunnerPassesAllBuiltInCases() {
+        val report = BenchmarkRunner.runAll()
+        assertEquals(20, report.total)
+        val failedNames = report.results.filter { !it.passed }.map { "${it.name}: ${it.detail}" }
+        assertTrue("Benchmark failures: $failedNames", failedNames.isEmpty())
+    }
+}
+
+class TokenOptimizerTest {
+    @Test fun elementCompressorShrinksAndPrioritizesControls() {
+        val elems = listOf(
+            ScreenElement("e1", "text", " ", 10, 10, 0, 0, 20, 20), // empty noise -> dropped
+            ScreenElement("e2", "text", "Decorative", 200, 300, 100, 280, 300, 320, "lbl_deco"),
+            ScreenElement("e3", "button", "Search", 900, 80, 850, 40, 950, 120, "menu_search"),
+            ScreenElement("e4", "button", "Search", 902, 82, 852, 42, 952, 122, "menu_search_dup"), // duplicate -> dropped
+            ScreenElement("e5", "input", "Query", 500, 120, 100, 90, 900, 150, "search_box", "focused"),
+            ScreenElement("v1", "button", "Play", 400, 500, 340, 440, 460, 560, "omniparser")
+        )
+        val res = ElementCompressor.compress(elems)
+        assertTrue(res.compressedChars < res.rawChars)
+        assertTrue(res.estimatedSavedTokens > 0L)
+        assertEquals(4, res.keptCount)
+        assertTrue(res.text.lines().first().startsWith("e5 i 500,120 Query"))
+        assertTrue(res.text.contains("e3 b 900,80 Search"))
+        assertTrue(res.text.contains("v1 v 400,500 Play"))
+        assertFalse(res.text.contains("e4 "))
+    }
+
+    @Test fun historyPrunerFoldsOldStepsAndKeepsRecent() {
+        val history = (1..10).map { "tap item $it -> ok" } + listOf("[Reflection] NO_CHANGE after tap")
+        val (pruned, saved) = HistoryPruner.prune(history, maxRecent = 6)
+        assertEquals(7, pruned.size) // 1 summary + 6 recent
+        assertTrue(pruned.first().startsWith("Earlier ("))
+        assertTrue(pruned.last().contains("NO_CHANGE"))
+        assertTrue(saved > 0L)
+    }
+
+    @Test fun directLabelMatcherMatchesOnlyUnambiguousSingleTap() {
+        val elems = listOf(
+            ScreenElement("e1", "button", "Search", 900, 80, 850, 40, 950, 120),
+            ScreenElement("e2", "button", "Play", 400, 400, 350, 350, 450, 450),
+            ScreenElement("e3", "button", "Open", 200, 500, 100, 450, 300, 550),
+            ScreenElement("e4", "button", "Open", 600, 500, 500, 450, 700, 550) // ambiguous!
+        )
+        val hitBn = DirectLabelMatcher.match("Search চাপো", elems)
+        assertEquals("e1", hitBn?.targetId)
+        assertEquals(900, hitBn?.x)
+
+        val hitEn = DirectLabelMatcher.match("tap Play", elems)
+        assertEquals("e2", hitEn?.targetId)
+
+        assertNull(DirectLabelMatcher.match("Open চাপো", elems)) // 2 matches -> let LLM decide
+        assertNull(DirectLabelMatcher.match("Search চাপো তারপর Play চাপো", elems)) // multi-step
+    }
+
+    @Test fun tokenTrackerComputesRealSavingsPercentage() {
+        TokenTracker.resetAll()
+        TokenTracker.recordCall(promptTokens = 400, completionTokens = 50)
+        TokenTracker.recordSaved(450)
+        TokenTracker.recordZeroLlmHit(900)
+        val snap = TokenTracker.snapshot()
+        assertEquals(1, snap.sessionCalls)
+        assertEquals(450L, snap.sessionTotalTokens)
+        assertEquals(1350L, snap.sessionSavedTokens)
+        assertEquals(75, snap.savedPercent)
+        assertEquals(1, snap.zeroLlmHits)
+    }
+}
+
+
+
 
 
