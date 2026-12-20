@@ -53,6 +53,11 @@ class MainActivity : Activity() {
     private lateinit var liveButton: Button
     private lateinit var bulkKeysInput: EditText
     private lateinit var poolStatusView: TextView
+    private lateinit var trainingStatusView: TextView
+    private lateinit var githubRepoInput: EditText
+    private lateinit var githubTokenInput: EditText
+    lateinit var trainingStore: TrainingStore
+    @Volatile var trainingActive = false
 
     private val bg = Color.parseColor("#0B1220")
     private val card = Color.parseColor("#111827")
@@ -63,6 +68,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
+        trainingStore = TrainingStore(this)
         overlay = OverlayController(this)
         engine = AgentEngine(this, settings, overlay, { line -> appendLog(line) }, { speak(it) })
         overlay.onStop = { engine.stop(); live?.stop() }
@@ -98,7 +104,8 @@ class MainActivity : Activity() {
                 latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
                 result
             },
-            onStopTask = { engine.stop() }
+            onStopTask = { engine.stop() },
+            onTraining = { start -> setTraining(start) }
         )
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -109,7 +116,6 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(stopReceiver, android.content.IntentFilter(ACTION_STOP_ALL), RECEIVER_NOT_EXPORTED)
         } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(stopReceiver, android.content.IntentFilter(ACTION_STOP_ALL))
         }
         setContentView(buildUi())
@@ -361,6 +367,40 @@ class MainActivity : Activity() {
                 "Live-এ মুখে 'থামো'। Approval card প্রয়োজনে নিজে আসবে।",
             13f, dim))
 
+        root.addView(label("🎓 Training mode (app শেখা)", 17f, ink, true))
+        root.addView(label(
+            "চালু করে নিজে app ব্যবহার করুন — কোথায় click করেন, কোন screen-এ কী আছে শিখবে; " +
+                "পরে দ্রুত কাজ করবে। Password/OTP/private লেখা/screenshot save হয় না, শুধু button-এর নাম+জায়গা। " +
+                "Voice: Live-এ বলুন 'training scan শুরু করো'।",
+            13f, dim))
+        trainingStatusView = label(trainingStore.summary(), 13f, accent)
+        root.addView(trainingStatusView)
+        root.addView(button("🎓 Training scan শুরু/বন্ধ") { setTraining(!trainingActive) })
+        root.addView(button("🗑️ Training data মুছুন") {
+            trainingStore.clear(); refreshTrainingStatus(); appendLog("🗑️ Training data মোছা")
+        })
+        githubRepoInput = input("GitHub repo (owner/name, optional)", settings.githubRepo)
+        root.addView(githubRepoInput)
+        githubTokenInput = input(
+            if (settings.hasGithubToken()) "GitHub token সেভ আছে — বদলাতে নতুনটা" else "GitHub token (optional)",
+            "", password = true)
+        root.addView(githubTokenInput)
+        root.addView(button("⬆️ Training GitHub-এ save করুন") {
+            settings.githubRepo = githubRepoInput.text.toString()
+            githubTokenInput.text.toString().takeIf { it.isNotBlank() }
+                ?.let { settings.saveGithubToken(it); githubTokenInput.setText("") }
+            if (settings.githubRepo.isBlank() || !settings.hasGithubToken()) {
+                toast("Repo আর token বসান"); return@button
+            }
+            appendLog("⬆️ GitHub-এ training upload হচ্ছে…")
+            Thread {
+                val result = try {
+                    trainingStore.uploadToGitHub(settings.githubRepo, settings.githubToken())
+                } catch (e: Exception) { "❌ ${e.message}" }
+                appendLog(result)
+            }.start()
+        })
+
         root.addView(label("Log", 17f, ink, true))
         logView = label("", 13f, dim)
         root.addView(logView)
@@ -417,6 +457,39 @@ class MainActivity : Activity() {
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
     // ---------- Actions ----------
+    fun setTraining(start: Boolean): String {
+        trainingActive = start
+        PilotAccessibilityService.trainingListener = if (start) { pkg, label, x, y ->
+            trainingStore.record(pkg, label, x, y)
+        } else null
+        if (start) {
+            // Background scan: snapshot current screen structure periodically.
+            Thread {
+                while (trainingActive) {
+                    val a11y = PilotAccessibilityService.instance
+                    if (a11y != null) {
+                        trainingStore.recordScreen(
+                            PilotAccessibilityService.currentPackage, a11y.screenText())
+                    }
+                    runOnUiThread { refreshTrainingStatus() }
+                    Thread.sleep(4000)
+                }
+            }.apply { isDaemon = true; start() }
+        }
+        refreshTrainingStatus()
+        val msg = if (start) "🎓 Training scan চালু — app ব্যবহার করুন, background-এ শিখছে"
+            else "🎓 Training scan বন্ধ — ${trainingStore.summary()}"
+        appendLog(msg)
+        return msg
+    }
+
+    private fun refreshTrainingStatus() {
+        if (::trainingStatusView.isInitialized) {
+            trainingStatusView.text = (if (trainingActive) "🟢 Scan চলছে • " else "") +
+                trainingStore.summary()
+        }
+    }
+
     private fun saveExtraKeys() {
         geminiKeyInput.text.toString().takeIf { it.isNotBlank() }
             ?.let { settings.saveGeminiKey(it); geminiKeyInput.setText("") }
@@ -459,6 +532,10 @@ class MainActivity : Activity() {
         val g = goal.trim()
         if (g.isBlank()) { toast("আগে কাজটা লিখুন বা বলুন"); return "কাজ খালি" }
         if (g.lowercase() in setOf("stop", "থামো", "বন্ধ করো", "থামাও")) { engine.stop(); return "থামানো হয়েছে" }
+        val gl = g.lowercase()
+        if ("training" in gl || "ট্রেনিং" in gl) {
+            return setTraining(!("বন্ধ" in gl || "stop" in gl || "off" in gl))
+        }
         // Save whatever is currently typed so an unsaved key/model is never ignored.
         settings.baseUrl = baseInput.text.toString()
         settings.model = modelInput.text.toString()

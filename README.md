@@ -63,3 +63,16 @@ Android-এর accessibility সীমার কারণে desktop Skydive-এ
 - Approval only for payment-type/irreversible actions (pay/buy/order/send/
   delete/install/post...). Entering any app, OK/Continue/Allow/login never
   gate. OTP/password typing remains blocked.
+
+## Training mode
+- Start/stop in app or by voice ("training scan শুরু করো" via Gemini Live tool,
+  or typed/spoken goal). Background scan records clicked element labels +
+  normalized centres per app and screen-structure snapshots (labels only).
+- Privacy: no passwords/OTP/PIN, no typed/private text, no screenshot images,
+  long digit runs and emails filtered out.
+- Learned locations are fed back into the agent prompt for faster, grounded taps.
+- Saved in-app (`divepilot-training.json`); optional GitHub upload to
+  `training/divepilot-training.json` in a user-chosen repo with user token
+  (Keystore-encrypted).
+- Floating bubble/icon is hidden by default (toggle in app); STOP remains via
+  notification STOP action, in-app STOP, and voice "থামো".

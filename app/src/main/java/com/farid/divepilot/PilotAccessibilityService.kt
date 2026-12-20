@@ -16,6 +16,20 @@ class PilotAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event?.packageName?.toString()?.let { if (it.isNotBlank()) currentPackage = it }
+        val listener = trainingListener ?: return
+        if (event?.eventType != AccessibilityEvent.TYPE_VIEW_CLICKED) return
+        val node = event.source ?: return
+        if (node.isPassword || isSensitiveField(node)) return
+        val label = listOfNotNull(
+            node.text?.toString(), node.contentDescription?.toString(), node.hintText?.toString()
+        ).firstOrNull { !it.isNullOrBlank() }?.trim() ?: return
+        val bounds = android.graphics.Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.width() <= 0 || bounds.height() <= 0) return
+        val dm = resources.displayMetrics
+        val x = (bounds.centerX() * 1000 / dm.widthPixels.coerceAtLeast(1)).coerceIn(0, 1000)
+        val y = (bounds.centerY() * 1000 / dm.heightPixels.coerceAtLeast(1)).coerceIn(0, 1000)
+        listener(currentPackage, label, x, y)
     }
 
     override fun onInterrupt() { /* user/system interrupted feedback */ }
@@ -199,5 +213,6 @@ class PilotAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile var instance: PilotAccessibilityService? = null
         @Volatile var currentPackage: String = ""
+        @Volatile var trainingListener: ((String, String, Int, Int) -> Unit)? = null
     }
 }

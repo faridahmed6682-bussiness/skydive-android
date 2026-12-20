@@ -86,7 +86,8 @@ class AgentEngine(
                 val action = try {
                     ModelClient.nextActionWithFailover(
                         settings.lanes(), goal, history,
-                        "Current app package: ${PilotAccessibilityService.currentPackage}\n" + a11y.screenText(), b64,
+                        "Current app package: ${PilotAccessibilityService.currentPackage}\n" +
+                            learnedText() + a11y.screenText(), b64,
                         log = { log(it) }, isStopped = { stopRequested }
                     )
                 } catch (e: ModelException) {
@@ -193,6 +194,15 @@ class AgentEngine(
             overlay.hideMarker()
             overlay.hidePointer()
         }
+    }
+
+    private fun learnedText(): String {
+        val spots = try {
+            TrainingStore(context).spotsFor(PilotAccessibilityService.currentPackage).take(30)
+        } catch (_: Exception) { emptyList() }
+        if (spots.isEmpty()) return ""
+        return "Learned locations in this app (training, use these exact centres):\n" +
+            spots.joinToString("\n") { "[learned @ ${it.x},${it.y}] ${it.label} (x${it.count})" } + "\n"
     }
 
     private fun describe(a: AgentAction): String = when (a.action) {

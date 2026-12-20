@@ -115,3 +115,16 @@ class LiveAndFailoverTest {
         assertTrue(FailoverPolicy.shouldFailover(400))
     }
 }
+
+class TrainingPrivacyTest {
+    @Test fun safeLabelsPass() {
+        assertTrue(TrainingPrivacy.isSafeLabel("Search"))
+        assertTrue(TrainingPrivacy.isSafeLabel("ভিডিও"))
+    }
+    @Test fun secretsBlocked() {
+        assertFalse(TrainingPrivacy.isSafeLabel("Password"))
+        assertFalse(TrainingPrivacy.isSafeLabel("OTP code"))
+        assertFalse(TrainingPrivacy.isSafeLabel("01712345678"))
+        assertFalse(TrainingPrivacy.isSafeLabel("user@example.com"))
+    }
+}
