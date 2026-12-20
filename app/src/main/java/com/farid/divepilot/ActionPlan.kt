@@ -16,7 +16,7 @@ data class AgentAction(
 object ActionParser {
     private val known = setOf(
         "tap", "long_press", "type", "enter", "swipe", "scroll_down", "scroll_up",
-        "back", "home", "recents", "wait", "done", "ask"
+        "back", "home", "recents", "wait", "done", "ask", "need_screenshot"
     )
 
     /** Extract the first {...} object from model text (fences/prose tolerated) and parse fields. */
@@ -192,5 +192,43 @@ object SafetyGate {
         val target = targetText.lowercase()
         if (target.isNotBlank() && sensitiveWords.any { containsWord(target, it) }) return true
         return sensitiveWords.any { containsWord(hay, it) }
+    }
+}
+
+/** Zero-LLM fast path for simple, unambiguous single-step commands (~0.1-0.3s). */
+object FastLocalPlanner {
+    private val followUpKeywords = listOf(
+        "search", "find", "type", "write", "send", "click", "tap", "press", "play", "scroll",
+        "call", "message", "post", "like", "comment", "share", "buy", "order", "pay", "delete",
+        "সার্চ", "খুঁজ", "লিখ", "পাঠা", "ক্লিক", "ট্যাপ", "চাপ", "চালা", "স্ক্রল", "কল", "মেসেজ",
+        "পোস্ট", "লাইক", "কমেন্ট", "শেয়ার", "কিন", "অর্ডার", "পে", "মুছ", "ডিলিট", "দেখ", "বাজা",
+        "এ ", "তে ", "এবং", "তারপর", "then", "and"
+    )
+
+    fun matchSingleStep(goal: String): AgentAction? {
+        val g = goal.trim().lowercase().replace(Regex("[।.!?]+$"), "").trim()
+        val words = g.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.isEmpty() || words.size > 4) return null
+        return when {
+            g in setOf("back", "go back", "পেছনে", "পিছনে", "পিছনে যাও", "পেছনে যাও", "ফিরে যাও") ->
+                AgentAction("back", reason = "দ্রুত Back")
+            g in setOf("home", "go home", "হোম", "হোমে যাও", "হোম স্ক্রিন") ->
+                AgentAction("home", reason = "দ্রুত Home")
+            g in setOf("recents", "recent apps", "রিসেন্ট", "রিসেন্ট অ্যাপ") ->
+                AgentAction("recents", reason = "দ্রুত Recents")
+            g in setOf("scroll down", "নিচে যাও", "নিচে স্ক্রল", "নিচে স্ক্রল করো", "স্ক্রল ডাউন") ->
+                AgentAction("scroll_down", reason = "দ্রুত Scroll down")
+            g in setOf("scroll up", "উপরে যাও", "উপরে স্ক্রল", "উপরে স্ক্রল করো", "স্ক্রল আপ") ->
+                AgentAction("scroll_up", reason = "দ্রুত Scroll up")
+            else -> null
+        }
+    }
+
+    /** True if the goal only asks to open an app with no follow-up action. */
+    fun isOpenOnlyGoal(goal: String): Boolean {
+        val g = goal.trim().lowercase().replace(Regex("[।.!?]+$"), "").trim()
+        val words = g.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.isEmpty() || words.size > 3) return false
+        return followUpKeywords.none { it in g }
     }
 }

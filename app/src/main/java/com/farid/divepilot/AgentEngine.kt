@@ -80,51 +80,99 @@ class AgentEngine(
                 log("🎯 কাজ: $goal")
             }
             saveCheckpoint(goal, resumeStep, history, "running")
+            // Fast local path: simple navigation/scroll commands execute with 0 LLM calls.
+            if (resumeHistory.isEmpty()) {
+                val quick = FastLocalPlanner.matchSingleStep(goal)
+                val a11yQuick = PilotAccessibilityService.instance
+                if (quick != null && a11yQuick != null && !SafetyGate.needsApproval(quick, goal)) {
+                    val (qw, qh) = a11yQuick.realScreenSize()
+                    log("⚡ Fast-path: ${describe(quick)}")
+                    val qRes = execute(quick, a11yQuick, qw, qh)
+                    if (qRes.ok) {
+                        outcome = "done"
+                        overlay.showStatus("✅ শেষ")
+                        log("✅ ${quick.reason}")
+                        speak("হয়ে গেছে")
+                        main.postDelayed({ overlay.hideStatus() }, 1800)
+                        return
+                    }
+                }
+            }
+            val pkgBeforeLaunch = PilotAccessibilityService.currentPackage
             AppLauncher.tryLaunch(context, goal)?.let { app ->
                 log("📱 $app খুললাম")
                 history.add("opened app $app directly by package intent")
-                Thread.sleep(2200)
+                waitForPackageChange(pkgBeforeLaunch, 1800L)
                 log("📱 এখন screen: ${PilotAccessibilityService.currentPackage}")
+                if (resumeHistory.isEmpty() && FastLocalPlanner.isOpenOnlyGoal(goal) &&
+                    PilotAccessibilityService.currentPackage != pkgBeforeLaunch
+                ) {
+                    outcome = "done"
+                    overlay.showStatus("✅ $app খোলা হয়েছে")
+                    log("✅ $app খোলা হয়েছে")
+                    speak("$app খুলে দিয়েছি")
+                    main.postDelayed({ overlay.hideStatus() }, 1800)
+                    return
+                }
+                Thread.sleep(180)
             }
             overlay.showStatus("🪂 ভাবছি…")
             val maxSteps = settings.maxSteps
             val endStep = resumeStep - 1 + maxSteps
             var lastSignature = ""
             var repeatCount = 0
+            var forceScreenshot = false
             for (step in resumeStep..endStep) {
                 currentStep = step
                 if (stopRequested) return
-                val capture = CaptureService.instance
-                if (capture == null) {
-                    fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
-                }
                 val a11y = PilotAccessibilityService.instance
                 if (a11y == null) {
                     fail("Accessibility চালু নেই — Settings থেকে DivePilot চালু করুন"); return
                 }
-                // Let animations settle, and keep our own status pill out of the shot briefly.
-                overlay.hideStatus(); overlay.hideMarker(); overlay.hidePointer()
-                overlay.setBubbleVisible(false)
-                Thread.sleep(if (step == resumeStep) 900 else 250)
+                // Let animations settle briefly.
+                overlay.hideMarker(); overlay.hidePointer()
+                Thread.sleep(if (step == resumeStep) 180 else 80)
                 if (stopRequested) return
-                var bitmap = capture.captureBitmap()
-                if (bitmap == null) { Thread.sleep(800); bitmap = capture.captureBitmap() }
-                overlay.setBubbleVisible(true)
-                if (bitmap == null) {
-                    fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
-                    return
-                }
-                // Coordinate scaling must match the actual captured frame.
-                val w = bitmap.width; val h = bitmap.height
-                val blackFrame = isNearBlack(bitmap)
-                val b64 = ModelClient.screenshotBase64(bitmap)
-                bitmap.recycle()
+
                 val elements = a11y.screenText()
-                if (blackFrame && elements.isBlank()) {
-                    fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
-                    return
+                val useTextOnly = !forceScreenshot && repeatCount < 2 && isRichTextTree(elements)
+                forceScreenshot = false
+
+                var w: Int
+                var h: Int
+                var b64: String? = null
+                var blackFrame = false
+
+                if (useTextOnly) {
+                    val size = a11y.realScreenSize()
+                    w = size.first; h = size.second
+                    overlay.showStatus("⚡ ধাপ $step/$endStep — দ্রুত দেখছি…")
+                } else {
+                    val capture = CaptureService.instance
+                    if (capture == null) {
+                        fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
+                    }
+                    // Hide our status pill/bubble out of the shot briefly.
+                    overlay.hideStatus()
+                    overlay.setBubbleVisible(false)
+                    var bitmap = capture.captureBitmap()
+                    if (bitmap == null) { Thread.sleep(250); bitmap = capture.captureBitmap() }
+                    overlay.setBubbleVisible(true)
+                    if (bitmap == null) {
+                        fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
+                        return
+                    }
+                    // Coordinate scaling must match the actual captured frame.
+                    w = bitmap.width; h = bitmap.height
+                    blackFrame = isNearBlack(bitmap)
+                    b64 = ModelClient.screenshotBase64(bitmap)
+                    bitmap.recycle()
+                    if (blackFrame && elements.isBlank()) {
+                        fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
+                        return
+                    }
+                    overlay.showStatus("🪂 ধাপ $step/$endStep — দেখছি…")
                 }
-                overlay.showStatus("🪂 ধাপ $step/$endStep — দেখছি…")
                 val action = try {
                     ModelClient.nextActionWithFailover(
                         settings.lanes(), goal, history,
@@ -139,13 +187,24 @@ class AgentEngine(
                     fail("❌ Network/model error: ${e.message}"); return
                 }
                 if (stopRequested) return
+                if (action.action == "need_screenshot") {
+                    if (b64 == null) {
+                        forceScreenshot = true
+                        log("🖼️ Visual info লাগবে — screenshot নিয়ে আবার দেখছি")
+                        continue
+                    } else {
+                        history.add("screenshot was already attached; pick the best visible action")
+                        continue
+                    }
+                }
                 val signature = "${action.action}:${action.x},${action.y}:${action.text}"
                 repeatCount = if (signature == lastSignature) repeatCount + 1 else 1
                 lastSignature = signature
                 if (repeatCount == 2 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
                     history.add("LOOP: same action repeated and screen did not change. " +
                         "Choose a DIFFERENT element from the list, or scroll, or back. Do not tap same coordinates.")
-                    log("🔁 একই tap বারবার — অন্য জায়গা/element চেষ্টা করবে")
+                    forceScreenshot = true
+                    log("🔁 একই tap বারবার — screenshot সহ অন্য জায়গা/element চেষ্টা করবে")
                 }
                 if (repeatCount >= 4 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
                     fail("একই ধাপ বারবার হচ্ছে — থামলাম, নিজে দেখুন"); return
@@ -164,7 +223,7 @@ class AgentEngine(
                         overlay.showStatus("✅ শেষ")
                         log("✅ ${action.reason.ifBlank { "কাজ শেষ" }}")
                         speak("কাজ শেষ হয়েছে")
-                        main.postDelayed({ overlay.hideStatus() }, 2500)
+                        main.postDelayed({ overlay.hideStatus() }, 2000)
                         return
                     }
                     "ask" -> {
@@ -179,7 +238,7 @@ class AgentEngine(
                     "wait" -> {
                         overlay.showStatus("⏳ অপেক্ষা…")
                         history.add("wait: ${action.reason}")
-                        Thread.sleep(1800)
+                        Thread.sleep(900)
                         continue
                     }
                 }
@@ -193,7 +252,7 @@ class AgentEngine(
                     action.action in setOf("tap", "long_press", "type")
                 ) {
                     overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
-                    Thread.sleep(400)
+                    if (needsGate) Thread.sleep(150) else Thread.sleep(80)
                 }
                 if (needsGate) {
                     val approved = awaitApproval(action, targetText)
@@ -222,34 +281,37 @@ class AgentEngine(
                     val ey = if (action.action == "swipe") action.y2 * h / 1000
                         else if (action.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
                     overlay.animatePointer(sx, sy)
-                    Thread.sleep(560)
+                    Thread.sleep(140)
                     overlay.animatePointer(ex, ey)
                 }
-                val beforeText = a11y.screenText()
+                val beforeText = elements
                 val res = execute(action, a11y, w, h)
                 val ok = res.ok
                 overlay.hideMarker()
                 if (ok && action.action in setOf("tap", "long_press")) {
-                    Thread.sleep(900)
-                    val afterText = a11y.screenText()
-                    if (afterText == beforeText && beforeText.isNotBlank()) {
+                    val changed = waitForScreenChange(a11y, beforeText, 650L)
+                    if (!changed && beforeText.isNotBlank()) {
                         if (!res.viaNodeClick) {
                             // Gesture may have been swallowed (overlay/app quirk):
                             // retry via accessibility click on the real node.
                             val clicked = a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
                             log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
-                            if (clicked) Thread.sleep(900)
+                            if (clicked) waitForScreenChange(a11y, beforeText, 500L)
                         } else {
                             // Node click already ran; avoid double-tapping slow-loading screens.
                             log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
                         }
                     }
+                } else if (ok && action.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
+                    waitForScreenChange(a11y, beforeText, 450L)
                 }
                 history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
                 saveCheckpoint(goal, step + 1, history, "running")
-                if (!ok) log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
-                Thread.sleep(500)
+                if (!ok) {
+                    log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
+                    Thread.sleep(120)
+                }
             }
             fail("ধাপের limit শেষ — কাজ অসম্পূর্ণ থাকতে পারে")
         } finally {
@@ -266,6 +328,33 @@ class AgentEngine(
             overlay.hidePointer()
             try { onFinished() } catch (_: Exception) {}
         }
+    }
+
+    private fun isRichTextTree(elements: String): Boolean {
+        val lines = elements.lineSequence().filter { it.isNotBlank() }.toList()
+        if (lines.size < 4) return false
+        val labeled = lines.count { it.substringAfter("] ", "").isNotBlank() }
+        return labeled >= 3
+    }
+
+    private fun waitForScreenChange(a11y: PilotAccessibilityService, before: String, maxWaitMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (!stopRequested && System.currentTimeMillis() < deadline) {
+            Thread.sleep(100)
+            if (a11y.screenText() != before) return true
+        }
+        return false
+    }
+
+    private fun waitForPackageChange(beforePkg: String, maxWaitMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (!stopRequested && System.currentTimeMillis() < deadline) {
+            Thread.sleep(100)
+            if (PilotAccessibilityService.currentPackage != beforePkg &&
+                PilotAccessibilityService.currentPackage.isNotBlank()
+            ) return true
+        }
+        return false
     }
 
     private fun isNearBlack(bitmap: android.graphics.Bitmap): Boolean {

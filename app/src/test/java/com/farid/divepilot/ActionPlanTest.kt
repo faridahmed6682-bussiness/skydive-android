@@ -163,3 +163,25 @@ class CheckpointTest {
         org.junit.Assert.assertEquals(30000L, LiveProtocol.reconnectDelayMs(100))
     }
 }
+
+class FastPathTest {
+    @Test fun parsesNeedScreenshotAction() {
+        val a = ActionParser.parse("""{"action":"need_screenshot","reason":"ছবি দরকার"}""")!!
+        assertEquals("need_screenshot", a.action)
+    }
+
+    @Test fun matchesSimpleNavigationAndScroll() {
+        assertEquals("back", FastLocalPlanner.matchSingleStep("back")?.action)
+        assertEquals("home", FastLocalPlanner.matchSingleStep("হোমে যাও")?.action)
+        assertEquals("scroll_down", FastLocalPlanner.matchSingleStep("নিচে স্ক্রল করো")?.action)
+        assertEquals("scroll_up", FastLocalPlanner.matchSingleStep("scroll up")?.action)
+        assertNull(FastLocalPlanner.matchSingleStep("YouTube খুলে cricket search করো"))
+    }
+
+    @Test fun distinguishesOpenOnlyGoals() {
+        assertTrue(FastLocalPlanner.isOpenOnlyGoal("YouTube খোলো"))
+        assertTrue(FastLocalPlanner.isOpenOnlyGoal("open WhatsApp"))
+        assertFalse(FastLocalPlanner.isOpenOnlyGoal("YouTube খুলে cricket search করো"))
+        assertFalse(FastLocalPlanner.isOpenOnlyGoal("Facebook-এ পোস্ট দেখো"))
+    }
+}

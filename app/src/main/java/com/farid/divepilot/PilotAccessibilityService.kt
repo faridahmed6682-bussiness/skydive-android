@@ -178,7 +178,7 @@ class PilotAccessibilityService : AccessibilityService() {
      * (dialogs/keyboard included), so taps can be grounded exactly.
      * Password node text is never included.
      */
-    private fun realScreenSize(): Pair<Int, Int> {
+    fun realScreenSize(): Pair<Int, Int> {
         val wm = getSystemService(android.view.WindowManager::class.java)
         if (wm != null) {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
