@@ -69,7 +69,10 @@ class ActionPlanTest {
         assertTrue(SafetyGate.needsApproval(a, "recharge", "Pay now"))
         assertFalse(SafetyGate.needsApproval(a, "delete photo", "Yes")) // entering/confirming alone never gates
         assertTrue(SafetyGate.needsApproval(a, "x", "Delete"))
-        assertTrue(SafetyGate.needsApproval(a, "send", "Send"))
+        assertTrue(SafetyGate.needsApproval(a, "x", "Send money"))
+        assertFalse(SafetyGate.needsApproval(a, "send", "Send"))
+        assertFalse(SafetyGate.needsApproval(a, "like", "Send like"))
+        assertFalse(SafetyGate.needsApproval(a, "post", "Post"))
     }
 
     @Test fun otpTypingGates() {

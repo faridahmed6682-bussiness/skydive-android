@@ -42,6 +42,10 @@ class FreeProvidersTest {
         assertTrue(ServerFreeClient.lanes.all { it.second.isNotBlank() })
         val cleanMax = ServerFreeClient.lanes.take(5).maxOf { it.third }
         assertTrue(ServerFreeClient.lanes.drop(5).all { it.third > cleanMax })
+        val directVisionMax = FreeProviders.all
+            .filter { it.vision && !it.caution }
+            .maxOf { it.priority }
+        assertTrue(ServerFreeClient.lanes.all { it.third > directVisionMax })
         assertEquals("https://website-builder-agent-1vp3.onrender.com",
             ServerFreeClient.originOf(ServerFreeClient.DEFAULT_BASE))
     }

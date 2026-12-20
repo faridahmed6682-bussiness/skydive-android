@@ -18,11 +18,11 @@ import java.util.concurrent.TimeUnit
 object ServerFreeClient {
     const val DEFAULT_BASE = "https://website-builder-agent-1vp3.onrender.com/api/free"
 
-    /** laneId -> (label, priority). Caution lanes (train on prompts) last. */
+    /** laneId -> (label, priority). Direct vision lanes first, server backup next, caution last. */
     val lanes: List<Triple<String, String, Int>> = listOf(
-        Triple("zai", "Server Z.ai GLM", 11),
-        Triple("freeai", "Server FreeAI", 21),
-        Triple("bazaarlink", "Server BazaarLink", 48),
+        Triple("zai", "Server Z.ai GLM", 60),
+        Triple("freeai", "Server FreeAI", 61),
+        Triple("bazaarlink", "Server BazaarLink", 62),
         Triple("aihorde", "Server AI Horde", 91),
         Triple("sealion", "Server SEA-LION", 98),
         Triple("kilo", "Server Kilo (সতর্ক)", 204),

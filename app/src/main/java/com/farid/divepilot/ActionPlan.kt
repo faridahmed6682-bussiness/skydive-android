@@ -203,15 +203,15 @@ object ActionParser {
 /** Approval gate: sensitive actions always need the user's tap before running.
  *  Gated on the TARGET element's real label (hit-tested), not only model prose. */
 object SafetyGate {
-    // Approval ONLY for payment-type / irreversible actions. Entering apps,
-    // OK/Continue/Allow/Yes/login screens never gate. OTP/password typing
-    // stays blocked separately (secretWords + password-field check).
+    // Approval ONLY for delete / payment-money actions (plus OTP/password typing
+    // checked separately via secretWords + focusedIsPassword). Routine send/like/
+    // post/navigation actions no longer interrupt with an approval card.
     private val sensitiveWords = listOf(
-        "pay", "payment", "buy", "purchase", "checkout", "order", "send", "submit",
-        "transfer", "delete", "remove", "install", "uninstall", "post", "publish",
+        "pay", "payment", "buy", "purchase", "checkout", "order", "send money",
+        "transfer", "delete", "remove", "uninstall",
         "bkash", "nagad", "rocket", "bank", "card", "withdraw", "recharge",
         "টাকা পাঠা", "পেমেন্ট", "কিনুন", "অর্ডার", "মুছে", "ডিলিট",
-        "বিকাশ", "নগদ", "ব্যাংক", "পাঠাও", "পাঠান", "সেন্ড"
+        "বিকাশ", "নগদ", "ব্যাংক"
     )
     private val secretWords = listOf(
         "password", "otp", "pin", "code", "verification", "পাসওয়ার্ড", "কোড", "যাচাই"

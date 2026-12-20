@@ -717,6 +717,7 @@ class MainActivity : ComponentActivity() {
             val wasOwner = settings.serverPairingKind != "visitor"
             settings.saveServerPairing("")
             settings.serverPairingKind = ""
+            settings.serverConnectLastAttemptMs = 0L
             appendLog(
                 if (wasOwner) "⚠️ আগের server pairing আর চলছে না — সরাসরি নতুন connect হচ্ছে (visitor limit-এ চলবে)"
                 else "⚠️ Server pairing মেয়াদ শেষ — সরাসরি নতুন connect হচ্ছে"
