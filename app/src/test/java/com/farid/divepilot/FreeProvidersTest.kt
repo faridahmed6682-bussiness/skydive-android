@@ -46,6 +46,17 @@ class FreeProvidersTest {
             ServerFreeClient.originOf(ServerFreeClient.DEFAULT_BASE))
     }
 
+    @Test fun serverPairingHeaderAndKeyScope() {
+        val serverHeaders = FailoverPolicy.requestHeaders(apiKey = "", pairingId = "pair-123")
+        assertEquals(listOf("x-nexus-pairing" to "pair-123"), serverHeaders)
+        val directHeaders = FailoverPolicy.requestHeaders(apiKey = "sk-abc", pairingId = "")
+        assertEquals(listOf("Authorization" to "Bearer sk-abc"), directHeaders)
+
+        val zaiScope = FailoverPolicy.keyScope(ServerFreeClient.DEFAULT_BASE, "free:zai", "empty", "pfp", hasPairing = true)
+        val freeAiScope = FailoverPolicy.keyScope(ServerFreeClient.DEFAULT_BASE, "free:freeai", "empty", "pfp", hasPairing = true)
+        assertTrue(zaiScope != freeAiScope)
+    }
+
     @Test fun everyProviderHasHttpsBaseAndModel() {
         for (p in FreeProviders.all) {
             assertTrue(p.id, p.baseUrl.startsWith("https://"))

@@ -109,6 +109,22 @@ object FailoverPolicy {
             clean.endsWith("/openai", ignoreCase = true)) clean
         else "$clean/chat/completions"
     }
+
+    /** Auth headers for direct provider keys and Website Builder server pairing. */
+    fun requestHeaders(apiKey: String, pairingId: String): List<Pair<String, String>> = buildList {
+        if (apiKey.isNotBlank()) add("Authorization" to "Bearer $apiKey")
+        if (pairingId.isNotBlank()) add("x-nexus-pairing" to pairingId)
+    }
+
+    /**
+     * Cooldown/round-robin scope per credential.
+     * Server proxy lanes share an empty apiKey, so scope them per upstream model
+     * (free:<laneId>) to keep one failing upstream from cooling down all 9 lanes.
+     */
+    fun keyScope(baseUrl: String, model: String, keyFp: String, pairingFp: String, hasPairing: Boolean): String {
+        val provider = providerKeyOf(baseUrl)
+        return if (hasPairing) "$provider|$model|$pairingFp" else "$provider|$keyFp"
+    }
 }
 
 object ModelClient {
@@ -196,11 +212,21 @@ object ModelClient {
         }
     }
 
-    private fun laneId(lane: ModelLane) =
-        "${lane.baseUrl}|${lane.model}|${keyFingerprint(lane.apiKey)}"
+    private fun laneId(lane: ModelLane): String {
+        val fp = if (lane.pairingId.isNotBlank()) keyFingerprint(lane.pairingId) else keyFingerprint(lane.apiKey)
+        return "${lane.baseUrl}|${lane.model}|$fp"
+    }
 
-    private fun keyId(lane: ModelLane) =
-        "${FailoverPolicy.providerKeyOf(lane.baseUrl)}|${keyFingerprint(lane.apiKey)}"
+    private fun keyId(lane: ModelLane): String {
+        val hasPairing = lane.pairingId.isNotBlank()
+        return FailoverPolicy.keyScope(
+            baseUrl = lane.baseUrl,
+            model = lane.model,
+            keyFp = keyFingerprint(lane.apiKey),
+            pairingFp = if (hasPairing) keyFingerprint(lane.pairingId) else "",
+            hasPairing = hasPairing
+        )
+    }
 
     private fun modelId(lane: ModelLane) =
         "${FailoverPolicy.providerKeyOf(lane.baseUrl)}|${lane.model}"
@@ -517,8 +543,12 @@ Rules:
             .url(url)
             .post(body.toString().toRequestBody(jsonMediaType))
             .header("X-Title", "DivePilot")
-        if (apiKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer $apiKey")
-        val client = if (jpegBase64 == null) fastHttpClient else httpClient
+        FailoverPolicy.requestHeaders(apiKey, pairingId).forEach { (k, v) -> reqBuilder.header(k, v) }
+        val client = when {
+            pairingId.isNotBlank() -> testHttpClient // Render free-tier cold start can take >8s
+            jpegBase64 == null -> fastHttpClient
+            else -> httpClient
+        }
         val call = client.newCall(reqBuilder.build())
         activeCall = call
         try {
@@ -587,14 +617,13 @@ Rules:
         val reqBuilder = Request.Builder()
             .url(url)
             .post(body.toString().toRequestBody(jsonMediaType))
-        if (apiKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer $apiKey")
-        if (pairingId.isNotBlank()) reqBuilder.header("x-nexus-pairing", pairingId)
+        FailoverPolicy.requestHeaders(apiKey, pairingId).forEach { (k, v) -> reqBuilder.header(k, v) }
         val t0 = System.currentTimeMillis()
         testHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val code = resp.code
             val text = resp.body?.string() ?: ""
             val elapsed = System.currentTimeMillis() - t0
-            val lane = ModelLane("", baseUrl, model, apiKey)
+            val lane = ModelLane("", baseUrl, model, apiKey, pairingId = pairingId)
             if (code in 200..299) {
                 clearFailureOnSuccess(lane)
                 recordLatency(laneId(lane), elapsed)

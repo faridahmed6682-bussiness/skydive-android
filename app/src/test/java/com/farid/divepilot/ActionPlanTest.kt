@@ -360,6 +360,60 @@ class AgentIntelligenceTest {
         assertEquals(LoopVerdict.STOP_STUCK, guard.evaluate(tapSame, "stuck_sig", lastStepNoChange = true))
     }
 
+    @Test fun windowFilterExcludesOwnOverlayAndThinSystemBars() {
+        assertFalse(
+            WindowFilter.shouldIncludeWindow(
+                ownPackage = "com.farid.divepilot",
+                windowPkg = "com.farid.divepilot",
+                isAccessibilityOverlay = false,
+                isSystemWindow = false,
+                windowHeightPx = 120,
+                screenHeightPx = 2400
+            )
+        )
+        assertFalse(
+            WindowFilter.shouldIncludeWindow(
+                ownPackage = "com.farid.divepilot",
+                windowPkg = "com.android.systemui",
+                isAccessibilityOverlay = false,
+                isSystemWindow = true,
+                windowHeightPx = 110,
+                screenHeightPx = 2400
+            )
+        )
+        assertFalse(
+            WindowFilter.shouldIncludeWindow(
+                ownPackage = "com.farid.divepilot",
+                windowPkg = "com.facebook.katana",
+                isAccessibilityOverlay = true,
+                isSystemWindow = false,
+                windowHeightPx = 2400,
+                screenHeightPx = 2400
+            )
+        )
+        // Normal foreground app window and expanded notification shade must stay included.
+        assertTrue(
+            WindowFilter.shouldIncludeWindow(
+                ownPackage = "com.farid.divepilot",
+                windowPkg = "com.facebook.katana",
+                isAccessibilityOverlay = false,
+                isSystemWindow = false,
+                windowHeightPx = 2400,
+                screenHeightPx = 2400
+            )
+        )
+        assertTrue(
+            WindowFilter.shouldIncludeWindow(
+                ownPackage = "com.farid.divepilot",
+                windowPkg = "com.android.systemui",
+                isAccessibilityOverlay = false,
+                isSystemWindow = true,
+                windowHeightPx = 2000,
+                screenHeightPx = 2400
+            )
+        )
+    }
+
     @Test fun hierarchicalPlannerSplitsMultiStepGoals() {
         val plan = HierarchicalPlanner.decompose("YouTube খুলে cricket search করে প্রথম ভিডিও চালাও")
         assertTrue(plan.isMultiStep)

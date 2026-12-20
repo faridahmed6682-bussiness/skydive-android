@@ -510,10 +510,15 @@ class MainActivity : ComponentActivity() {
             Thread {
                 try {
                     val id = ServerFreeClient.pair(settings.serverBaseUrl, token)
-                    settings.saveServerPairing(id)
+                    val saved = settings.saveServerPairing(id)
                     runOnUiThread {
-                        appendLog("✅ Server pair হয়েছে — ৯টা server free lane চালু (key server-এই থাকে)")
-                        toast("Server free lane চালু")
+                        if (saved) {
+                            appendLog("✅ Server pair হয়েছে — ৯টা server free lane চালু (key server-এই থাকে)")
+                            toast("Server free lane চালু")
+                        } else {
+                            appendLog("❌ Pairing id encrypted করে সেভ করা যায়নি (Keystore error)")
+                            toast("Pairing সেভ হয়নি — আবার চেষ্টা করুন")
+                        }
                         refreshAllState()
                     }
                 } catch (e: Exception) {

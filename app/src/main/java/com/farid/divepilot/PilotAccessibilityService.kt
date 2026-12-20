@@ -7,6 +7,28 @@ import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+
+object WindowFilter {
+    /**
+     * Exclude our own floating overlay chrome (status pill, STOP button, bubble,
+     * cursor bar, approval card) and thin system status/navigation bars so the
+     * model never sees or taps DivePilot's own UI instead of the target app.
+     */
+    fun shouldIncludeWindow(
+        ownPackage: String,
+        windowPkg: String,
+        isAccessibilityOverlay: Boolean,
+        isSystemWindow: Boolean,
+        windowHeightPx: Int,
+        screenHeightPx: Int
+    ): Boolean {
+        if (isAccessibilityOverlay) return false
+        if (ownPackage.isNotBlank() && windowPkg == ownPackage) return false
+        if (isSystemWindow && screenHeightPx > 0 && windowHeightPx < screenHeightPx / 2) return false
+        return true
+    }
+}
 
 class PilotAccessibilityService : AccessibilityService() {
 
@@ -19,7 +41,11 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        event?.packageName?.toString()?.let { if (it.isNotBlank()) currentPackage = it }
+        event?.packageName?.toString()?.let { pkg ->
+            if (pkg.isNotBlank() && pkg != packageName && pkg != "com.android.systemui") {
+                currentPackage = pkg
+            }
+        }
         val listener = trainingListener ?: return
         if (event?.eventType != AccessibilityEvent.TYPE_VIEW_CLICKED) return
         val node = event.source ?: return
@@ -264,8 +290,28 @@ class PilotAccessibilityService : AccessibilityService() {
         val out = ArrayList<ScreenElement>()
         val seen = HashSet<String>()
         val roots = ArrayList<AccessibilityNodeInfo>()
-        try { windows?.forEach { win -> win.root?.let { roots.add(it) } } } catch (_: Exception) {}
-        if (roots.isEmpty()) rootInActiveWindow?.let { roots.add(it) }
+        try {
+            windows?.forEach { win ->
+                val root = win.root ?: return@forEach
+                val pkg = root.packageName?.toString().orEmpty()
+                val bounds = android.graphics.Rect()
+                win.getBoundsInScreen(bounds)
+                val include = WindowFilter.shouldIncludeWindow(
+                    ownPackage = packageName,
+                    windowPkg = pkg,
+                    isAccessibilityOverlay = win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                    isSystemWindow = win.type == AccessibilityWindowInfo.TYPE_SYSTEM,
+                    windowHeightPx = bounds.height(),
+                    screenHeightPx = h
+                )
+                if (include) roots.add(root)
+            }
+        } catch (_: Exception) {}
+        if (roots.isEmpty()) {
+            rootInActiveWindow?.let { root ->
+                if (root.packageName?.toString() != packageName) roots.add(root)
+            }
+        }
         for (root in roots) collect(root, out, seen, limit, w, h)
         return out
     }
