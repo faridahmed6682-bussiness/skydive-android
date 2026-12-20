@@ -90,6 +90,9 @@ class Settings(context: Context) {
     var liveModel: String
         get() = prefs.getString("liveModel", LiveProtocol.DEFAULT_MODEL) ?: LiveProtocol.DEFAULT_MODEL
         set(v) = prefs.edit().putString("liveModel", v.trim().ifBlank { LiveProtocol.DEFAULT_MODEL }).apply()
+    var showBubble: Boolean
+        get() = prefs.getBoolean("showBubble", false)
+        set(v) = prefs.edit().putBoolean("showBubble", v).apply()
     var approveEveryTap: Boolean
         get() = prefs.getBoolean("approveEveryTap", false)
         set(v) = prefs.edit().putBoolean("approveEveryTap", v).apply()

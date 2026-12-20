@@ -67,6 +67,12 @@ class CaptureService : Service() {
             .setContentText("STOP চাপলে বা app থেকে বন্ধ করলে থামবে")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "🛑 STOP",
+                android.app.PendingIntent.getBroadcast(
+                    this, 99,
+                    Intent(MainActivity.ACTION_STOP_ALL).setPackage(packageName),
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                ))
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)

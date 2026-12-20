@@ -106,6 +106,12 @@ class MainActivity : Activity() {
                 if ((tts?.isLanguageAvailable(bn) ?: -1) >= 0) tts?.language = bn
             }
         }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(stopReceiver, android.content.IntentFilter(ACTION_STOP_ALL), RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(stopReceiver, android.content.IntentFilter(ACTION_STOP_ALL))
+        }
         setContentView(buildUi())
         refreshStatus(); refreshPoolStatus()
     }
@@ -113,10 +119,17 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshStatus()
-        if (overlay.canDraw()) overlay.showBubble()
+        if (settings.showBubble && overlay.canDraw()) overlay.showBubble()
+    }
+
+    private val stopReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: android.content.Context?, i: Intent?) {
+            engine.stop(); live?.stop()
+        }
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
         live?.stop(); LiveVoiceService.stop(this)
         engine.stop()
         overlay.hideBubble()
@@ -334,6 +347,19 @@ class MainActivity : Activity() {
         root.addView(button("🎙️ কথা বলুন (Gemini Live default)") { startListening() })
         root.addView(button("▶️ লেখা কাজ শুরু করুন") { startGoal(goalInput.text.toString()) })
         root.addView(button("🛑 STOP (কাজ + Live mic সব থামাও)") { engine.stop(); live?.stop() })
+        val bubbleToggle = CheckBox(this).apply {
+            text = "Floating bubble/icon দেখাও (default: লুকানো)"
+            setTextColor(ink); isChecked = settings.showBubble
+            setOnCheckedChangeListener { _, checked ->
+                settings.showBubble = checked
+                if (checked && overlay.canDraw()) overlay.showBubble() else overlay.hideBubble()
+            }
+        }
+        root.addView(bubbleToggle)
+        root.addView(label(
+            "Bubble লুকানো থাকলেও STOP পাবেন: notification-এর STOP বাটন, app-এর STOP বাটন, " +
+                "Live-এ মুখে 'থামো'। Approval card প্রয়োজনে নিজে আসবে।",
+            13f, dim))
 
         root.addView(label("Log", 17f, ink, true))
         logView = label("", 13f, dim)
@@ -454,7 +480,7 @@ class MainActivity : Activity() {
             toast("Overlay/bubble অনুমতি দিন — অনুমতির card-এর জন্য লাগবে")
             return "Overlay অনুমতি নেই, ব্যবহারকারীকে দিতে বলো"
         }
-        overlay.showBubble()
+        if (settings.showBubble) overlay.showBubble()
         // Background ourselves FIRST so the first screenshot is not DivePilot.
         moveTaskToBack(true)
         if (!engine.start(g)) return "আগের কাজ চলছে — আগে থামাতে হবে"
@@ -551,5 +577,6 @@ class MainActivity : Activity() {
         private const val REQ_CAPTURE = 1001
         private const val REQ_MIC = 1002
         private const val REQ_NOTIF = 1003
+        const val ACTION_STOP_ALL = "com.farid.divepilot.STOP_ALL"
     }
 }

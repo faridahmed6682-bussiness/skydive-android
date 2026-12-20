@@ -24,6 +24,12 @@ class LiveVoiceService : Service() {
             .setContentText("কথা শুনছে — বন্ধ করতে app থেকে Live বন্ধ করুন")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "🛑 STOP",
+                android.app.PendingIntent.getBroadcast(
+                    this, 99,
+                    Intent(MainActivity.ACTION_STOP_ALL).setPackage(packageName),
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                ))
             .build()
         if (Build.VERSION.SDK_INT >= 30) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
