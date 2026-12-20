@@ -794,9 +794,9 @@ fun ModelsTab(
                     }
                 }
             }
-            if (state.lanes.size > 15) {
+            if (state.lanes.size > 40) {
                 Text(
-                    text = "…এবং আরও ${state.lanes.size - 15}টি lane ব্যাকগ্রাউন্ডে অটো-ফেইলওভারের জন্য সক্রিয়",
+                    text = "…এবং আরও ${state.lanes.size - 40}টি lane ব্যাকগ্রাউন্ডে অটো-ফেইলওভারের জন্য সক্রিয়",
                     style = MaterialTheme.typography.bodySmall,
                     color = PilotMuted,
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)

@@ -248,7 +248,7 @@ object ModelClient {
         screenText: String, jpegBase64: String?,
         log: (String) -> Unit, isStopped: () -> Boolean,
         onTiming: (String, Long) -> Unit = { _, _ -> },
-        tokenSaver: Boolean = true, pairingId: String = ""
+        tokenSaver: Boolean = true
     ): AgentAction {
         if (lanes.isEmpty()) throw ModelException("কোনো lane নেই — key বসান বা keyless lane চালু করুন")
         val now = System.currentTimeMillis()
@@ -462,7 +462,7 @@ Rules:
     fun nextAction(
         baseUrl: String, apiKey: String, model: String,
         goal: String, history: List<String>, screenText: String, jpegBase64: String?,
-        tokenSaver: Boolean = true
+        tokenSaver: Boolean = true, pairingId: String = ""
     ): AgentAction {
         val url = FailoverPolicy.chatCompletionsUrl(baseUrl)
         val sys = systemPrompt(tokenSaver)
