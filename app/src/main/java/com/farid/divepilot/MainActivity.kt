@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
     @Volatile private var pendingVoiceAfterMic = false
     @Volatile private var isActivityResumed = false
     @Volatile private var lastCursorHintMs = 0L
+    @Volatile private var serverConnectRunning = false
 
     private val uiState = mutableStateOf(DivePilotUiState())
 
@@ -55,6 +56,11 @@ class MainActivity : ComponentActivity() {
         // Wake the Website Builder server immediately on open so server
         // free lanes are ready by the time a task starts.
         ServerFreeClient.wake(settings.serverBaseUrl)
+        // Direct Render connection: no pairing code/token entry.
+        // Auto-connect in the background when not paired yet; an
+        // existing (owner) pairing is never overwritten.
+        if (settings.hasServerPairing()) validateServerPairing()
+        else connectServerFreeLane(manual = false)
         trainingStore = TrainingStore.get(this)
         macroStore = MacroStore.get(this)
 
@@ -504,31 +510,13 @@ class MainActivity : ComponentActivity() {
             }.start()
         },
         onTestAllLanes = { testAllLanes() },
-        onPairServer = { token ->
-            if (token.isBlank()) { toast("Pairing code দিন"); return@DivePilotActions }
-            appendLog("🔗 Server-এর সঙ্গে pair হচ্ছে… (Render জাগতে সময় লাগতে পারে)")
-            Thread {
-                try {
-                    val id = ServerFreeClient.pair(settings.serverBaseUrl, token)
-                    val saved = settings.saveServerPairing(id)
-                    runOnUiThread {
-                        if (saved) {
-                            appendLog("✅ Server pair হয়েছে — ৯টা server free lane চালু (key server-এই থাকে)")
-                            toast("Server free lane চালু")
-                        } else {
-                            appendLog("❌ Pairing id encrypted করে সেভ করা যায়নি (Keystore error)")
-                            toast("Pairing সেভ হয়নি — আবার চেষ্টা করুন")
-                        }
-                        refreshAllState()
-                    }
-                } catch (e: Exception) {
-                    runOnUiThread { appendLog("❌ Pairing ব্যর্থ: ${e.message}"); refreshAllState() }
-                }
-            }.start()
-        },
+        onPairServer = { connectServerFreeLane(manual = true) },
         onUnpairServer = {
             settings.saveServerPairing("")
-            appendLog("🔌 Server pairing মুছে ফেলা হয়েছে")
+            settings.serverPairingKind = ""
+            // Opt-out: app open must not silently reconnect after this.
+            settings.serverConnectOptOut = true
+            appendLog("🔌 Server pairing মুছে ফেলা হয়েছে — নিজে Connect না করলে আবার connect হবে না")
             refreshAllState()
         },
         onToggleTraining = { setTraining(!trainingActive) },
@@ -705,6 +693,77 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    /**
+     * Direct Render connection with no code/token entry: ask the
+     * server for a non-owner visitor pairing and store it encrypted.
+     * Runs at most once at a time; failure leaves the app usable on
+     * its other lanes and the next open/manual tap retries.
+     */
+    /** Stored pairing revoked/unknown on the server: clear it and reconnect once. */
+    private fun validateServerPairing() {
+        Thread {
+            val id = settings.serverPairing()
+            if (id.isBlank()) return@Thread
+            val check = ServerFreeClient.checkPairing(settings.serverBaseUrl, id)
+                ?: return@Thread // server unreachable: keep the pairing
+            val (registered, revoked, isOwner) = check
+            if (registered && !revoked) {
+                if (settings.serverPairingKind.isBlank()) {
+                    settings.serverPairingKind = if (isOwner) "owner" else "visitor"
+                }
+                return@Thread
+            }
+            val wasOwner = settings.serverPairingKind != "visitor"
+            settings.saveServerPairing("")
+            settings.serverPairingKind = ""
+            appendLog(
+                if (wasOwner) "⚠️ আগের server pairing আর চলছে না — সরাসরি নতুন connect হচ্ছে (visitor limit-এ চলবে)"
+                else "⚠️ Server pairing মেয়াদ শেষ — সরাসরি নতুন connect হচ্ছে"
+            )
+            runOnUiThread { refreshAllState(); connectServerFreeLane(manual = false) }
+        }.start()
+    }
+
+    private fun connectServerFreeLane(manual: Boolean) {
+        if (serverConnectRunning) return
+        if (settings.hasServerPairing()) { if (manual) toast("Server free lane চালু আছে"); return }
+        if (manual) settings.serverConnectOptOut = false
+        else if (settings.serverConnectOptOut) return
+        // Backoff: auto-connect at most once per 10 minutes.
+        val now = System.currentTimeMillis()
+        if (!manual && now - settings.serverConnectLastAttemptMs < 600_000L) return
+        settings.serverConnectLastAttemptMs = now
+        serverConnectRunning = true
+        appendLog("🔗 Server-এর সঙ্গে সরাসরি connect হচ্ছে… (code লাগবে না, Render জাগতে সময় লাগতে পারে)")
+        Thread {
+            try {
+                val id = ServerFreeClient.autoPair(settings.serverBaseUrl)
+                // Re-check before saving: never overwrite a pairing
+                // that appeared while the network call was in flight.
+                if (settings.hasServerPairing()) return@Thread
+                val saved = settings.saveServerPairing(id)
+                if (saved) settings.serverPairingKind = "visitor"
+                runOnUiThread {
+                    if (saved) {
+                        appendLog("✅ Server connect হয়েছে — ৯টা server free lane চালু (key server-এই থাকে)")
+                        if (manual) toast("Server free lane চালু")
+                    } else {
+                        appendLog("❌ Server pairing encrypted করে সেভ করা যায়নি (Keystore error)")
+                        if (manual) toast("Server connect সেভ হয়নি — আবার চেষ্টা করুন")
+                    }
+                    refreshAllState()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    appendLog("❌ Server connect ব্যর্থ: ${e.message} — app আবার খুললে নিজে চেষ্টা হবে")
+                    refreshAllState()
+                }
+            } finally {
+                serverConnectRunning = false
+            }
+        }.start()
+    }
 
     fun setTraining(start: Boolean): String {
         if (start && PilotAccessibilityService.instance == null) {

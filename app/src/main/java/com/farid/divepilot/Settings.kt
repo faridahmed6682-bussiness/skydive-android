@@ -341,6 +341,17 @@ class Settings(context: Context) {
     fun saveServerPairing(id: String) = saveEncrypted("serverPairingEnc", id)
     fun serverPairing(): String = readEncrypted("serverPairingEnc")
     fun hasServerPairing(): Boolean = serverPairing().isNotBlank()
+    /** "visitor" (auto, no code) or "owner" (older code/token pairing). */
+    var serverPairingKind: String
+        get() = prefs.getString("serverPairingKind", "") ?: ""
+        set(v) = prefs.edit().putString("serverPairingKind", v).apply()
+    /** User unpaired on purpose: do not auto-connect again until manual connect. */
+    var serverConnectOptOut: Boolean
+        get() = prefs.getBoolean("serverConnectOptOut", false)
+        set(v) = prefs.edit().putBoolean("serverConnectOptOut", v).apply()
+    var serverConnectLastAttemptMs: Long
+        get() = prefs.getLong("serverConnectLastAttemptMs", 0L)
+        set(v) = prefs.edit().putLong("serverConnectLastAttemptMs", v).apply()
     fun saveApiKey(key: String) { saveEncrypted("apiKeyEnc", key) }
     fun saveGeminiKey(key: String) { saveEncrypted("geminiKeyEnc", key) }
     fun saveGroqKey(key: String) { saveEncrypted("groqKeyEnc", key) }

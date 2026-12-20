@@ -11,8 +11,8 @@ import java.util.concurrent.TimeUnit
  * Website Builder server free lanes: provider keys stay on the server
  * (Render env) and never reach this app. DivePilot only holds its own
  * pairing id (a credential — stored Keystore-encrypted, never logged),
- * minted once via POST /api/auth/pair with the server token the user
- * types in-app. Completions go to POST /api/free/chat/completions
+ * minted automatically via POST /api/auth/visitor-session when the app
+ * opens — no code or token entry. Completions go to POST /api/free/chat/completions
  * with model "free:<laneId>" and the x-nexus-pairing header.
  */
 object ServerFreeClient {
@@ -49,6 +49,60 @@ object ServerFreeClient {
                 http.newCall(req).execute().use { it.body?.string() }
             } catch (_: Exception) { /* wake is best-effort */ }
         }.start()
+    }
+
+    /**
+     * Direct connection, no code/token entry: the server mints a
+     * non-owner visitor pairing (POST /api/auth/visitor-session).
+     * Free-lane keys stay on the server; this pairing only spends
+     * the visitor free-tier caps, never owner access.
+     * Blocking; run on a background thread. Returns pairingId or throws.
+     */
+    fun autoPair(base: String): String {
+        val req = Request.Builder()
+            .url(originOf(base) + "/api/auth/visitor-session")
+            .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (resp.code !in 200..299) {
+                throw ModelException(
+                    if (resp.code == 429) "Server ব্যস্ত — একটু পরে আবার চেষ্টা হবে"
+                    else "Server connect ব্যর্থ (HTTP ${resp.code})", resp.code
+                )
+            }
+            val json = JSONObject(text)
+            // Visitor mint must never hand back owner access.
+            if (json.optBoolean("isOwner", false)) {
+                throw ModelException("Server owner pairing দিয়েছে — নিরাপত্তার জন্য নেওয়া হলো না")
+            }
+            val id = json.optString("pairingId")
+            if (id.isBlank()) throw ModelException("Server pairing id দেয়নি")
+            return id
+        }
+    }
+
+    /**
+     * Validate a stored pairing: Triple(registered, revoked, isOwner),
+     * or null when the server cannot be reached (keep the pairing).
+     * Blocking; run on a background thread.
+     */
+    fun checkPairing(base: String, pairingId: String): Triple<Boolean, Boolean, Boolean>? {
+        return try {
+            val req = Request.Builder()
+                .url(originOf(base) + "/api/auth/me")
+                .header("x-nexus-pairing", pairingId)
+                .get().build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.code !in 200..299) return null
+                val json = JSONObject(resp.body?.string() ?: "")
+                Triple(
+                    json.optBoolean("registered", false),
+                    json.optBoolean("revoked", false),
+                    json.optBoolean("isOwner", false)
+                )
+            }
+        } catch (_: Exception) { null }
     }
 
     /** Blocking; run on a background thread. Returns pairingId or throws. */

@@ -57,7 +57,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.farid.divepilot.Presets
@@ -95,7 +94,6 @@ fun ModelsTab(
     var groqKey by remember { mutableStateOf("") }
     var openRouterKey by remember { mutableStateOf("") }
     var bulkText by remember { mutableStateOf("") }
-    var serverToken by remember { mutableStateOf("") }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = PilotCyan,
@@ -157,9 +155,9 @@ fun ModelsTab(
                 Text("Server Free Lane (key server-এ)", style = MaterialTheme.typography.titleMedium, color = PilotCyan)
                 Text(
                     if (state.hasServerPairing)
-                        "চালু আছে — provider: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকে, এই ফোনে আসে না।"
+                        "সরাসরি connected — provider: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকে। Server free limit সবার সঙ্গে ভাগ করা, মাঝে মাঝে ব্যস্ত থাকতে পারে; কাজের screen-এর লেখা server lane-এ যায়, সতর্ক provider (Kilo/xKiro/Agnes/NaraRouter) prompt শিখতে পারে।"
                     else
-                        "Website Settings থেকে pairing code বানিয়ে একবার বসালে ৯টা provider চালু হবে: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকবে।",
+                        "App খুললেই server-এর সঙ্গে সরাসরি connect হবে — কোনো code/token বসাতে হবে না। ৯টা provider: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকবে।",
                     style = MaterialTheme.typography.bodySmall, color = PilotMuted
                 )
                 if (state.hasServerPairing) {
@@ -169,21 +167,11 @@ fun ModelsTab(
                         modifier = Modifier.height(48.dp).testTag("server_unpair_button")
                     ) { Text("Server pairing মুছুন") }
                 } else {
-                    OutlinedTextField(
-                        value = serverToken,
-                        onValueChange = { serverToken = it },
-                        placeholder = { Text("৬ সংখ্যার pairing code বসান…") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        colors = fieldColors,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("server_token_input")
-                    )
                     Button(
-                        onClick = { actions.onPairServer(serverToken); serverToken = "" },
+                        onClick = { actions.onPairServer("") },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth().height(48.dp).testTag("server_pair_button")
-                    ) { Text("Server-এর সঙ্গে Pair করুন") }
+                    ) { Text("Server-এ সরাসরি Connect করুন") }
                 }
             }
         }
