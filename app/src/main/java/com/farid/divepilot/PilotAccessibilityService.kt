@@ -143,25 +143,42 @@ class PilotAccessibilityService : AccessibilityService() {
         return if (node.isClickable || node.isEditable) node else null
     }
 
-    /** Set text on the focused editable node; falls back to click-then-set on any editable node. */
+    /** Set text on the focused editable node; falls back to clipboard ACTION_PASTE,
+     *  then click-then-set on any visible editable node. */
     fun typeText(text: String): Boolean {
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused != null && focused.isEditable) {
             if (isSensitiveField(focused)) return false
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }
-            if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+            if (setTextOrPaste(focused, text)) return true
         }
         val root = rootInActiveWindow ?: return false
         val editable = findEditable(root) ?: return false
         if (isSensitiveField(editable)) return false
         editable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        return setTextOrPaste(editable, text)
+    }
+
+    private fun setTextOrPaste(node: AccessibilityNodeInfo, text: String): Boolean {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+        return try {
+            val cm = getSystemService(android.content.ClipboardManager::class.java) ?: return false
+            val previous = cm.primaryClip
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("divepilot", text))
+            val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                try {
+                    if (previous != null) cm.setPrimaryClip(previous)
+                    else if (android.os.Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip()
+                } catch (_: Exception) {}
+            }, 250L)
+            pasted
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun findEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -194,19 +211,41 @@ class PilotAccessibilityService : AccessibilityService() {
         return metrics.widthPixels.coerceAtLeast(1) to metrics.heightPixels.coerceAtLeast(1)
     }
 
-    fun screenText(limit: Int = 90): String {
+    fun screenElements(limit: Int = 90): List<ScreenElement> {
         val (w, h) = realScreenSize()
-        val out = ArrayList<String>()
+        val out = ArrayList<ScreenElement>()
         val seen = HashSet<String>()
         val roots = ArrayList<AccessibilityNodeInfo>()
         try { windows?.forEach { win -> win.root?.let { roots.add(it) } } } catch (_: Exception) {}
         if (roots.isEmpty()) rootInActiveWindow?.let { roots.add(it) }
         for (root in roots) collect(root, out, seen, limit, w, h)
-        return out.joinToString("\n")
+        return out
+    }
+
+    fun screenText(limit: Int = 90): String =
+        screenElements(limit).joinToString("\n") { it.toPromptLine() }
+
+    private fun shortResId(raw: String?): String {
+        val id = raw?.substringAfterLast('/')?.trim() ?: return ""
+        if (id.length < 3 || id.length > 32) return ""
+        val low = id.lowercase()
+        if (low in setOf("text1", "text2", "title", "content", "container", "root", "layout", "icon", "image")) {
+            return ""
+        }
+        return id
+    }
+
+    private fun nodeState(node: AccessibilityNodeInfo): String {
+        val flags = ArrayList<String>(4)
+        if (node.isCheckable && node.isChecked) flags.add("checked")
+        if (node.isSelected) flags.add("selected")
+        if (!node.isEnabled) flags.add("disabled")
+        if (node.isScrollable) flags.add("scrollable")
+        return flags.joinToString(",")
     }
 
     private fun collect(
-        node: AccessibilityNodeInfo, out: MutableList<String>, seen: MutableSet<String>,
+        node: AccessibilityNodeInfo, out: MutableList<ScreenElement>, seen: MutableSet<String>,
         limit: Int, screenW: Int, screenH: Int
     ) {
         if (out.size >= limit) return
@@ -215,13 +254,19 @@ class PilotAccessibilityService : AccessibilityService() {
                 node.text?.toString()?.trim(),
                 node.contentDescription?.toString()?.trim(),
                 node.hintText?.toString()?.trim()
-            ).firstOrNull { !it.isNullOrEmpty() }
+            ).firstOrNull { !it.isNullOrEmpty() }.orEmpty()
+            val resId = shortResId(node.viewIdResourceName)
+            val state = nodeState(node)
             val bounds = android.graphics.Rect()
             node.getBoundsInScreen(bounds)
             val visible = bounds.width() > 0 && bounds.height() > 0 &&
                 bounds.right > 0 && bounds.bottom > 0 &&
                 bounds.left < screenW && bounds.top < screenH
-            if (visible && (!label.isNullOrEmpty() || node.isClickable || node.isEditable)) {
+            if (visible && (label.isNotEmpty() || node.isClickable || node.isEditable)) {
+                val left = (bounds.left * 1000 / screenW).coerceIn(0, 1000)
+                val top = (bounds.top * 1000 / screenH).coerceIn(0, 1000)
+                val right = (bounds.right * 1000 / screenW).coerceIn(0, 1000)
+                val bottom = (bounds.bottom * 1000 / screenH).coerceIn(0, 1000)
                 val cx = (bounds.centerX() * 1000 / screenW).coerceIn(0, 1000)
                 val cy = (bounds.centerY() * 1000 / screenH).coerceIn(0, 1000)
                 val kind = when {
@@ -229,8 +274,11 @@ class PilotAccessibilityService : AccessibilityService() {
                     node.isClickable -> "button"
                     else -> "text"
                 }
-                val line = "[$kind @ $cx,$cy] ${label ?: ""}".trim()
-                if (seen.add(line)) out.add(line)
+                val sig = "$kind|$cx|$cy|$label|$resId"
+                if (seen.add(sig)) {
+                    val id = "e${out.size + 1}"
+                    out.add(ScreenElement(id, kind, label, cx, cy, left, top, right, bottom, resId, state))
+                }
             }
         }
         for (i in 0 until node.childCount) {

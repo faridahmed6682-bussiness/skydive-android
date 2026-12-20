@@ -184,4 +184,20 @@ class FastPathTest {
         assertFalse(FastLocalPlanner.isOpenOnlyGoal("YouTube খুলে cricket search করো"))
         assertFalse(FastLocalPlanner.isOpenOnlyGoal("Facebook-এ পোস্ট দেখো"))
     }
+
+    @Test fun parsesAndResolvesElementId() {
+        val elems = listOf(
+            ScreenElement("e1", "button", "Home", 100, 900, 0, 850, 200, 950, "nav_home", "selected"),
+            ScreenElement("e2", "input", "Search", 500, 120, 100, 90, 900, 150, "search_box")
+        )
+        assertEquals("[e1 button @ 100,900] Home #nav_home (selected)", elems[0].toPromptLine())
+        val raw = ActionParser.parse("""{"action":"tap","id":"e2","reason":"সার্চ বক্স"}""")!!
+        assertEquals("e2", raw.targetId)
+        val resolved = ActionParser.resolveTarget(raw, elems)
+        assertEquals(500, resolved.x)
+        assertEquals(120, resolved.y)
+        val numeric = ActionParser.resolveTarget(AgentAction("tap", targetId = "1"), elems)
+        assertEquals(100, numeric.x)
+        assertEquals(900, numeric.y)
+    }
 }

@@ -1,6 +1,10 @@
 package com.farid.divepilot
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.util.Base64
 import okhttp3.Call
 import okhttp3.ConnectionPool
@@ -47,6 +51,16 @@ object ModelClient {
 
     @Volatile private var activeCall: Call? = null
     private val cooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val laneLatencyMs = java.util.concurrent.ConcurrentHashMap<String, Double>()
+
+    private fun recordLatency(id: String, ms: Long) {
+        val sample = ms.coerceAtLeast(1L).toDouble()
+        laneLatencyMs.compute(id) { _, prev ->
+            if (prev == null) sample else prev * 0.6 + sample * 0.4
+        }
+    }
+
+    private fun laneScore(id: String): Double = laneLatencyMs[id] ?: 1200.0
 
     private fun keyFingerprint(apiKey: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -60,36 +74,45 @@ object ModelClient {
         "${lane.baseUrl}|${lane.model}|${keyFingerprint(lane.apiKey)}"
 
     /**
-     * Try lanes in order; on limit/auth/model/server/network failure cool that
-     * lane down and switch to the next provider/model/key automatically.
+     * Try lanes in order (healthy + fastest measured latency first); on failure
+     * cool that lane down and switch to the next provider/model/key automatically.
      * Pass jpegBase64 = null for the fast text-only accessibility lane.
      */
     fun nextActionWithFailover(
         lanes: List<ModelLane>, goal: String, history: List<String>,
         screenText: String, jpegBase64: String?,
-        log: (String) -> Unit, isStopped: () -> Boolean
+        log: (String) -> Unit, isStopped: () -> Boolean,
+        onTiming: (String, Long) -> Unit = { _, _ -> }
     ): AgentAction {
         if (lanes.isEmpty()) throw ModelException("কোনো API key নেই — Gemini/Groq/OpenRouter key বসান")
         val now = System.currentTimeMillis()
-        val ordered = lanes.sortedBy { if ((cooldownUntil[laneId(it)] ?: 0L) > now) 1 else 0 }
+        val ordered = lanes.sortedWith(
+            compareBy<ModelLane> { if ((cooldownUntil[laneId(it)] ?: 0L) > now) 1 else 0 }
+                .thenBy { laneScore(laneId(it)) }
+        )
         var lastError: Exception? = null
         for ((index, lane) in ordered.withIndex()) {
             if (isStopped()) throw ModelException("থামানো হয়েছে")
+            val id = laneId(lane)
+            val t0 = System.currentTimeMillis()
             try {
                 val action = nextAction(lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText, jpegBase64)
-                if (index > 0) log("✅ Failover সফল: ${lane.label}")
+                val elapsed = System.currentTimeMillis() - t0
+                recordLatency(id, elapsed)
+                onTiming(lane.label, elapsed)
+                if (index > 0) log("✅ Failover সফল: ${lane.label} (${elapsed}ms)")
                 return action
             } catch (e: ModelException) {
                 if (isStopped()) throw e
                 lastError = e
                 if (!FailoverPolicy.shouldFailover(e.httpCode)) throw e
-                cooldownUntil[laneId(lane)] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(e.httpCode)
+                cooldownUntil[id] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(e.httpCode)
                 val next = ordered.getOrNull(index + 1)
                 if (next != null) log("🔀 ${lane.label} ব্যর্থ (${e.message}) — ${next.label}-এ যাচ্ছি")
             } catch (e: Exception) {
                 if (isStopped()) throw e
                 lastError = e
-                cooldownUntil[laneId(lane)] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(0)
+                cooldownUntil[id] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(0)
                 val next = ordered.getOrNull(index + 1)
                 if (next != null) log("🔀 ${lane.label} ব্যর্থ (${e.message}) — ${next.label}-এ যাচ্ছি")
             }
@@ -102,35 +125,74 @@ object ModelClient {
         try { activeCall?.cancel() } catch (_: Exception) {}
     }
 
-    fun screenshotBase64(bitmap: Bitmap): String {
+    fun screenshotBase64(bitmap: Bitmap, marks: List<ScreenElement> = emptyList()): String {
         val maxW = 540
         val scaled = if (bitmap.width > maxW) {
             val h = (bitmap.height.toFloat() * maxW / bitmap.width).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(bitmap, maxW, h, true)
         } else bitmap
+        val target = if (marks.isNotEmpty()) drawSetOfMarks(scaled, marks) else scaled
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 50, out)
+        target.compress(Bitmap.CompressFormat.JPEG, 50, out)
+        if (target !== scaled) target.recycle()
         if (scaled !== bitmap) scaled.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
+    /** Draw numbered Set-of-Marks boxes matching ScreenElement IDs (e1 -> badge "1"). */
+    private fun drawSetOfMarks(src: Bitmap, elements: List<ScreenElement>): Bitmap {
+        val canvasBmp = src.copy(Bitmap.Config.ARGB_8888, true) ?: return src
+        val canvas = Canvas(canvasBmp)
+        val w = canvasBmp.width.toFloat()
+        val h = canvasBmp.height.toFloat()
+        val interactive = elements.filter { it.kind == "button" || it.kind == "input" }.take(40)
+            .ifEmpty { elements.take(30) }
+        val btnStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CC22D3EE"); style = Paint.Style.STROKE; strokeWidth = 2f
+        }
+        val inpStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CCF59E0B"); style = Paint.Style.STROKE; strokeWidth = 2f
+        }
+        val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#DC0B1220"); style = Paint.Style.FILL
+        }
+        val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textSize = 18f; isFakeBoldText = true
+        }
+        for (el in interactive) {
+            val l = el.left * w / 1000f
+            val t = el.top * h / 1000f
+            val r = el.right * w / 1000f
+            val b = el.bottom * h / 1000f
+            if (r - l < 4f || b - t < 4f) continue
+            canvas.drawRect(l, t, r, b, if (el.kind == "input") inpStroke else btnStroke)
+            val num = el.id.removePrefix("e")
+            val tw = badgeText.measureText(num)
+            val bw = tw + 10f
+            val bh = 22f
+            val bx = l.coerceIn(0f, (w - bw).coerceAtLeast(0f))
+            val by = t.coerceIn(0f, (h - bh).coerceAtLeast(0f))
+            canvas.drawRoundRect(RectF(bx, by, bx + bw, by + bh), 5f, 5f, badgeBg)
+            canvas.drawText(num, bx + 5f, by + 16f, badgeText)
+        }
+        return canvasBmp
+    }
+
     private fun systemPrompt(): String = """
 You are DivePilot, an Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:
-{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|need_screenshot","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","sensitive":false,"confidence":0.9}
+{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","sensitive":false,"confidence":0.9}
 Rules:
-- tap/long_press: x,y = centre of the exact element to touch.
-- type: first tap the field in an earlier step; when the keyboard is open and field focused, use type with text. Include x,y of the field if visible.
+- Screen elements look like [e1 button @ x,y] Label #resourceId (state). When acting on a listed element, PREFER returning "id":"e1" (exact ID, no need to guess coordinates); fallback to x,y only for unmarked targets on a screenshot.
+- When a screenshot is attached, cyan/amber numbered boxes match element IDs (badge "3" = "e3").
+- type: first tap the field in an earlier step; when focused, use type with text. Include id or x,y of the field if listed.
 - swipe: x,y start, x2,y2 end. scroll_down/scroll_up need no coordinates.
 - done: goal achieved; reason says what was achieved in Bengali.
 - ask: you are stuck or need the user's decision; reason is the question in Bengali.
-- need_screenshot: only when no screenshot was attached and the Screen elements list is insufficient to pick the right element.
-- sensitive=true for anything involving money, sending/posting, deleting, login, password/OTP, installing, granting permission.
+- need_screenshot: only when no screenshot was attached and Screen elements are insufficient.
+- sensitive=true for money, sending/posting, deleting, login, password/OTP, installing, granting permission.
 - Never type passwords or OTPs yourself; use ask.
-- If a loading spinner is visible, wait.
-- Prefer the smallest safe next step. Do not repeat a tap that clearly already worked.
-- "Screen elements" lists real elements as [button @ x,y] label / [input @ x,y] label with exact 0..1000 centres. Always copy listed x,y exactly instead of estimating.
-- enter: submit/search from keyboard (IME action). Use after type when a search/send key is needed; sensitive sends still gate.
-- If the needed app is not on screen, tap its icon if listed/visible; otherwise scroll or use back/home to find it. Never say done unless the goal is visibly achieved.
+- enter: submit/search from keyboard (IME action). Use after type when needed; sensitive sends still gate.
+- Never say done unless the goal is visibly achieved.
 """.trimIndent()
 
     /** Blocking call; run on a background thread. */
@@ -235,11 +297,16 @@ Rules:
             .url(url)
             .post(body.toString().toRequestBody(jsonMediaType))
         if (apiKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer $apiKey")
+        val t0 = System.currentTimeMillis()
         testHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val code = resp.code
             val text = resp.body?.string() ?: ""
-            if (code in 200..299) return "✅ Model কাজ করছে"
-            return "❌ HTTP $code — ${text.take(160)}"
+            val elapsed = System.currentTimeMillis() - t0
+            if (code in 200..299) {
+                recordLatency(laneId(ModelLane("", baseUrl, model, apiKey)), elapsed)
+                return "✅ Model কাজ করছে (${elapsed}ms)"
+            }
+            return "❌ HTTP $code (${elapsed}ms) — ${text.take(160)}"
         }
     }
 }

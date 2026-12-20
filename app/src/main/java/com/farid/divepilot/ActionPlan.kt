@@ -10,8 +10,31 @@ data class AgentAction(
     val text: String = "",
     val reason: String = "",
     val sensitive: Boolean = false,
-    val confidence: Double = 0.0
+    val confidence: Double = 0.0,
+    val targetId: String = ""
 )
+
+/** Grounded visible UI element with normalized 0..1000 bounds and short ID (e.g. e1). */
+data class ScreenElement(
+    val id: String,
+    val kind: String,
+    val label: String,
+    val cx: Int,
+    val cy: Int,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val resId: String = "",
+    val state: String = ""
+) {
+    fun toPromptLine(): String = buildString {
+        append('[').append(id).append(' ').append(kind).append(" @ ").append(cx).append(',').append(cy).append(']')
+        if (label.isNotBlank()) append(' ').append(label)
+        if (resId.isNotBlank()) append(" #").append(resId)
+        if (state.isNotBlank()) append(" (").append(state).append(')')
+    }
+}
 
 object ActionParser {
     private val known = setOf(
@@ -42,8 +65,23 @@ object ActionParser {
             text = stringField(json, "text") ?: "",
             reason = stringField(json, "reason") ?: "",
             sensitive = boolField(json, "sensitive") ?: false,
-            confidence = doubleField(json, "confidence") ?: 0.0
+            confidence = doubleField(json, "confidence") ?: 0.0,
+            targetId = (stringField(json, "id")
+                ?: stringField(json, "target_id")
+                ?: stringField(json, "element_id")
+                ?: "").trim().lowercase()
         )
+    }
+
+    /** Resolve an element ID (e.g. "e3" or "3") into exact normalized (x,y) coordinates. */
+    fun resolveTarget(action: AgentAction, elements: List<ScreenElement>): AgentAction {
+        if (action.targetId.isBlank()) return action
+        val normalized = if (action.targetId.startsWith("e")) action.targetId
+            else if (action.targetId.all { it.isDigit() }) "e${action.targetId}"
+            else action.targetId
+        val match = elements.firstOrNull { it.id.equals(normalized, ignoreCase = true) }
+            ?: return action
+        return action.copy(x = match.cx, y = match.cy, targetId = match.id)
     }
 
     private fun parseTopLevelFields(json: String): Map<String, String> {

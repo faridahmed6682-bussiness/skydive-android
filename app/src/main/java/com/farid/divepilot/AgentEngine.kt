@@ -134,7 +134,8 @@ class AgentEngine(
                 Thread.sleep(if (step == resumeStep) 180 else 80)
                 if (stopRequested) return
 
-                val elements = a11y.screenText()
+                val screenElems = a11y.screenElements()
+                val elements = screenElems.joinToString("\n") { it.toPromptLine() }
                 val useTextOnly = !forceScreenshot && repeatCount < 2 && isRichTextTree(elements)
                 forceScreenshot = false
 
@@ -165,7 +166,7 @@ class AgentEngine(
                     // Coordinate scaling must match the actual captured frame.
                     w = bitmap.width; h = bitmap.height
                     blackFrame = isNearBlack(bitmap)
-                    b64 = ModelClient.screenshotBase64(bitmap)
+                    b64 = ModelClient.screenshotBase64(bitmap, if (blackFrame) emptyList() else screenElems)
                     bitmap.recycle()
                     if (blackFrame && elements.isBlank()) {
                         fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
@@ -173,13 +174,16 @@ class AgentEngine(
                     }
                     overlay.showStatus("🪂 ধাপ $step/$endStep — দেখছি…")
                 }
-                val action = try {
+                var usedLane = ""
+                var usedMs = 0L
+                val rawAction = try {
                     ModelClient.nextActionWithFailover(
                         settings.lanes(), goal, history,
                         "Current app package: ${PilotAccessibilityService.currentPackage}\n" +
-                            (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact centres; do not guess coordinates.\n" else "") +
+                            (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
                             learnedText() + elements, b64,
-                        log = { log(it) }, isStopped = { stopRequested }
+                        log = { log(it) }, isStopped = { stopRequested },
+                        onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms }
                     )
                 } catch (e: ModelException) {
                     fail("❌ ${e.message}"); return
@@ -187,10 +191,12 @@ class AgentEngine(
                     fail("❌ Network/model error: ${e.message}"); return
                 }
                 if (stopRequested) return
+                val action = ActionParser.resolveTarget(rawAction, screenElems)
+                val timingTag = if (usedMs > 0) " [${usedMs}ms • $usedLane]" else ""
                 if (action.action == "need_screenshot") {
                     if (b64 == null) {
                         forceScreenshot = true
-                        log("🖼️ Visual info লাগবে — screenshot নিয়ে আবার দেখছি")
+                        log("🖼️ Visual info লাগবে — SoM screenshot নিয়ে আবার দেখছি$timingTag")
                         continue
                     } else {
                         history.add("screenshot was already attached; pick the best visible action")
@@ -204,12 +210,13 @@ class AgentEngine(
                     history.add("LOOP: same action repeated and screen did not change. " +
                         "Choose a DIFFERENT element from the list, or scroll, or back. Do not tap same coordinates.")
                     forceScreenshot = true
-                    log("🔁 একই tap বারবার — screenshot সহ অন্য জায়গা/element চেষ্টা করবে")
+                    log("🔁 একই tap বারবার — SoM screenshot সহ অন্য জায়গা/element চেষ্টা করবে")
                 }
                 if (repeatCount >= 4 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
                     fail("একই ধাপ বারবার হচ্ছে — থামলাম, নিজে দেখুন"); return
                 }
-                log("ধাপ $step: ${describe(action)}")
+                val idTag = if (action.targetId.isNotBlank()) " [${action.targetId}]" else ""
+                log("ধাপ $step: ${describe(action)}$idTag$timingTag")
                 if (action.action in setOf("tap", "long_press", "type") &&
                     (action.x !in 0..1000 || action.y !in 0..1000)
                 ) {
