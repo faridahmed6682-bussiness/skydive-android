@@ -34,7 +34,7 @@ class AgentEngine(
 
     fun stop() {
         stopRequested = true
-        overlay.hideMarker(); overlay.hideApproval()
+        overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval()
         overlay.showStatus("🛑 থামানো হয়েছে")
         log("🛑 STOP — কাজ থামানো হয়েছে")
         speak("থামিয়ে দিলাম")
@@ -58,7 +58,7 @@ class AgentEngine(
                     fail("Accessibility চালু নেই — Settings থেকে DivePilot চালু করুন"); return
                 }
                 // Let animations settle, and keep our own status pill out of the shot briefly.
-                overlay.hideStatus(); overlay.hideMarker()
+                overlay.hideStatus(); overlay.hideMarker(); overlay.hidePointer()
                 Thread.sleep(450)
                 if (stopRequested) return
                 val bitmap = capture.captureBitmap()
@@ -107,8 +107,8 @@ class AgentEngine(
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
-                    overlay.showMarker(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
-                    Thread.sleep(650)
+                    overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
+                    Thread.sleep(700)
                 }
                 if (needsGate) {
                     val approved = awaitApproval(action)
@@ -121,6 +121,20 @@ class AgentEngine(
                     }
                 }
                 if (stopRequested) return
+                if (action.action in setOf("tap", "long_press", "type") &&
+                    action.x in 0..1000 && action.y in 0..1000
+                ) overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
+                if (action.action == "swipe" || action.action.startsWith("scroll")) {
+                    val sx = if (action.action == "swipe") action.x * w / 1000 else w / 2
+                    val sy = if (action.action == "swipe") action.y * h / 1000
+                        else if (action.action == "scroll_down") (h * 0.72f).toInt() else (h * 0.30f).toInt()
+                    val ex = if (action.action == "swipe") action.x2 * w / 1000 else w / 2
+                    val ey = if (action.action == "swipe") action.y2 * h / 1000
+                        else if (action.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
+                    overlay.animatePointer(sx, sy)
+                    Thread.sleep(560)
+                    overlay.animatePointer(ex, ey)
+                }
                 val ok = execute(action, a11y, w, h)
                 overlay.hideMarker()
                 history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
@@ -131,6 +145,7 @@ class AgentEngine(
         } finally {
             running.set(false)
             overlay.hideMarker()
+            overlay.hidePointer()
         }
     }
 

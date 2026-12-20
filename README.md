@@ -12,7 +12,7 @@ STOP করা যায় (bubble long-press / STOP বাটন / "থাম�
 3. **Vision model** — screenshot + goal পাঠিয়ে JSON action নেয়
    (OpenAI-compatible `/chat/completions`, normalized 0–1000 coordinates)।
 4. **Overlay** — draggable bubble (tap = কথা বলুন, long-press = STOP),
-   status pill, target annotation, approval card।
+   status pill, animated mouse pointer (glide + click ripple), target annotation, approval card।
 5. **Voice** — SpeechRecognizer (bn-BD) + TextToSpeech উত্তরে।
 
 ## Free model preset

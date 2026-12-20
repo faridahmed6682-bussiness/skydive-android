@@ -1,7 +1,11 @@
 package com.farid.divepilot
 
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -27,6 +31,11 @@ class OverlayController(private val context: Context) {
     private var bubble: TextView? = null
     private var status: TextView? = null
     private var marker: View? = null
+    private var pointer: PointerView? = null
+    private var pointerParams: WindowManager.LayoutParams? = null
+    private var pointerAnimator: ValueAnimator? = null
+    private var pointerX = -1
+    private var pointerY = -1
     private var approvalCard: LinearLayout? = null
 
     var onBubbleTap: (() -> Unit)? = null
@@ -91,7 +100,7 @@ class OverlayController(private val context: Context) {
     fun hideBubble() {
         bubble?.let { try { wm.removeView(it) } catch (e: Exception) {} }
         bubble = null
-        hideStatus(); hideMarker(); hideApproval()
+        hideStatus(); hideMarker(); hidePointer(); hideApproval()
     }
 
     fun showStatus(text: String) {
@@ -154,6 +163,122 @@ class OverlayController(private val context: Context) {
     }
 
     fun hideMarker() = main.post { hideMarkerNow() }
+
+
+    /** Animated mouse-pointer cursor: glides to the target, then click-ripples. */
+    fun animatePointer(px: Int, py: Int, label: String = "") {
+        main.post {
+            if (!canDraw()) return@post
+            val view = ensurePointer() ?: return@post
+            showMarker(px, py, label)
+            val startX = if (pointerX >= 0) pointerX else px
+            val startY = if (pointerY >= 0) pointerY else py
+            pointerAnimator?.cancel()
+            pointerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 520
+                addUpdateListener { anim ->
+                    val t = anim.animatedValue as Float
+                    // ease-out cubic for a natural mouse glide
+                    val e = 1f - (1f - t) * (1f - t) * (1f - t)
+                    val cx = (startX + (px - startX) * e).toInt()
+                    val cy = (startY + (py - startY) * e).toInt()
+                    movePointerWindow(view, cx, cy)
+                }
+                start()
+            }
+            pointerX = px; pointerY = py
+        }
+    }
+
+    /** Click ripple at the pointer tip. */
+    fun pointerClick(px: Int, py: Int) {
+        main.post {
+            val view = ensurePointer() ?: return@post
+            movePointerWindow(view, px, py)
+            pointerX = px; pointerY = py
+            view.ripple()
+        }
+    }
+
+    private fun ensurePointer(): PointerView? {
+        pointer?.let { return it }
+        val view = PointerView(context)
+        val p = params(dp(64), dp(64)).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = if (pointerX >= 0) pointerX else dp(120)
+            y = if (pointerY >= 0) pointerY else dp(240)
+        }
+        p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        return try {
+            wm.addView(view, p)
+            pointer = view; pointerParams = p
+            view
+        } catch (e: Exception) { null }
+    }
+
+    private fun movePointerWindow(view: PointerView, px: Int, py: Int) {
+        val p = pointerParams ?: return
+        // Window top-left = tip position; the arrow tip is drawn at (6,4) inside.
+        p.x = (px - dp(6)).coerceAtLeast(0)
+        p.y = (py - dp(4)).coerceAtLeast(0)
+        try { wm.updateViewLayout(view, p) } catch (e: Exception) {}
+    }
+
+    fun hidePointer() {
+        main.post {
+            pointerAnimator?.cancel(); pointerAnimator = null
+            pointer?.let { try { wm.removeView(it) } catch (e: Exception) {} }
+            pointer = null; pointerParams = null
+        }
+    }
+
+    /** Arrow cursor with click ripple, drawn in a 64dp overlay window. */
+    private class PointerView(context: Context) : View(context) {
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; style = Paint.Style.FILL
+            setShadowLayer(6f, 2f, 3f, Color.argb(160, 0, 0, 0))
+        }
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 3.5f
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#22D3EE"); style = Paint.Style.STROKE; strokeWidth = 5f
+        }
+        private var rippleT = 1f
+        private var rippleAnimator: ValueAnimator? = null
+
+        fun ripple() {
+            rippleAnimator?.cancel()
+            rippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 420
+                addUpdateListener { rippleT = it.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val d = resources.displayMetrics.density
+            if (rippleT < 1f) {
+                ripplePaint.alpha = ((1f - rippleT) * 220).toInt()
+                canvas.drawCircle(6f * d, 4f * d, (6f + rippleT * 26f) * d, ripplePaint)
+            }
+            // Classic mouse arrow, tip at (6,4)dp.
+            val path = Path().apply {
+                moveTo(6f * d, 4f * d)
+                lineTo(6f * d, 34f * d)
+                lineTo(14.5f * d, 26.5f * d)
+                lineTo(19.5f * d, 40f * d)
+                lineTo(25f * d, 37.5f * d)
+                lineTo(20f * d, 24f * d)
+                lineTo(30f * d, 24f * d)
+                close()
+            }
+            canvas.drawPath(path, fill)
+            canvas.drawPath(path, stroke)
+        }
+    }
 
     /** Approval gate card. Callback on main thread. */
     fun askApproval(title: String, detail: String, onResult: (Boolean) -> Unit) {
