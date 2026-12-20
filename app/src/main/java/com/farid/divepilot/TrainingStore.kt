@@ -9,7 +9,15 @@ import java.net.URL
 import android.util.Base64
 
 data class LearnedSpot(
-    val pkg: String, val label: String, val x: Int, val y: Int, var count: Int = 1
+    val pkg: String,
+    val label: String,
+    val x: Int,
+    val y: Int,
+    var count: Int = 1,
+    val resId: String = "",
+    val screenSig: String = "",
+    var lastUsedMs: Long = 0L,
+    var failCount: Int = 0
 )
 
 /** Privacy filter: never record secrets/private text. Pure + testable. */
@@ -31,6 +39,61 @@ object TrainingPrivacy {
     }
 }
 
+/** Pure screen-context signature & matching so learned spots don't misfire on other screens. */
+object TrainingContext {
+    fun signature(elements: List<ScreenElement>): String {
+        val tokens = elements
+            .mapNotNull { el ->
+                val raw = el.resId.ifBlank { el.label }.trim().lowercase()
+                if (raw.length in 2..28 && !Regex("\\d{3,}").containsMatchIn(raw) &&
+                    TrainingPrivacy.isSafeLabel(raw)
+                ) raw else null
+            }
+            .distinct()
+            .take(5)
+        return tokens.joinToString("|")
+    }
+
+    fun matchesScreen(spotSig: String, currentSig: String): Boolean {
+        if (spotSig.isBlank() || currentSig.isBlank()) return true
+        val a = spotSig.split('|').filter { it.isNotBlank() }.toSet()
+        val b = currentSig.split('|').filter { it.isNotBlank() }.toSet()
+        if (a.isEmpty() || b.isEmpty()) return true
+        val overlap = a.intersect(b).size
+        return overlap >= 2 || (a.size == 1 && overlap == 1)
+    }
+}
+
+/** Built-in Day-1 safe UI hints (labels/resource IDs only — no guessed coordinates or private data). */
+object StarterTrainingPack {
+    private val hints: Map<String, List<String>> = mapOf(
+        "com.google.android.youtube" to listOf(
+            "Search button (#menu_item_view / contentDesc 'Search')",
+            "Search box (#search_edit_text) -> type query -> enter",
+            "Bottom tabs: Home, Shorts, Subscriptions, You"
+        ),
+        "com.whatsapp" to listOf(
+            "Search chats (#menuitem_search)",
+            "Message input (#entry) — send button requires user approval",
+            "Tabs: Chats, Updates, Calls"
+        ),
+        "com.android.chrome" to listOf(
+            "Address/search bar (#url_bar) -> type query/URL -> enter",
+            "Tabs button (#tab_switcher_button), Menu (#menu_button)"
+        ),
+        "com.google.android.apps.maps" to listOf(
+            "Search bar ('Search here' / #search_omnibox_text_box)",
+            "Directions / Start navigation buttons"
+        ),
+        "com.android.settings" to listOf(
+            "Settings search bar (#search_action_bar)",
+            "Categories: Network & internet, Connected devices, Apps, Battery, Display, Sound"
+        )
+    )
+
+    fun hintsFor(pkg: String): List<String> = hints[pkg].orEmpty()
+}
+
 /**
  * Training mode store: learned element locations per app (label + normalized
  * centre + count) and screen-structure snapshots (labels only, no screenshot
@@ -43,20 +106,51 @@ class TrainingStore(context: Context) {
 
     init { load() }
 
-    @Synchronized fun record(pkg: String, label: String, x: Int, y: Int) {
+    @Synchronized fun record(
+        pkg: String, label: String, x: Int, y: Int,
+        resId: String = "", screenSig: String = ""
+    ) {
         if (pkg.isBlank() || pkg == "com.farid.divepilot") return
         if (!TrainingPrivacy.isSafeLabel(label)) return
         if (x !in 0..1000 || y !in 0..1000) return
-        val key = "$pkg|${label.lowercase()}"
+        val now = System.currentTimeMillis()
+        val key = "$pkg|${label.lowercase()}|$screenSig"
         val existing = spots[key]
         if (existing != null) {
             existing.count++
-            spots[key] = existing.copy(x = x, y = y)
+            existing.lastUsedMs = now
+            existing.failCount = 0
+            spots[key] = existing.copy(x = x, y = y, resId = resId.ifBlank { existing.resId })
         } else {
-            if (spots.size >= 2000) return
-            spots[key] = LearnedSpot(pkg, label.trim(), x, y)
+            pruneIfFull()
+            spots[key] = LearnedSpot(pkg, label.trim(), x, y, 1, resId, screenSig, now, 0)
         }
         save()
+    }
+
+    /** Passive auto-learn from agent execution outcomes; prunes spots that repeatedly fail. */
+    @Synchronized fun recordOutcome(
+        pkg: String, label: String, resId: String, screenSig: String,
+        x: Int, y: Int, succeeded: Boolean
+    ) {
+        if (pkg.isBlank() || pkg == "com.farid.divepilot") return
+        if (succeeded) {
+            record(pkg, label, x, y, resId, screenSig)
+            return
+        }
+        val key = "$pkg|${label.lowercase()}|$screenSig"
+        val existing = spots[key] ?: return
+        existing.failCount++
+        if (existing.failCount >= 3) spots.remove(key)
+        save()
+    }
+
+    private fun pruneIfFull() {
+        if (spots.size < 2000) return
+        val worst = spots.entries.minByOrNull { (_, s) ->
+            (s.count * 10L - s.failCount * 30L) + (s.lastUsedMs / 86_400_000L)
+        }
+        if (worst != null) spots.remove(worst.key)
     }
 
     @Synchronized fun recordScreen(pkg: String, elements: String) {
@@ -72,8 +166,18 @@ class TrainingStore(context: Context) {
         save()
     }
 
-    @Synchronized fun spotsFor(pkg: String): List<LearnedSpot> =
-        spots.values.filter { it.pkg == pkg }.sortedByDescending { it.count }
+    @Synchronized fun spotsFor(pkg: String, currentScreenSig: String = ""): List<LearnedSpot> =
+        spots.values
+            .filter { it.pkg == pkg && it.failCount < 3 }
+            .sortedWith(
+                compareByDescending<LearnedSpot> {
+                    if (currentScreenSig.isNotBlank() && it.screenSig.isNotBlank() &&
+                        TrainingContext.matchesScreen(it.screenSig, currentScreenSig)
+                    ) 1 else 0
+                }.thenByDescending { it.count }
+            )
+
+    @Synchronized fun starterHintsFor(pkg: String): List<String> = StarterTrainingPack.hintsFor(pkg)
 
     @Synchronized fun summary(): String {
         val apps = spots.values.map { it.pkg }.distinct().size
@@ -87,6 +191,10 @@ class TrainingStore(context: Context) {
         for (s in spots.values) arr.put(JSONObject().apply {
             put("package", s.pkg); put("label", s.label)
             put("x", s.x); put("y", s.y); put("count", s.count)
+            if (s.resId.isNotBlank()) put("resId", s.resId)
+            if (s.screenSig.isNotBlank()) put("screenSig", s.screenSig)
+            if (s.lastUsedMs > 0) put("lastUsedMs", s.lastUsedMs)
+            if (s.failCount > 0) put("failCount", s.failCount)
         })
         return JSONObject().apply {
             put("app", "DivePilot training")
@@ -184,11 +292,18 @@ class TrainingStore(context: Context) {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val spot = LearnedSpot(
-                    o.optString("package"), o.optString("label"),
-                    o.optInt("x"), o.optInt("y"), o.optInt("count", 1)
+                    pkg = o.optString("package"),
+                    label = o.optString("label"),
+                    x = o.optInt("x"),
+                    y = o.optInt("y"),
+                    count = o.optInt("count", 1),
+                    resId = o.optString("resId", ""),
+                    screenSig = o.optString("screenSig", ""),
+                    lastUsedMs = o.optLong("lastUsedMs", 0L),
+                    failCount = o.optInt("failCount", 0)
                 )
-                if (TrainingPrivacy.isSafeLabel(spot.label)) {
-                    spots["${spot.pkg}|${spot.label.lowercase()}"] = spot
+                if (spot.failCount < 3 && TrainingPrivacy.isSafeLabel(spot.label)) {
+                    spots["${spot.pkg}|${spot.label.lowercase()}|${spot.screenSig}"] = spot
                 }
             }
             val scr = root.optJSONArray("screens") ?: JSONArray()

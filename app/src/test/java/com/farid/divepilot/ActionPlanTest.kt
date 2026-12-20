@@ -201,3 +201,70 @@ class FastPathTest {
         assertEquals(900, numeric.y)
     }
 }
+
+class DirectIntentAndTrainingTest {
+    @Test fun parsesYouTubeSearchBengaliAndEnglish() {
+        val bn = IntentCommandParser.parse("YouTube খুলে cricket highlights search করো")
+        assertEquals(DirectCommand.YouTubeSearch("cricket highlights"), bn)
+
+        val en = IntentCommandParser.parse("search lo-fi music on youtube")
+        assertEquals(DirectCommand.YouTubeSearch("lo-fi music"), en)
+
+        val bnName = IntentCommandParser.parse("ইউটিউবে নাটক সার্চ করো")
+        assertEquals(DirectCommand.YouTubeSearch("নাটক"), bnName)
+    }
+
+    @Test fun parsesMapsWebSettingsAlarmAndDial() {
+        assertEquals(
+            DirectCommand.MapsSearch("Dhaka Hospital"),
+            IntentCommandParser.parse("Maps এ Dhaka Hospital search করো")
+        )
+        assertEquals(
+            DirectCommand.WebSearch("weather dhaka"),
+            IntentCommandParser.parse("Google এ weather dhaka search করো")
+        )
+        assertEquals(
+            DirectCommand.SettingsPage("wifi"),
+            IntentCommandParser.parse("wifi settings খোলো")
+        )
+        assertEquals(
+            DirectCommand.SetAlarm(19, 30, "DivePilot alarm"),
+            IntentCommandParser.parse("set alarm 7:30 pm")
+        )
+        assertEquals(
+            DirectCommand.DialNumber("01712345678"),
+            IntentCommandParser.parse("dial 01712345678")
+        )
+        assertNull(IntentCommandParser.parse("Facebook এ নিউজফিড দেখো"))
+        assertNull(IntentCommandParser.parse("YouTube খোলো"))
+    }
+
+    @Test fun buildsAndMatchesScreenContextSignature() {
+        val elems = listOf(
+            ScreenElement("e1", "button", "Home", 100, 900, 0, 850, 200, 950, "nav_home"),
+            ScreenElement("e2", "text", "123456", 200, 100, 0, 80, 300, 120),
+            ScreenElement("e3", "input", "Password", 500, 300, 100, 260, 900, 340),
+            ScreenElement("e4", "button", "Search", 900, 80, 850, 40, 950, 120, "menu_search"),
+            ScreenElement("e5", "button", "Shorts", 300, 900, 200, 850, 400, 950, "nav_shorts"),
+            ScreenElement("e6", "button", "Profile", 700, 900, 600, 850, 800, 950, "nav_profile"),
+            ScreenElement("e7", "button", "Subs", 500, 900, 400, 850, 600, 950, "nav_subs"),
+            ScreenElement("e8", "button", "Extra", 800, 900, 750, 850, 850, 950, "nav_extra")
+        )
+        val sig = TrainingContext.signature(elems)
+        assertEquals("nav_home|menu_search|nav_shorts|nav_profile|nav_subs", sig)
+        assertTrue(TrainingContext.matchesScreen(sig, "nav_home|menu_search|other_tab"))
+        assertFalse(TrainingContext.matchesScreen(sig, "totally_different|another_screen"))
+        assertTrue(TrainingContext.matchesScreen("", sig))
+        assertTrue(TrainingContext.matchesScreen(sig, ""))
+    }
+
+    @Test fun starterPackReturnsHintsForKnownAppsOnly() {
+        assertTrue(StarterTrainingPack.hintsFor("com.google.android.youtube").isNotEmpty())
+        assertTrue(StarterTrainingPack.hintsFor("com.whatsapp").isNotEmpty())
+        assertTrue(StarterTrainingPack.hintsFor("com.android.chrome").isNotEmpty())
+        assertTrue(StarterTrainingPack.hintsFor("com.google.android.apps.maps").isNotEmpty())
+        assertTrue(StarterTrainingPack.hintsFor("com.android.settings").isNotEmpty())
+        assertTrue(StarterTrainingPack.hintsFor("com.unknown.app").isEmpty())
+    }
+}
+

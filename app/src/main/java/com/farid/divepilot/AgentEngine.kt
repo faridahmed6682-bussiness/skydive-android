@@ -99,13 +99,30 @@ class AgentEngine(
                 }
             }
             val pkgBeforeLaunch = PilotAccessibilityService.currentPackage
+            if (resumeHistory.isEmpty()) {
+                AppLauncher.tryDirectIntent(context, goal)?.let { desc ->
+                    log("⚡ Direct Intent: $desc")
+                    history.add("executed direct Android intent: $desc")
+                    waitForPackageChange(pkgBeforeLaunch, 1500L)
+                    if (!hasFollowUpAction(goal)) {
+                        outcome = "done"
+                        overlay.showStatus("✅ $desc")
+                        log("✅ $desc")
+                        speak("হয়ে গেছে")
+                        main.postDelayed({ overlay.hideStatus() }, 1800)
+                        return
+                    }
+                    Thread.sleep(220)
+                }
+            }
+            val pkgBeforeAppLaunch = PilotAccessibilityService.currentPackage
             AppLauncher.tryLaunch(context, goal)?.let { app ->
                 log("📱 $app খুললাম")
                 history.add("opened app $app directly by package intent")
-                waitForPackageChange(pkgBeforeLaunch, 1800L)
+                waitForPackageChange(pkgBeforeAppLaunch, 1800L)
                 log("📱 এখন screen: ${PilotAccessibilityService.currentPackage}")
                 if (resumeHistory.isEmpty() && FastLocalPlanner.isOpenOnlyGoal(goal) &&
-                    PilotAccessibilityService.currentPackage != pkgBeforeLaunch
+                    PilotAccessibilityService.currentPackage != pkgBeforeAppLaunch
                 ) {
                     outcome = "done"
                     overlay.showStatus("✅ $app খোলা হয়েছে")
@@ -136,6 +153,7 @@ class AgentEngine(
 
                 val screenElems = a11y.screenElements()
                 val elements = screenElems.joinToString("\n") { it.toPromptLine() }
+                val screenSig = TrainingContext.signature(screenElems)
                 val useTextOnly = !forceScreenshot && repeatCount < 2 && isRichTextTree(elements)
                 forceScreenshot = false
 
@@ -181,7 +199,7 @@ class AgentEngine(
                         settings.lanes(), goal, history,
                         "Current app package: ${PilotAccessibilityService.currentPackage}\n" +
                             (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
-                            learnedText() + elements, b64,
+                            learnedText(screenSig) + elements, b64,
                         log = { log(it) }, isStopped = { stopRequested },
                         onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms }
                     )
@@ -296,18 +314,51 @@ class AgentEngine(
                 val ok = res.ok
                 overlay.hideMarker()
                 if (ok && action.action in setOf("tap", "long_press")) {
-                    val changed = waitForScreenChange(a11y, beforeText, 650L)
-                    if (!changed && beforeText.isNotBlank()) {
+                    var finalChanged = waitForScreenChange(a11y, beforeText, 650L)
+                    if (!finalChanged && beforeText.isNotBlank()) {
                         if (!res.viaNodeClick) {
                             // Gesture may have been swallowed (overlay/app quirk):
                             // retry via accessibility click on the real node.
                             val clicked = a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
                             log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
-                            if (clicked) waitForScreenChange(a11y, beforeText, 500L)
+                            if (clicked) finalChanged = waitForScreenChange(a11y, beforeText, 500L)
                         } else {
                             // Node click already ran; avoid double-tapping slow-loading screens.
                             log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
+                        }
+                    }
+                    // Passive auto-learn: record successful non-sensitive UI spots and prune repeated misses.
+                    if (!action.sensitive && action.x in 0..1000 && action.y in 0..1000 &&
+                        !a11y.focusedIsPassword()
+                    ) {
+                        val matched = screenElems.firstOrNull {
+                            action.targetId.isNotBlank() &&
+                                (it.id.equals(action.targetId, ignoreCase = true) ||
+                                    it.id.removePrefix("e") == action.targetId.removePrefix("e"))
+                        } ?: screenElems.minByOrNull { el ->
+                            val dx = el.cx - action.x
+                            val dy = el.cy - action.y
+                            dx * dx + dy * dy
+                        }?.takeIf { el ->
+                            val dx = el.cx - action.x
+                            val dy = el.cy - action.y
+                            dx * dx + dy * dy <= 60 * 60
+                        }
+                        if (matched == null || !matched.state.contains("password", ignoreCase = true)) {
+                            val nodeLabel = a11y.nodeTextAt(action.x * w / 1000, action.y * h / 1000)
+                            val learnedLabel = matched?.label?.takeIf { it.isNotBlank() } ?: nodeLabel
+                            if (learnedLabel.isNotBlank()) {
+                                trainingStore.recordOutcome(
+                                    pkg = PilotAccessibilityService.currentPackage,
+                                    label = learnedLabel,
+                                    resId = matched?.resId.orEmpty(),
+                                    screenSig = screenSig,
+                                    x = action.x,
+                                    y = action.y,
+                                    succeeded = finalChanged
+                                )
+                            }
                         }
                     }
                 } else if (ok && action.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
@@ -385,14 +436,39 @@ class AgentEngine(
         } catch (_: Exception) { false }
     }
 
+    private fun hasFollowUpAction(goal: String): Boolean {
+        val low = goal.lowercase()
+        val markers = listOf(
+            "তারপর", "then", "এরপর", "প্রথম", "দ্বিতীয়", "first", "second",
+            "চালাও", "চালা", "play", "ক্লিক", "ট্যাপ", "click", "tap",
+            "পাঠা", "send", "লাইক", "like", "subscribe", "সাবস্ক্রাইব",
+            "download", "ডাউনলোড", "comment", "কমেন্ট", "call করে"
+        )
+        return markers.any { it in low }
+    }
+
     private val trainingStore by lazy { TrainingStore.get(context) }
-    private fun learnedText(): String {
+    private fun learnedText(screenSig: String): String {
+        val pkg = PilotAccessibilityService.currentPackage
         val spots = try {
-            trainingStore.spotsFor(PilotAccessibilityService.currentPackage).take(30)
+            trainingStore.spotsFor(pkg, screenSig).take(30)
         } catch (_: Exception) { emptyList() }
-        if (spots.isEmpty()) return ""
-        return "Learned locations in this app (training, use these exact centres):\n" +
-            spots.joinToString("\n") { "[learned @ ${it.x},${it.y}] ${it.label} (x${it.count})" } + "\n"
+        val starter = try {
+            trainingStore.starterHintsFor(pkg)
+        } catch (_: Exception) { emptyList() }
+        return buildString {
+            if (starter.isNotEmpty()) {
+                append("App starter UI hints:\n")
+                starter.forEach { append("- ").append(it).append('\n') }
+            }
+            if (spots.isNotEmpty()) {
+                append("Learned locations in this app (context-ranked, use exact centres):\n")
+                spots.forEach {
+                    val res = if (it.resId.isNotBlank()) " #${it.resId}" else ""
+                    append("[learned @ ${it.x},${it.y}] ${it.label}$res (x${it.count})\n")
+                }
+            }
+        }
     }
 
     private fun describe(a: AgentAction): String = when (a.action) {
