@@ -98,12 +98,9 @@ class PilotAccessibilityService : AccessibilityService() {
 
     private fun candidateRoots(): List<AccessibilityNodeInfo> {
         val roots = ArrayList<AccessibilityNodeInfo>()
-        rootInActiveWindow?.let { active ->
-            if (active.packageName?.toString() != packageName) roots.add(active)
-        }
         val (_, h) = realScreenSize()
         try {
-            windows?.forEach { win ->
+            windows?.sortedByDescending { it.layer }?.forEach { win ->
                 val root = win.root ?: return@forEach
                 val pkg = root.packageName?.toString().orEmpty()
                 val bounds = android.graphics.Rect()
@@ -116,9 +113,14 @@ class PilotAccessibilityService : AccessibilityService() {
                     windowHeightPx = bounds.height(),
                     screenHeightPx = h
                 )
-                if (include && roots.none { it === root }) roots.add(root)
+                if (include && roots.none { it == root }) roots.add(root)
             }
         } catch (_: Exception) {}
+        rootInActiveWindow?.let { active ->
+            if (active.packageName?.toString() != packageName && roots.none { it == active }) {
+                roots.add(active)
+            }
+        }
         return roots
     }
 
@@ -236,9 +238,11 @@ class PilotAccessibilityService : AccessibilityService() {
         if (!bounds.contains(px, py)) return null
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            deepestAt(child, px, py)?.let { if (it.isClickable || it.isEditable) return it }
+            deepestAt(child, px, py)?.let {
+                if (it.isVisibleToUser && (it.isClickable || it.isEditable)) return it
+            }
         }
-        return if (node.isClickable || node.isEditable) node else null
+        return if (node.isVisibleToUser && (node.isClickable || node.isEditable)) node else null
     }
 
     /** Set text on the focused editable node; falls back to clipboard ACTION_PASTE,

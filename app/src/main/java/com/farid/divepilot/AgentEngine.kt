@@ -191,6 +191,7 @@ class AgentEngine(
             var forceScreenshot = false
             var lastNoChange = false
             var consecutiveNoChange = 0
+            var noCaptureNeedShotCount = 0
             for (step in resumeStep..endStep) {
                 currentStep = step
                 if (stopRequested) return
@@ -198,8 +199,8 @@ class AgentEngine(
                 if (a11y == null) {
                     fail("Accessibility চালু নেই — Settings থেকে DivePilot চালু করুন"); return
                 }
-                // Let animations settle briefly.
-                overlay.hideMarker(); overlay.hidePointer()
+                // Hide stale annotation ring; keep PointerView attached so cursor glides smoothly step-to-step.
+                overlay.hideMarker()
                 Thread.sleep(if (step == resumeStep) 100 else 35)
                 if (stopRequested) return
 
@@ -372,14 +373,27 @@ class AgentEngine(
                 }
                 if (action.action == "need_screenshot") {
                     if (b64 == null) {
-                        forceScreenshot = true
-                        log("🖼️ Visual info লাগবে — SoM screenshot নিয়ে আবার দেখছি$timingTag")
-                        continue
+                        if (CaptureService.instance != null) {
+                            noCaptureNeedShotCount = 0
+                            forceScreenshot = true
+                            log("🖼️ Visual info লাগবে — SoM screenshot নিয়ে আবার দেখছি$timingTag")
+                            continue
+                        } else {
+                            noCaptureNeedShotCount++
+                            if (noCaptureNeedShotCount >= 2) {
+                                fail("স্ক্রিনশট ছাড়া এই স্ক্রিন বোঝা যাচ্ছে না — app থেকে 'Screen চালু' করে আবার দিন")
+                                return
+                            }
+                            history.add("Screen capture is OFF (no screenshot available). Choose the best action from the UI tree elements, scroll, back, or return ask if impossible.")
+                            log("⚠️ Screen capture বন্ধ — Tree থেকেই বিকল্প চেষ্টা করছি")
+                            continue
+                        }
                     } else {
                         history.add("screenshot was already attached; pick the best visible action")
                         continue
                     }
                 }
+                noCaptureNeedShotCount = 0
                 when (loopGuard.evaluate(action, screenSig, lastNoChange)) {
                     LoopVerdict.WARN_SWITCH_STRATEGY -> {
                         history.add("LOOP: same action repeated and screen did not change. " +
@@ -478,7 +492,7 @@ class AgentEngine(
                 ) {
                     val label = if (needsGate || settings.debugOverlay) execAction.reason.take(40) else ""
                     overlay.animatePointer(execAction.x * w / 1000, execAction.y * h / 1000, label)
-                    if (needsGate) Thread.sleep(100)
+                    Thread.sleep(if (needsGate) 100 else 115)
                 }
                 if (needsGate) {
                     val approved = awaitApproval(execAction, targetText)
@@ -758,7 +772,12 @@ class AgentEngine(
                 append(if (compact) "Learned:\n" else "Learned locations in this app (live-synced):\n")
                 spots.forEach { s ->
                     // Cross-check against live screen elements so saved spots never supply stale coordinates.
-                    val live = liveElems.firstOrNull {
+                    val live = (if (s.resId.isNotBlank() && s.label.isNotBlank()) {
+                        liveElems.singleOrNull {
+                            it.resId.equals(s.resId, ignoreCase = true) &&
+                                it.label.equals(s.label, ignoreCase = true)
+                        }
+                    } else null) ?: liveElems.singleOrNull {
                         s.resId.isNotBlank() && it.resId.equals(s.resId, ignoreCase = true)
                     } ?: liveElems.singleOrNull {
                         s.label.isNotBlank() && it.label.equals(s.label, ignoreCase = true)

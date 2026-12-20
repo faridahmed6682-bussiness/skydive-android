@@ -335,6 +335,7 @@ class OverlayController(private val context: Context) {
     fun pointerClick(px: Int, py: Int) {
         main.post {
             val view = ensurePointer() ?: return@post
+            pointerAnimator?.cancel(); pointerAnimator = null
             pointerX = px; pointerY = py
             view.setCursor(px.toFloat(), py.toFloat())
             view.ripple(px.toFloat(), py.toFloat())
