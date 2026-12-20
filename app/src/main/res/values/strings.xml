@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DivePilot</string>
+    <string name="accessibility_desc">DivePilot: আপনার অনুমতিতে screen দেখে tap, type ও scroll করে। Sensitive কাজে আগে অনুমতি চায়, যেকোনো সময় STOP করা যায়।</string>
+</resources>

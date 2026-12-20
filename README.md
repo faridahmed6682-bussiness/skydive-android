@@ -1,0 +1,38 @@
+# DivePilot 🪂
+
+Skydive-ধাঁচের Android voice/screen agent: কথা বলুন বা লিখুন, app screen দেখে
+tap, type, scroll করে — প্রতিটা tap-এর আগে জায়গাটা ring দিয়ে দেখায় (annotation),
+টাকা/পাঠানো/মোছা/login-এর মতো sensitive কাজে আগে অনুমতি চায়, আর যেকোনো সময়
+STOP করা যায় (bubble long-press / STOP বাটন / "থামো")।
+
+## কীভাবে চলে
+1. **Accessibility service** — tap/long-press/swipe gesture, focused field-এ type,
+   back/home, screen-এর visible text grounding।
+2. **MediaProjection** — foreground service দিয়ে screenshot (Android 14+ নিয়ম মেনে)।
+3. **Vision model** — screenshot + goal পাঠিয়ে JSON action নেয়
+   (OpenAI-compatible `/chat/completions`, normalized 0–1000 coordinates)।
+4. **Overlay** — draggable bubble (tap = কথা বলুন, long-press = STOP),
+   status pill, target annotation, approval card।
+5. **Voice** — SpeechRecognizer (bn-BD) + TextToSpeech উত্তরে।
+
+## Free model preset
+- Gemini Flash-Lite (সেরা free quota) — Google AI Studio free key
+- Gemini Flash (কঠিন screen)
+- Groq Qwen Vision (দ্রুত)
+- OpenRouter Gemma free
+- Custom OpenAI-compatible base URL + model
+
+API key ফোনে Android Keystore দিয়ে AES-GCM encrypted থাকে; APK-তে কোনো key নেই।
+
+## Safety
+- Sensitive action (pay/send/delete/login/password/OTP/install/permission) = approval gate
+- Password field-এ কখনো নিজে type করে না
+- "প্রতিটা tap-এর আগে অনুমতি" option
+- Max steps limit, interrupt সবসময়
+- Screenshot শুধু আপনার বেছে নেওয়া provider-এ যায়; banking/password screen-এ চালাবেন না
+- Gemini free tier-এ Google content review করতে পারে
+
+## সীমা (সৎ কথা)
+Android-এর accessibility সীমার কারণে desktop Skydive-এর হুবহু হবে না:
+কিছু app (banking, DRM video) screenshot block করে, gesture সব জায়গায় কাজ নাও
+করতে পারে, আর model ভুল জায়গায় tap করতে পারে — তাই annotation + approval gate।

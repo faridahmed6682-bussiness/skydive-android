@@ -1,0 +1,211 @@
+package com.farid.divepilot
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * The Skydive-like loop: screenshot -> vision model -> annotate -> (approval) -> act -> repeat.
+ * Interrupt any time via stop() (bubble long-press, STOP button, or saying stop).
+ */
+class AgentEngine(
+    private val context: Context,
+    private val settings: Settings,
+    private val overlay: OverlayController,
+    private val log: (String) -> Unit,
+    private val speak: (String) -> Unit
+) {
+    private val main = Handler(Looper.getMainLooper())
+    private val running = AtomicBoolean(false)
+    @Volatile private var stopRequested = false
+    private var worker: Thread? = null
+
+    fun isRunning(): Boolean = running.get()
+
+    fun start(goal: String) {
+        if (running.get()) { log("আগের কাজ চলছে — আগে STOP করুন"); return }
+        stopRequested = false
+        running.set(true)
+        worker = Thread { runLoop(goal) }.apply { name = "divepilot-agent"; start() }
+    }
+
+    fun stop() {
+        stopRequested = true
+        overlay.hideMarker(); overlay.hideApproval()
+        overlay.showStatus("🛑 থামানো হয়েছে")
+        log("🛑 STOP — কাজ থামানো হয়েছে")
+        speak("থামিয়ে দিলাম")
+        main.postDelayed({ overlay.hideStatus() }, 1600)
+    }
+
+    private fun runLoop(goal: String) {
+        val history = ArrayList<String>()
+        try {
+            log("🎯 কাজ: $goal")
+            overlay.showStatus("🪂 ভাবছি…")
+            val maxSteps = settings.maxSteps
+            for (step in 1..maxSteps) {
+                if (stopRequested) return
+                val capture = CaptureService.instance
+                if (capture == null) {
+                    fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
+                }
+                val a11y = PilotAccessibilityService.instance
+                if (a11y == null) {
+                    fail("Accessibility চালু নেই — Settings থেকে DivePilot চালু করুন"); return
+                }
+                // Let animations settle, and keep our own status pill out of the shot briefly.
+                overlay.hideStatus(); overlay.hideMarker()
+                Thread.sleep(450)
+                if (stopRequested) return
+                val bitmap = capture.captureBitmap()
+                if (bitmap == null) { fail("Screenshot পাওয়া যায়নি — আবার চেষ্টা করুন"); return }
+                val w = capture.screenW; val h = capture.screenH
+                val b64 = ModelClient.screenshotBase64(bitmap)
+                bitmap.recycle()
+                overlay.showStatus("🪂 ধাপ $step/$maxSteps — দেখছি…")
+                val action = try {
+                    ModelClient.nextAction(
+                        settings.baseUrl, settings.apiKey(), settings.model,
+                        goal, history, a11y.screenText(), b64
+                    )
+                } catch (e: ModelException) {
+                    fail("❌ ${e.message}"); return
+                } catch (e: Exception) {
+                    fail("❌ Network/model error: ${e.message}"); return
+                }
+                if (stopRequested) return
+                log("ধাপ $step: ${describe(action)}")
+                when (action.action) {
+                    "done" -> {
+                        overlay.showStatus("✅ শেষ")
+                        log("✅ ${action.reason.ifBlank { "কাজ শেষ" }}")
+                        speak(action.reason.ifBlank { "কাজ শেষ হয়েছে" })
+                        main.postDelayed({ overlay.hideStatus() }, 2500)
+                        return
+                    }
+                    "ask" -> {
+                        overlay.showStatus("❓ ${action.reason}")
+                        log("❓ ${action.reason}")
+                        speak(action.reason)
+                        return
+                    }
+                    "wait" -> {
+                        overlay.showStatus("⏳ অপেক্ষা…")
+                        history.add("wait: ${action.reason}")
+                        Thread.sleep(1800)
+                        continue
+                    }
+                }
+                // Approval gate
+                val needsGate = settings.approveEveryTap && action.action in setOf("tap", "long_press", "type") ||
+                    SafetyGate.needsApproval(action, goal) ||
+                    (action.action == "type" && a11y.focusedIsPassword())
+                if (action.x in 0..1000 && action.y in 0..1000 &&
+                    action.action in setOf("tap", "long_press", "type")
+                ) {
+                    overlay.showMarker(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
+                    Thread.sleep(650)
+                }
+                if (needsGate) {
+                    val approved = awaitApproval(action)
+                    overlay.hideMarker()
+                    if (!approved || stopRequested) {
+                        log("🛑 অনুমতি মেলেনি — থামলাম")
+                        speak("অনুমতি না পেয়ে থামলাম")
+                        overlay.hideStatus()
+                        return
+                    }
+                }
+                if (stopRequested) return
+                val ok = execute(action, a11y, w, h)
+                overlay.hideMarker()
+                history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
+                if (!ok) log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
+                Thread.sleep(900)
+            }
+            fail("ধাপের limit শেষ — কাজ অসম্পূর্ণ থাকতে পারে")
+        } finally {
+            running.set(false)
+            overlay.hideMarker()
+        }
+    }
+
+    private fun describe(a: AgentAction): String = when (a.action) {
+        "tap" -> "👆 Tap (${a.x},${a.y}) ${a.reason}"
+        "long_press" -> "👆 Long-press (${a.x},${a.y}) ${a.reason}"
+        "type" -> "⌨️ লিখছি: \"${a.text.take(60)}\""
+        "swipe" -> "↕️ Swipe ${a.reason}"
+        "scroll_down" -> "⬇️ Scroll down"
+        "scroll_up" -> "⬆️ Scroll up"
+        "back" -> "⬅️ Back"
+        "home" -> "🏠 Home"
+        else -> "${a.action} ${a.reason}"
+    }
+
+    private fun awaitApproval(action: AgentAction): Boolean {
+        val latch = CountDownLatch(1)
+        var result = false
+        speak("অনুমতি লাগবে")
+        overlay.askApproval(describe(action), action.reason) { approved ->
+            result = approved; latch.countDown()
+        }
+        // Poll so STOP also releases the gate.
+        while (!latch.await(300, TimeUnit.MILLISECONDS)) {
+            if (stopRequested) { overlay.hideApproval(); return false }
+        }
+        return result
+    }
+
+    private fun execute(action: AgentAction, a11y: PilotAccessibilityService, w: Int, h: Int): Boolean {
+        fun px(v: Int, total: Int) = (v.coerceIn(0, 1000) * total / 1000f)
+        return when (action.action) {
+            "tap", "long_press" -> {
+                if (action.x !in 0..1000 || action.y !in 0..1000) false
+                else awaitGesture { done ->
+                    a11y.tap(px(action.x, w), px(action.y, h), action.action == "long_press", done)
+                }
+            }
+            "type" -> {
+                if (action.x in 0..1000 && action.y in 0..1000) {
+                    awaitGesture { done -> a11y.tap(px(action.x, w), px(action.y, h), false, done) }
+                    Thread.sleep(600)
+                }
+                if (a11y.focusedIsPassword()) {
+                    log("🔒 Password field — নিজে লিখুন"); false
+                } else a11y.typeText(action.text)
+            }
+            "swipe" -> awaitGesture { done ->
+                a11y.swipe(px(action.x, w), px(action.y, h), px(action.x2, w), px(action.y2, h), done)
+            }
+            "scroll_down" -> awaitGesture { done ->
+                a11y.swipe(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.30f, done)
+            }
+            "scroll_up" -> awaitGesture { done ->
+                a11y.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.72f, done)
+            }
+            "back" -> a11y.back()
+            "home" -> a11y.home()
+            "recents" -> a11y.recents()
+            else -> false
+        }
+    }
+
+    private fun awaitGesture(block: ((Boolean) -> Unit) -> Unit): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        main.post { block { result -> ok = result; latch.countDown() } }
+        latch.await(4, TimeUnit.SECONDS)
+        return ok
+    }
+
+    private fun fail(message: String) {
+        log(message)
+        overlay.showStatus(message.take(90))
+        speak(message.removePrefix("❌ ").take(120))
+        main.postDelayed({ overlay.hideStatus() }, 3000)
+    }
+}

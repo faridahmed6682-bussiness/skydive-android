@@ -1,0 +1,139 @@
+package com.farid.divepilot
+
+/** One step the vision model wants the phone to take. Coordinates are 0..1000 normalized. */
+data class AgentAction(
+    val action: String,          // tap | long_press | type | swipe | scroll_down | scroll_up | back | home | wait | done | ask
+    val x: Int = -1,
+    val y: Int = -1,
+    val x2: Int = -1,
+    val y2: Int = -1,
+    val text: String = "",
+    val reason: String = "",
+    val sensitive: Boolean = false,
+    val confidence: Double = 0.0
+)
+
+object ActionParser {
+    private val known = setOf(
+        "tap", "long_press", "type", "swipe", "scroll_down", "scroll_up",
+        "back", "home", "recents", "wait", "done", "ask", "open_app"
+    )
+
+    /** Extract the first {...} object from model text (fences/prose tolerated) and parse fields. */
+    fun parse(raw: String): AgentAction? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val json = raw.substring(start, end + 1)
+        val action = stringField(json, "action")?.lowercase()?.trim() ?: return null
+        if (action !in known) return null
+        return AgentAction(
+            action = action,
+            x = intField(json, "x") ?: -1,
+            y = intField(json, "y") ?: -1,
+            x2 = intField(json, "x2") ?: -1,
+            y2 = intField(json, "y2") ?: -1,
+            text = stringField(json, "text") ?: "",
+            reason = stringField(json, "reason") ?: "",
+            sensitive = boolField(json, "sensitive") ?: false,
+            confidence = doubleField(json, "confidence") ?: 0.0
+        )
+    }
+
+    fun stringField(json: String, name: String): String? {
+        val key = "\"$name\""
+        var i = json.indexOf(key)
+        if (i < 0) return null
+        i = json.indexOf(':', i + key.length)
+        if (i < 0) return null
+        i++
+        while (i < json.length && json[i].isWhitespace()) i++
+        if (i >= json.length || json[i] != '"') return null
+        val sb = StringBuilder()
+        i++
+        while (i < json.length) {
+            val c = json[i]
+            when {
+                c == '\\' && i + 1 < json.length -> {
+                    when (val n = json[i + 1]) {
+                        'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r')
+                        '"' -> sb.append('"'); '\\' -> sb.append('\\'); '/' -> sb.append('/')
+                        'u' -> {
+                            val hex = json.substring(i + 2, minOf(i + 6, json.length))
+                            hex.toIntOrNull(16)?.let { sb.append(it.toChar()) }
+                            i += 4
+                        }
+                        else -> sb.append(n)
+                    }
+                    i += 2
+                }
+                c == '"' -> return sb.toString()
+                else -> { sb.append(c); i++ }
+            }
+        }
+        return sb.toString()
+    }
+
+    fun intField(json: String, name: String): Int? =
+        numberField(json, name)?.toDoubleOrNull()?.toInt()
+
+    fun doubleField(json: String, name: String): Double? =
+        numberField(json, name)?.toDoubleOrNull()
+
+    private fun numberField(json: String, name: String): String? {
+        val key = "\"$name\""
+        var i = json.indexOf(key)
+        if (i < 0) return null
+        i = json.indexOf(':', i + key.length)
+        if (i < 0) return null
+        i++
+        while (i < json.length && json[i].isWhitespace()) i++
+        // quoted number tolerated
+        if (i < json.length && json[i] == '"') i++
+        val start = i
+        while (i < json.length && (json[i].isDigit() || json[i] in "-+.")) i++
+        if (i == start) return null
+        return json.substring(start, i)
+    }
+
+    fun boolField(json: String, name: String): Boolean? {
+        val key = "\"$name\""
+        var i = json.indexOf(key)
+        if (i < 0) return null
+        i = json.indexOf(':', i + key.length)
+        if (i < 0) return null
+        val rest = json.substring(i + 1).trimStart()
+        return when {
+            rest.startsWith("true") -> true
+            rest.startsWith("false") -> false
+            else -> null
+        }
+    }
+}
+
+/** Approval gate: sensitive actions always need the user's tap before running. */
+object SafetyGate {
+    private val sensitiveWords = listOf(
+        // English
+        "pay", "payment", "buy", "purchase", "checkout", "order", "send money", "transfer",
+        "delete", "remove account", "password", "otp", "pin", "login", "sign in", "log in",
+        "install", "uninstall", "grant", "allow permission", "send message", "post", "publish",
+        "bkash", "nagad", "rocket", "bank", "card", "withdraw", "recharge",
+        // Bengali / Banglish
+        "টাকা পাঠা", "পেমেন্ট", "কিন", "অর্ডার", "মুছে", "ডিলিট", "পাসওয়ার্ড", "লগইন",
+        "বিকাশ", "নগদ", "ব্যাংক", "পাঠাও", "পাঠান", "সেন্ড"
+    )
+
+    fun needsApproval(action: AgentAction, goal: String): Boolean {
+        if (action.sensitive) return true
+        val hay = (action.reason + " " + action.text + " " + goal).lowercase()
+        // Typing itself is fine; typing secrets or committing money/messages is not.
+        if (action.action == "type") {
+            return sensitiveWords.any { it in listOf("password", "otp", "pin", "পাসওয়ার্ড") && it in hay }
+        }
+        if (action.action in setOf("wait", "done", "ask", "scroll_down", "scroll_up", "back", "home", "recents")) {
+            return false
+        }
+        return sensitiveWords.any { it in hay }
+    }
+}
