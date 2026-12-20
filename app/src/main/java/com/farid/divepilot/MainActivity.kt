@@ -91,6 +91,30 @@ class MainActivity : ComponentActivity() {
                 } else startListening()
             }
         }
+        overlay.onCursorLeft = {
+            if (DivePilotImeService.instance?.moveCursor(-1) != true) {
+                PilotAccessibilityService.instance?.moveCursor(-1)
+            }
+        }
+        overlay.onCursorRight = {
+            if (DivePilotImeService.instance?.moveCursor(1) != true) {
+                PilotAccessibilityService.instance?.moveCursor(1)
+            }
+        }
+        overlay.onCursorBackspace = {
+            if (DivePilotImeService.instance?.deleteBack() != true) {
+                PilotAccessibilityService.instance?.deleteLastChar()
+            }
+        }
+        overlay.onCursorEnter = {
+            if (PilotAccessibilityService.instance?.enter() != true) {
+                DivePilotImeService.instance?.performEnterOrSearch()
+            }
+        }
+        overlay.onCursorBarClose = {
+            settings.showCursorBar = false
+            runOnUiThread { updateState { it.copy(showCursorBar = false) } }
+        }
 
         val liveClient = retainedLive ?: GeminiLiveClient(
             applicationContext,
@@ -168,6 +192,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshAllState()
         if (settings.showBubble && overlay.canDraw()) overlay.showBubble()
+        if (settings.showCursorBar && overlay.canDraw()) overlay.showCursorBar()
     }
 
     private val stopReceiver = object : android.content.BroadcastReceiver() {
@@ -215,6 +240,16 @@ class MainActivity : ComponentActivity() {
             updateState { it.copy(showBubble = checked) }
             if (checked && overlay.canDraw()) overlay.showBubble() else overlay.hideBubble()
         },
+        onShowCursorBarChange = { checked ->
+            settings.showCursorBar = checked
+            updateState { it.copy(showCursorBar = checked) }
+            if (checked) {
+                if (overlay.canDraw()) overlay.showCursorBar()
+                else toast("Setup ট্যাব থেকে আগে Overlay অনুমতি দিন")
+            } else overlay.hideCursorBar()
+        },
+        onOpenImeSettings = { DivePilotImeService.openSettings(this) },
+        onShowImePicker = { DivePilotImeService.showPicker(this) },
         onDebugOverlayChange = { checked ->
             settings.debugOverlay = checked
             updateState { it.copy(debugOverlay = checked) }
@@ -428,6 +463,8 @@ class MainActivity : ComponentActivity() {
                 captureReady = CaptureService.instance != null,
                 batteryExempt = batteryExempt(),
                 shizukuInstalled = AppLauncher.isShizukuInstalled(this),
+                imeEnabled = DivePilotImeService.isEnabled(this),
+                imeSelected = DivePilotImeService.isSelected(this),
                 hasApiKey = settings.hasApiKey(),
                 hasGeminiKey = settings.hasGeminiKey(),
                 hasGroqKey = settings.groqKey().isNotBlank(),
@@ -443,6 +480,7 @@ class MainActivity : ComponentActivity() {
                 running = engine.isRunning(),
                 approveEveryTap = settings.approveEveryTap,
                 showBubble = settings.showBubble,
+                showCursorBar = settings.showCursorBar,
                 debugOverlay = settings.debugOverlay,
                 ocrFallbackEnabled = settings.ocrFallbackEnabled,
                 macrosEnabled = settings.macrosEnabled,

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DashboardCustomize
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.ScreenshotMonitor
@@ -218,6 +219,65 @@ fun SetupTab(
                         style = MaterialTheme.typography.bodySmall,
                         color = PilotMuted
                     )
+                }
+            }
+        }
+
+        // Optional DivePilot Agent Keyboard (IME) card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(
+                1.dp,
+                if (state.imeSelected) PilotEmerald.copy(alpha = 0.5f)
+                else if (state.imeEnabled) PilotCyan.copy(alpha = 0.35f)
+                else CockpitBorder
+            ),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Rounded.Keyboard,
+                        contentDescription = null,
+                        tint = if (state.imeSelected) PilotEmerald else PilotCyan,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("DivePilot Agent Keyboard (ঐচ্ছিক IME)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = when {
+                                state.imeSelected -> "সক্রিয় — ← → কার্সর, Mic ও সরাসরি বাংলা/Unicode টাইপিং চালু"
+                                state.imeEnabled -> "চালু আছে — ব্যবহার করতে 'কীবোর্ড বাছুন' চাপুন"
+                                else -> "Gboard-এর বিকল্প নয়; কঠিন অ্যাপে নির্ভুল টাইপিং ও কার্সর তীরের জন্য ঐচ্ছিক"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                    StatusDot(ready = state.imeEnabled)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = actions.onOpenImeSettings,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("setup_ime_settings_btn")
+                    ) { Text(if (state.imeEnabled) "IME Settings" else "IME চালু করুন") }
+                    if (state.imeEnabled) {
+                        OutlinedButton(
+                            onClick = actions.onShowImePicker,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("setup_ime_picker_btn")
+                        ) { Text("কীবোর্ড বাছুন") }
+                    }
                 }
             }
         }

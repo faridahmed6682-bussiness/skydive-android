@@ -42,9 +42,15 @@ class OverlayController(private val context: Context) {
     private var approvalCard: LinearLayout? = null
     private var takeoverCard: LinearLayout? = null
     private var debugOverlayView: DebugElementsView? = null
+    private var cursorBar: LinearLayout? = null
 
     var onBubbleTap: (() -> Unit)? = null
     var onStop: (() -> Unit)? = null
+    var onCursorLeft: (() -> Unit)? = null
+    var onCursorRight: (() -> Unit)? = null
+    var onCursorBackspace: (() -> Unit)? = null
+    var onCursorEnter: (() -> Unit)? = null
+    var onCursorBarClose: (() -> Unit)? = null
 
     fun canDraw(): Boolean = AndroidSettings.canDrawOverlays(context)
 
@@ -131,7 +137,7 @@ class OverlayController(private val context: Context) {
     fun hideBubble() {
         bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         bubble = null
-        hideStatus(); hideMarker(); hidePointer(); hideApproval(); hideTakeover(); hideDebugElements()
+        hideStatus(); hideMarker(); hidePointer(); hideApproval(); hideTakeover(); hideDebugElements(); hideCursorBar()
     }
 
     fun showStatus(text: String, showStop: Boolean = false) {
@@ -590,6 +596,99 @@ class OverlayController(private val context: Context) {
     }
 
     fun hideDebugElements() = main.post { hideDebugElementsNow() }
+
+    /**
+     * Compact, draggable Floating Mini Cursor Bar (works with zero IME switching!).
+     * Provides arrow cursor keys, backspace, enter/search, voice trigger, and close.
+     */
+    fun showCursorBar() {
+        main.post {
+            if (cursorBar != null || !canDraw()) return@post
+            val bar = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+                elevation = dp(10).toFloat()
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(26).toFloat()
+                    setColor(Color.parseColor("#EB0B1628"))
+                    setStroke(dp(1), Color.parseColor("#5522D3EE"))
+                }
+            }
+            val p = params(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                focusable = false
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = dp(96)
+            }
+            val dragHandle = TextView(context).apply {
+                text = "⋮"
+                setTextColor(Color.parseColor("#64748B"))
+                textSize = 18f
+                gravity = Gravity.CENTER
+                minWidth = dp(28)
+                minHeight = dp(48)
+                contentDescription = "কার্সর বার সরান"
+            }
+            var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
+            dragHandle.setOnTouchListener { _, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = e.rawX; downY = e.rawY; startX = p.x; startY = p.y; true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (e.rawX - downX).toInt()
+                        val dy = (e.rawY - downY).toInt()
+                        p.x = startX + dx
+                        p.y = (startY - dy).coerceAtLeast(dp(16))
+                        try { wm.updateViewLayout(bar, p) } catch (_: Exception) {}
+                        true
+                    }
+                    else -> false
+                }
+            }
+            fun padBtn(label: String, fgHex: String, desc: String, onClick: () -> Unit): TextView =
+                TextView(context).apply {
+                    text = label
+                    setTextColor(Color.parseColor(fgHex))
+                    textSize = if (label == "←" || label == "→" || label == "⌫" || label == "⏎") 17f else 15f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    minWidth = dp(44)
+                    minHeight = dp(48)
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                    contentDescription = desc
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        onClick()
+                    }
+                }
+            bar.addView(dragHandle)
+            bar.addView(padBtn("←", "#E2E8F0", "কার্সর বামে") { onCursorLeft?.invoke() })
+            bar.addView(padBtn("→", "#E2E8F0", "কার্সর ডানে") { onCursorRight?.invoke() })
+            bar.addView(padBtn("⌫", "#FB7185", "মুছুন") { onCursorBackspace?.invoke() })
+            bar.addView(padBtn("⏎", "#34D399", "Enter বা Search") { onCursorEnter?.invoke() })
+            bar.addView(padBtn("🎙", "#22D3EE", "ভয়েস কমান্ড") { onBubbleTap?.invoke() })
+            bar.addView(padBtn("×", "#94A3B8", "বার বন্ধ করুন") {
+                hideCursorBarNow()
+                onCursorBarClose?.invoke()
+            })
+            try { wm.addView(bar, p); cursorBar = bar } catch (_: Exception) {}
+        }
+    }
+
+    private fun hideCursorBarNow() {
+        cursorBar?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        cursorBar = null
+    }
+
+    fun hideCursorBar() = main.post { hideCursorBarNow() }
+
+    fun setCursorBarVisible(visible: Boolean) {
+        main.post { cursorBar?.visibility = if (visible) View.VISIBLE else View.INVISIBLE }
+    }
 
     private class DebugElementsView(context: Context) : View(context) {
         private var elements: List<ScreenElement> = emptyList()

@@ -234,9 +234,11 @@ class AgentEngine(
                     overlay.hideStatus()
                     overlay.hideDebugElements()
                     overlay.setBubbleVisible(false)
+                    overlay.setCursorBarVisible(false)
                     var bitmap = capture.captureBitmap()
                     if (bitmap == null) { Thread.sleep(250); bitmap = capture.captureBitmap() }
                     overlay.setBubbleVisible(true)
+                    overlay.setCursorBarVisible(true)
                     if (bitmap == null) {
                         fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
                         return
@@ -798,7 +800,10 @@ class AgentEngine(
                 }
                 if (a11y.focusedIsPassword()) {
                     log("🔒 Password field — নিজে লিখুন"); ExecResult(false)
-                } else ExecResult(a11y.typeText(action.text))
+                } else {
+                    val viaIme = DivePilotImeService.instance?.commitAgentText(action.text) == true
+                    if (viaIme) ExecResult(true) else ExecResult(a11y.typeText(action.text))
+                }
             }
             "swipe" -> ExecResult(awaitGesture { done ->
                 a11y.swipe(px(action.x, w), px(action.y, h), px(action.x2, w), px(action.y2, h), done)
@@ -809,7 +814,9 @@ class AgentEngine(
             "scroll_up" -> ExecResult(awaitGesture { done ->
                 a11y.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.72f, done)
             })
-            "enter" -> ExecResult(a11y.enter())
+            "enter" -> ExecResult(
+                a11y.enter() || DivePilotImeService.instance?.performEnterOrSearch() == true
+            )
             "back" -> ExecResult(a11y.back())
             "home" -> ExecResult(a11y.home())
             "recents" -> ExecResult(a11y.recents())

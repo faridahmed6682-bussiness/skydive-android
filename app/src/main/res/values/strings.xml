@@ -6,4 +6,6 @@
     <string name="quick_tile_ready">ভয়েস শুরু</string>
     <string name="quick_tile_running">চলছে…</string>
     <string name="quick_tile_setup">Setup বাকি</string>
+    <string name="ime_label">DivePilot Agent Keyboard</string>
+    <string name="ime_subtype_label">Cursor + Agent (BN/EN)</string>
 </resources>

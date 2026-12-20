@@ -526,6 +526,43 @@ class TokenOptimizerTest {
     }
 }
 
+class ImeInputHelperTest {
+    @Test fun detectsAllPasswordInputTypesAndAllowsPlainFields() {
+        // Text passwords (with extra flags like no-suggestions bits)
+        assertTrue(ImeInputHelper.isPasswordInputType(0x00000001 or 0x00000080)) // TYPE_TEXT_VARIATION_PASSWORD
+        assertTrue(ImeInputHelper.isPasswordInputType(0x00000001 or 0x00000090)) // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        assertTrue(ImeInputHelper.isPasswordInputType(0x00000001 or 0x000000e0)) // TYPE_TEXT_VARIATION_WEB_PASSWORD
+        assertTrue(ImeInputHelper.isPasswordInputType(0x00000001 or 0x00000080 or 0x00080000))
+        // Number password (PIN)
+        assertTrue(ImeInputHelper.isPasswordInputType(0x00000002 or 0x00000010)) // TYPE_NUMBER_VARIATION_PASSWORD
+        // Non-password fields must be allowed
+        assertFalse(ImeInputHelper.isPasswordInputType(0x00000001)) // plain text
+        assertFalse(ImeInputHelper.isPasswordInputType(0x00000001 or 0x00000020)) // email
+        assertFalse(ImeInputHelper.isPasswordInputType(0x00000002)) // plain number
+        assertFalse(ImeInputHelper.isPasswordInputType(0)) // unspecified
+    }
+
+    @Test fun resolvesEditorActionsAndIgnoresUnspecifiedOrNone() {
+        assertEquals(ImeInputHelper.IME_ACTION_SEARCH, ImeInputHelper.resolveEditorAction(0x10000000 or 3))
+        assertEquals(ImeInputHelper.IME_ACTION_SEND, ImeInputHelper.resolveEditorAction(4))
+        assertEquals(ImeInputHelper.IME_ACTION_GO, ImeInputHelper.resolveEditorAction(2))
+        assertEquals(ImeInputHelper.IME_ACTION_NEXT, ImeInputHelper.resolveEditorAction(5))
+        assertEquals(ImeInputHelper.IME_ACTION_DONE, ImeInputHelper.resolveEditorAction(6))
+        assertNull(ImeInputHelper.resolveEditorAction(0)) // UNSPECIFIED
+        assertNull(ImeInputHelper.resolveEditorAction(1)) // NONE
+        assertNull(ImeInputHelper.resolveEditorAction(99)) // unknown
+    }
+
+    @Test fun returnsLocalizedActionLabels() {
+        assertEquals("সার্চ", ImeInputHelper.actionLabel(3))
+        assertEquals("সেন্ড", ImeInputHelper.actionLabel(4))
+        assertEquals("যাও", ImeInputHelper.actionLabel(2))
+        assertEquals("পরবর্তী", ImeInputHelper.actionLabel(5))
+        assertEquals("সম্পন্ন", ImeInputHelper.actionLabel(6))
+        assertEquals("⏎", ImeInputHelper.actionLabel(0))
+    }
+}
+
 
 
 

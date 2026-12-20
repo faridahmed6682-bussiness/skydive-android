@@ -82,6 +82,49 @@ class PilotAccessibilityService : AccessibilityService() {
         return false
     }
 
+    /** Move text cursor left/right on the focused editable node (never touches password fields). */
+    fun moveCursor(delta: Int): Boolean {
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        if (!focused.isEditable || isSensitiveField(focused)) return false
+        val len = focused.text?.length ?: return false
+        val cur = focused.textSelectionEnd.takeIf { it >= 0 } ?: len
+        val next = (cur + delta).coerceIn(0, len)
+        val args = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, next)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, next)
+        }
+        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+    }
+
+    /** Delete one character (or selected range) on the focused editable node; never touches password fields. */
+    fun deleteLastChar(): Boolean {
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        if (!focused.isEditable || isSensitiveField(focused)) return false
+        val raw = focused.text?.toString() ?: return false
+        if (raw.isEmpty()) return false
+        val selStart = focused.textSelectionStart.takeIf { it in 0..raw.length } ?: raw.length
+        val selEnd = focused.textSelectionEnd.takeIf { it in selStart..raw.length } ?: selStart
+        val (newText, newCursor) = if (selEnd > selStart) {
+            raw.removeRange(selStart, selEnd) to selStart
+        } else if (selStart > 0) {
+            raw.removeRange(selStart - 1, selStart) to (selStart - 1)
+        } else {
+            return false
+        }
+        val setArgs = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
+        }
+        val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+        if (ok) {
+            val selArgs = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor)
+            }
+            focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        }
+        return ok
+    }
+
     fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
     fun home() = performGlobalAction(GLOBAL_ACTION_HOME)
     fun recents() = performGlobalAction(GLOBAL_ACTION_RECENTS)

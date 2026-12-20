@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -406,6 +407,14 @@ fun HomeTab(
                     checked = state.showBubble,
                     onCheckedChange = actions.onShowBubbleChange,
                     testTag = "show_bubble_switch"
+                )
+                ToggleRow(
+                    icon = Icons.Rounded.Keyboard,
+                    title = "Floating Mini Cursor Bar",
+                    subtitle = "IME না বদলেও স্ক্রিনে ← → ⌫ ⏎ ও Mic প্যাড দেখাবে",
+                    checked = state.showCursorBar,
+                    onCheckedChange = actions.onShowCursorBarChange,
+                    testTag = "show_cursor_bar_switch"
                 )
                 ToggleRow(
                     icon = Icons.Rounded.GridView,
