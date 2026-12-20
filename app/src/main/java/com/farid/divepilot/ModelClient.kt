@@ -30,6 +30,9 @@ data class LaneHealth(
 )
 
 object FailoverPolicy {
+    const val MAX_ATTEMPTS_PER_STEP = 18
+    const val MAX_CONSECUTIVE_PER_PROVIDER = 3
+
     /** Cooldown after a lane failure; 0 = do not retry other lanes for this error. */
     fun cooldownMs(httpCode: Int): Long = when (httpCode) {
         429 -> 10 * 60_000L
@@ -38,7 +41,62 @@ object FailoverPolicy {
         0 -> 60_000L // network / unparseable reply
         else -> 5 * 60_000L
     }
+
+    /** Soft key cooldown after HTTP 429 so we jump to a fresh key before reusing the throttled key on another model. */
+    fun softKeyCooldownMs(httpCode: Int): Long = if (httpCode == 429) 45_000L else 0L
+
+    fun isKeyAuthError(httpCode: Int): Boolean = httpCode == 401 || httpCode == 403
+    fun isModelMissingError(httpCode: Int): Boolean = httpCode == 404
+    fun isRateLimitError(httpCode: Int): Boolean = httpCode == 429
+
     fun shouldFailover(httpCode: Int): Boolean = true // 400 is often provider/model-specific
+
+    /** Stable provider ID used for circuit-breaking across providers (Gemini -> Groq -> OpenRouter -> ...). */
+    fun providerKeyOf(baseUrl: String): String {
+        val low = baseUrl.lowercase()
+        return when {
+            "generativelanguage.googleapis.com" in low -> "gemini"
+            "api.groq.com" in low -> "groq"
+            "openrouter.ai" in low -> "openrouter"
+            "sambanova.ai" in low -> "sambanova"
+            "integrate.api.nvidia.com" in low -> "nvidia"
+            "api.z.ai" in low -> "zai"
+            else -> low.removePrefix("https://").removePrefix("http://").substringBefore('/').substringBefore(':')
+        }
+    }
+
+    /**
+     * Pick 1 representative lane per unique (provider, apiKey) interleaved across providers,
+     * so "Test all" tests every Gemini, Groq, and OpenRouter key instead of starving later providers.
+     */
+    fun selectTestSample(lanes: List<ModelLane>, maxKeys: Int = 80): List<ModelLane> {
+        val seenKeys = HashSet<String>()
+        val byProvider = LinkedHashMap<String, MutableList<ModelLane>>()
+        for (lane in lanes) {
+            if (lane.apiKey.isBlank()) continue
+            val provider = providerKeyOf(lane.baseUrl)
+            val uniq = "$provider|${lane.apiKey}"
+            if (seenKeys.add(uniq)) {
+                byProvider.getOrPut(provider) { ArrayList() }.add(lane)
+            }
+        }
+        val out = ArrayList<ModelLane>()
+        val queues = byProvider.values.toList()
+        var round = 0
+        while (out.size < maxKeys) {
+            var addedAny = false
+            for (q in queues) {
+                if (round < q.size) {
+                    out.add(q[round])
+                    addedAny = true
+                    if (out.size >= maxKeys) break
+                }
+            }
+            if (!addedAny) break
+            round++
+        }
+        return out
+    }
 
     /** Prevent double "/chat/completions/chat/completions" when users paste the full endpoint. */
     fun chatCompletionsUrl(baseUrl: String): String {
@@ -51,7 +109,7 @@ object FailoverPolicy {
 object ModelClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val httpClient = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -66,7 +124,19 @@ object ModelClient {
 
     @Volatile private var activeCall: Call? = null
     private val cooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val keyCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val keySoftCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val modelCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val keyLastUsedSeq = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val roundRobinSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private val laneLatencyMs = java.util.concurrent.ConcurrentHashMap<String, Double>()
+
+    fun resetCooldowns() {
+        cooldownUntil.clear()
+        keyCooldownUntil.clear()
+        keySoftCooldownUntil.clear()
+        modelCooldownUntil.clear()
+    }
 
     private fun recordLatency(id: String, ms: Long) {
         val sample = ms.coerceAtLeast(1L).toDouble()
@@ -77,12 +147,23 @@ object ModelClient {
 
     private fun laneScore(id: String): Double = laneLatencyMs[id] ?: 1200.0
 
+    private fun effectiveCooldownUntil(lane: ModelLane): Long {
+        val lid = laneId(lane)
+        val kid = keyId(lane)
+        val mid = modelId(lane)
+        return maxOf(
+            cooldownUntil[lid] ?: 0L,
+            keyCooldownUntil[kid] ?: 0L,
+            modelCooldownUntil[mid] ?: 0L
+        )
+    }
+
     fun laneSnapshot(lanes: List<ModelLane>): List<LaneHealth> {
         val now = System.currentTimeMillis()
         return lanes.map { lane ->
             val id = laneId(lane)
             val measured = laneLatencyMs[id]?.toLong()
-            val coolRem = ((cooldownUntil[id] ?: 0L) - now).coerceAtLeast(0L) / 1000L
+            val coolRem = (effectiveCooldownUntil(lane) - now).coerceAtLeast(0L) / 1000L
             LaneHealth(
                 label = lane.label,
                 model = lane.model,
@@ -107,10 +188,49 @@ object ModelClient {
     private fun laneId(lane: ModelLane) =
         "${lane.baseUrl}|${lane.model}|${keyFingerprint(lane.apiKey)}"
 
+    private fun keyId(lane: ModelLane) =
+        "${FailoverPolicy.providerKeyOf(lane.baseUrl)}|${keyFingerprint(lane.apiKey)}"
+
+    private fun modelId(lane: ModelLane) =
+        "${FailoverPolicy.providerKeyOf(lane.baseUrl)}|${lane.model}"
+
+    private fun recordFailure(lane: ModelLane, httpCode: Int) {
+        val now = System.currentTimeMillis()
+        val lid = laneId(lane)
+        val kid = keyId(lane)
+        val mid = modelId(lane)
+        when {
+            FailoverPolicy.isKeyAuthError(httpCode) -> {
+                keyCooldownUntil[kid] = now + FailoverPolicy.cooldownMs(httpCode)
+            }
+            FailoverPolicy.isModelMissingError(httpCode) -> {
+                modelCooldownUntil[mid] = now + FailoverPolicy.cooldownMs(httpCode)
+            }
+            FailoverPolicy.isRateLimitError(httpCode) -> {
+                cooldownUntil[lid] = now + FailoverPolicy.cooldownMs(httpCode)
+                keySoftCooldownUntil[kid] = now + FailoverPolicy.softKeyCooldownMs(httpCode)
+            }
+            else -> {
+                cooldownUntil[lid] = now + FailoverPolicy.cooldownMs(httpCode)
+            }
+        }
+    }
+
+    private fun clearFailureOnSuccess(lane: ModelLane) {
+        val lid = laneId(lane)
+        val kid = keyId(lane)
+        val mid = modelId(lane)
+        cooldownUntil.remove(lid)
+        keyCooldownUntil.remove(kid)
+        keySoftCooldownUntil.remove(kid)
+        modelCooldownUntil.remove(mid)
+    }
+
     /**
-     * Try lanes in order (healthy + fastest measured latency first); on failure
-     * cool that lane down and switch to the next provider/model/key automatically.
-     * Pass jpegBase64 = null for the fast text-only accessibility lane.
+     * Try lanes across large multi-provider key pools (e.g. 30-40 Gemini + 11 Groq + 10 OpenRouter):
+     * - Healthy lanes first; skips 401/403-dead keys and 404-dead models across the whole pool.
+     * - Round-robins keys evenly so quota is spread instead of exhausting key #1.
+     * - Jumps immediately to the next provider after 3 consecutive failures from one provider.
      */
     fun nextActionWithFailover(
         lanes: List<ModelLane>, goal: String, history: List<String>,
@@ -122,40 +242,100 @@ object ModelClient {
         if (lanes.isEmpty()) throw ModelException("কোনো API key নেই — Gemini/Groq/OpenRouter key বসান")
         val now = System.currentTimeMillis()
         val ordered = lanes.sortedWith(
-            compareBy<ModelLane> { if ((cooldownUntil[laneId(it)] ?: 0L) > now) 1 else 0 }
+            compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
+                .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
+                .thenBy { keyLastUsedSeq[keyId(it)] ?: 0L }
                 .thenBy { laneScore(laneId(it)) }
         )
+
         var lastError: Exception? = null
-        for ((index, lane) in ordered.withIndex()) {
+        var attempts = 0
+        val skippedKeysThisStep = HashSet<String>()
+        val skippedModelsThisStep = HashSet<String>()
+        val softSkippedKeysThisStep = HashSet<String>()
+        val providerFailuresThisStep = HashMap<String, Int>()
+        val deferredByProvider = ArrayList<ModelLane>()
+
+        fun tryLane(lane: ModelLane, allowSoftSkipped: Boolean): AgentAction? {
             if (isStopped()) throw ModelException("থামানো হয়েছে")
-            val id = laneId(lane)
+            val lid = laneId(lane)
+            val kid = keyId(lane)
+            val mid = modelId(lane)
+            val provider = FailoverPolicy.providerKeyOf(lane.baseUrl)
+            if (kid in skippedKeysThisStep || mid in skippedModelsThisStep) return null
+            if (!allowSoftSkipped && kid in softSkippedKeysThisStep) return null
             val t0 = System.currentTimeMillis()
-            try {
+            attempts++
+            keyLastUsedSeq[kid] = roundRobinSeq.incrementAndGet()
+            return try {
                 val action = nextAction(
                     lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText, jpegBase64,
                     tokenSaver = tokenSaver
                 )
                 val elapsed = System.currentTimeMillis() - t0
-                recordLatency(id, elapsed)
+                clearFailureOnSuccess(lane)
+                recordLatency(lid, elapsed)
                 onTiming(lane.label, elapsed)
-                if (index > 0) log("✅ Failover সফল: ${lane.label} (${elapsed}ms)")
-                return action
+                if (attempts > 1) log("✅ Failover সফল: ${lane.label} (${elapsed}ms)")
+                action
             } catch (e: ModelException) {
                 if (isStopped()) throw e
                 lastError = e
                 if (!FailoverPolicy.shouldFailover(e.httpCode)) throw e
-                cooldownUntil[id] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(e.httpCode)
-                val next = ordered.getOrNull(index + 1)
-                if (next != null) log("🔀 ${lane.label} ব্যর্থ (${e.message}) — ${next.label}-এ যাচ্ছি")
+                recordFailure(lane, e.httpCode)
+                when {
+                    FailoverPolicy.isKeyAuthError(e.httpCode) -> {
+                        skippedKeysThisStep.add(kid)
+                        log("🔑 ${lane.label} key বাতিল/অবৈধ (${e.httpCode}) — পরের key-তে যাচ্ছি")
+                    }
+                    FailoverPolicy.isModelMissingError(e.httpCode) -> {
+                        skippedModelsThisStep.add(mid)
+                        log("🚫 ${lane.model} পাওয়া যায়নি (404) — পরের model/provider-এ যাচ্ছি")
+                    }
+                    FailoverPolicy.isRateLimitError(e.httpCode) -> {
+                        softSkippedKeysThisStep.add(kid)
+                        val count = (providerFailuresThisStep[provider] ?: 0) + 1
+                        providerFailuresThisStep[provider] = count
+                        log("🔀 ${lane.label} limit (429) — পরের key/provider-এ যাচ্ছি")
+                    }
+                    else -> {
+                        val count = (providerFailuresThisStep[provider] ?: 0) + 1
+                        providerFailuresThisStep[provider] = count
+                        log("🔀 ${lane.label} ব্যর্থ (${e.message}) — পরের lane-এ যাচ্ছি")
+                    }
+                }
+                null
             } catch (e: Exception) {
                 if (isStopped()) throw e
                 lastError = e
-                cooldownUntil[id] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(0)
-                val next = ordered.getOrNull(index + 1)
-                if (next != null) log("🔀 ${lane.label} ব্যর্থ (${e.message}) — ${next.label}-এ যাচ্ছি")
+                recordFailure(lane, 0)
+                val count = (providerFailuresThisStep[provider] ?: 0) + 1
+                providerFailuresThisStep[provider] = count
+                log("🔀 ${lane.label} ব্যর্থ (${e.message}) — পরের lane-এ যাচ্ছি")
+                null
             }
         }
-        throw ModelException("সব provider/model ব্যর্থ — শেষ error: ${lastError?.message}")
+
+        // Pass 1: healthy lanes across providers (jump to next provider after 3 consecutive failures).
+        for (lane in ordered) {
+            if (attempts >= FailoverPolicy.MAX_ATTEMPTS_PER_STEP) break
+            val provider = FailoverPolicy.providerKeyOf(lane.baseUrl)
+            if ((providerFailuresThisStep[provider] ?: 0) >= FailoverPolicy.MAX_CONSECUTIVE_PER_PROVIDER) {
+                deferredByProvider.add(lane)
+                continue
+            }
+            val result = tryLane(lane, allowSoftSkipped = false)
+            if (result != null) return result
+        }
+
+        // Pass 2: if primary passes didn't succeed, try deferred lanes up to the step budget.
+        for (lane in deferredByProvider) {
+            if (attempts >= FailoverPolicy.MAX_ATTEMPTS_PER_STEP) break
+            val result = tryLane(lane, allowSoftSkipped = true)
+            if (result != null) return result
+        }
+
+        throw ModelException("সব provider/model ব্যর্থ ($attempts চেষ্টা) — শেষ error: ${lastError?.message}")
     }
 
     /** Interrupt a hung model call immediately (STOP). */
@@ -390,10 +570,13 @@ Rules:
             val code = resp.code
             val text = resp.body?.string() ?: ""
             val elapsed = System.currentTimeMillis() - t0
+            val lane = ModelLane("", baseUrl, model, apiKey)
             if (code in 200..299) {
-                recordLatency(laneId(ModelLane("", baseUrl, model, apiKey)), elapsed)
+                clearFailureOnSuccess(lane)
+                recordLatency(laneId(lane), elapsed)
                 return "✅ Model কাজ করছে (${elapsed}ms)"
             }
+            recordFailure(lane, code)
             return "❌ HTTP $code (${elapsed}ms) — ${text.take(160)}"
         }
     }

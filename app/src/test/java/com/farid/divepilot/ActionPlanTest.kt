@@ -677,6 +677,44 @@ class GeminiKeyResolverTest {
         assertTrue("google/gemma-4-26b-a4b-it:free" in orModels)
         assertTrue("nvidia/nemotron-3.5-super-vl:free" in orModels)
     }
+
+    @Test fun multiProviderFailoverSamplingAndKeyRotationRules() {
+        val lanes = ArrayList<ModelLane>()
+        repeat(40) { i ->
+            lanes.add(ModelLane("Gemini A #$i", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite", "AIzaG$i"))
+            lanes.add(ModelLane("Gemini B #$i", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash", "AIzaG$i"))
+        }
+        repeat(11) { i ->
+            lanes.add(ModelLane("Groq #$i", "https://api.groq.com/openai/v1", "qwen/qwen3.8-27b", "gsk_Q$i"))
+        }
+        repeat(10) { i ->
+            lanes.add(ModelLane("OR #$i", "https://openrouter.ai/api/v1", "openrouter/free", "sk-or-O$i"))
+        }
+
+        val sample = FailoverPolicy.selectTestSample(lanes, maxKeys = 80)
+        assertEquals(61, sample.size)
+        assertEquals(40, sample.count { FailoverPolicy.providerKeyOf(it.baseUrl) == "gemini" })
+        assertEquals(11, sample.count { FailoverPolicy.providerKeyOf(it.baseUrl) == "groq" })
+        assertEquals(10, sample.count { FailoverPolicy.providerKeyOf(it.baseUrl) == "openrouter" })
+        // First 3 entries must span all 3 providers (interleaved, never starving Groq/OpenRouter)
+        assertEquals(
+            setOf("gemini", "groq", "openrouter"),
+            sample.take(3).map { FailoverPolicy.providerKeyOf(it.baseUrl) }.toSet()
+        )
+
+        assertTrue(FailoverPolicy.isKeyAuthError(401))
+        assertTrue(FailoverPolicy.isKeyAuthError(403))
+        assertFalse(FailoverPolicy.isKeyAuthError(429))
+        assertTrue(FailoverPolicy.isModelMissingError(404))
+        assertTrue(FailoverPolicy.isRateLimitError(429))
+
+        assertTrue(LiveProtocol.isKeyRotatableClose(429, "quota exceeded"))
+        assertTrue(LiveProtocol.isKeyRotatableClose(401, "invalid key"))
+        assertTrue(LiveProtocol.isKeyRotatableClose(403, "permission denied"))
+        assertTrue(LiveProtocol.isKeyRotatableClose(1008, "RESOURCE_EXHAUSTED"))
+        assertFalse(LiveProtocol.isKeyRotatableClose(404, "model not found"))
+        assertFalse(LiveProtocol.isKeyRotatableClose(1007, "invalid setup"))
+    }
 }
 
 

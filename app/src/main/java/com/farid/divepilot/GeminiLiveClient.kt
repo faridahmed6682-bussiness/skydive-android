@@ -88,17 +88,25 @@ object LiveProtocol {
         }
     }
 
-    /** True for permanent config/auth/schema failures where retrying wastes time. */
+    /** True for permanent model/schema failures where switching keys won't help. */
     fun isFatalClose(code: Int, reason: String): Boolean {
         val r = reason.lowercase()
         return code == 401 || code == 403 || code == 404 || code == 1007 || "not found" in r
+    }
+
+    /** True when switching to another Gemini API key from the pool can recover the Live session. */
+    fun isKeyRotatableClose(code: Int, reason: String): Boolean {
+        val r = reason.lowercase()
+        return code == 429 || code == 401 || code == 403 ||
+            "quota" in r || "resource_exhausted" in r || "api key" in r || "permission" in r
     }
 }
 
 /**
  * Full Gemini Live conversation (gemini-4-live default, permanent voice mode):
  * mic 16kHz PCM up, 24kHz spoken audio down, native VAD + barge-in,
- * session resumption/reconnect, tool calls into the existing AgentEngine.
+ * session resumption/reconnect, multi-key Gemini pool rotation,
+ * tool calls into the existing AgentEngine.
  * Approval gate/STOP/OTP protections live in the engine and cannot be
  * bypassed from here — there is deliberately no approve tool.
  */
@@ -124,6 +132,9 @@ class GeminiLiveClient(
     @Volatile private var muted = false
     @Volatile private var pausedByFocus = false
     @Volatile private var apiKey = ""
+    @Volatile private var keyPool: List<String> = emptyList()
+    @Volatile private var keyIndex = 0
+    private val keyCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var model = LiveProtocol.DEFAULT_MODEL
     @Volatile private var resumptionHandle = ""
     @Volatile private var reconnectAttempts = 0
@@ -141,11 +152,39 @@ class GeminiLiveClient(
     fun isActive(): Boolean = active.get()
     fun isMuted(): Boolean = muted
     fun toggleMute(): Boolean { muted = !muted; return muted }
+    fun resetKeyCooldowns() { keyCooldownUntil.clear() }
+
+    private fun keyFp(key: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray(Charsets.UTF_8))
+        return buildString(12) {
+            for (i in 0 until 6) append("%02x".format(digest[i]))
+        }
+    }
+
+    private fun pickNextHealthyKeyIndex(excludeIndex: Int = -1): Int {
+        if (keyPool.isEmpty()) return -1
+        val now = System.currentTimeMillis()
+        for (offset in 1..keyPool.size) {
+            val idx = (keyIndex + offset) % keyPool.size
+            if (idx == excludeIndex && keyPool.size > 1) continue
+            val fp = keyFp(keyPool[idx])
+            if ((keyCooldownUntil[fp] ?: 0L) <= now) return idx
+        }
+        return -1
+    }
 
     fun start(key: String, requestedModel: String) {
+        start(listOf(key), requestedModel)
+    }
+
+    fun start(keys: List<String>, requestedModel: String) {
         if (!active.compareAndSet(false, true)) return
-        if (key.isBlank()) { active.set(false); onState(false, "Gemini API key নেই"); return }
-        apiKey = key.trim()
+        val cleanKeys = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanKeys.isEmpty()) { active.set(false); onState(false, "Gemini API key নেই"); return }
+        keyPool = cleanKeys
+        keyIndex = pickNextHealthyKeyIndex(excludeIndex = -1).let { if (it >= 0) it else 0 }
+        apiKey = keyPool[keyIndex]
         model = requestedModel.trim().ifBlank { LiveProtocol.DEFAULT_MODEL }
         userWantsStop = false; muted = false; pausedByFocus = false
         resumptionHandle = ""; reconnectAttempts = 0; everEstablished = false
@@ -155,7 +194,8 @@ class GeminiLiveClient(
     private fun connect() {
         val gen = generation.incrementAndGet()
         setupDone = false
-        log("🎙️ Gemini Live ($model) connect হচ্ছে…")
+        val keyLabel = if (keyPool.size > 1) " [key #${keyIndex + 1}/${keyPool.size}]" else ""
+        log("🎙️ Gemini Live ($model)$keyLabel connect হচ্ছে…")
         val request = Request.Builder()
             .url("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
             .header("x-goog-api-key", apiKey)
@@ -180,10 +220,34 @@ class GeminiLiveClient(
     private fun handleClose(code: Int, reason: String) {
         if (!active.get() || userWantsStop) return
         stopAudio()
-        // Established session dropped (goAway/network/background kill of the
-        // socket): resume transparently, forever, with capped backoff —
-        // background voice must not silently die after a few drops.
-        // A session that never established (bad key/model) still fails fast.
+
+        // Rotate across the Gemini key pool on auth/quota errors (429/401/403).
+        if (LiveProtocol.isKeyRotatableClose(code, reason)) {
+            val coolMs = if (code == 401 || code == 403) 60 * 60_000L else 10 * 60_000L
+            keyCooldownUntil[keyFp(apiKey)] = System.currentTimeMillis() + coolMs
+            val nextIdx = pickNextHealthyKeyIndex(excludeIndex = keyIndex)
+            if (nextIdx >= 0) {
+                val oldIdx = keyIndex
+                keyIndex = nextIdx
+                apiKey = keyPool[nextIdx]
+                resumptionHandle = "" // resumption handle belongs to the previous key/project
+                everEstablished = false
+                reconnectAttempts = 0
+                val scheduledGen = generation.get()
+                log("🔀 Live key #${oldIdx + 1} ব্যর্থ ($code) — key #${nextIdx + 1}/${keyPool.size}-এ যাচ্ছি…")
+                Thread {
+                    try { Thread.sleep(1000L) } catch (_: InterruptedException) { return@Thread }
+                    if (scheduledGen == generation.get() && active.get() && !userWantsStop) connect()
+                }.apply { isDaemon = true; start() }
+                return
+            }
+            active.set(false); setupDone = false
+            log("❌ সব Gemini Live key (${keyPool.size}টা) সীমাবদ্ধ/ব্যর্থ — fallback voice ব্যবহার হবে")
+            onState(false, "সব Gemini key ব্যর্থ — fallback voice")
+            return
+        }
+
+        // Model/schema mismatch won't be fixed by changing keys.
         val wasEstablished = everEstablished
         if (!wasEstablished && LiveProtocol.isFatalClose(code, reason)) {
             active.set(false); setupDone = false

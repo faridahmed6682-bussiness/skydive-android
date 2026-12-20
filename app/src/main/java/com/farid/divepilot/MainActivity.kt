@@ -419,6 +419,8 @@ class MainActivity : ComponentActivity() {
                     val counts = settings.importKeysBulk(text)
                     if (counts.isEmpty()) appendLog("❌ কোনো key চেনা যায়নি — format দেখুন")
                     else {
+                        ModelClient.resetCooldowns()
+                        live?.resetKeyCooldowns()
                         val liveHint = if (counts.containsKey("gemini")) " (Gemini Live-ও চালু!)" else ""
                         appendLog("✅ Import: " + counts.entries.joinToString { "${it.key} ${it.value}টা" } + liveHint)
                     }
@@ -430,6 +432,8 @@ class MainActivity : ComponentActivity() {
         },
         onClearKeyPools = {
             settings.clearKeyPools()
+            ModelClient.resetCooldowns()
+            live?.resetKeyCooldowns()
             appendLog("🗑️ Key pool মোছা হয়েছে")
             refreshAllState()
         },
@@ -611,10 +615,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun testAllLanes() {
-        val lanes = settings.lanes().take(40)
+        val lanes = FailoverPolicy.selectTestSample(settings.lanes(), maxKeys = 80)
         if (lanes.isEmpty()) { toast("কোনো API key নেই"); return }
         updateState { it.copy(testingLanes = true) }
-        appendLog("🧪 ${lanes.size}টা lane test শুরু…")
+        appendLog("🧪 ${lanes.size}টা unique key (সব provider) test শুরু…")
         Thread {
             var ok = 0
             for (lane in lanes) {
@@ -698,7 +702,7 @@ class MainActivity : ComponentActivity() {
             appendLog("⚠️ Background-এ Live চালু করা যায় না — fallback voice ব্যবহার হচ্ছে")
             startRecognizer(); return
         }
-        live?.start(settings.geminiKey(), settings.liveModel)
+        live?.start(settings.keyPool("gemini"), settings.liveModel)
     }
 
     private fun startGoal(goal: String, resume: TaskCheckpoint? = null): String {
