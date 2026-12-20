@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings as AndroidSettings
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -36,20 +37,24 @@ class OverlayController(private val context: Context) {
     private var pointerAnimator: ValueAnimator? = null
     private var pointerX = -1
     private var pointerY = -1
-    private var approvalCard: LinearLayout? = null
+    private var approvalCard: View? = null
+    private var approvalCountdown: Runnable? = null
+    private var statusHide: Runnable? = null
 
     var onBubbleTap: (() -> Unit)? = null
     var onStop: (() -> Unit)? = null
 
     fun canDraw(): Boolean = AndroidSettings.canDrawOverlays(context)
 
-    private fun params(w: Int, h: Int, focusable: Boolean = false): WindowManager.LayoutParams {
+    private fun params(
+        w: Int, h: Int, focusable: Boolean = false, modal: Boolean = false
+    ): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= 26)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!modal) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
         if (!focusable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         return WindowManager.LayoutParams(
             w, h, type, flags, PixelFormat.TRANSLUCENT
@@ -64,21 +69,31 @@ class OverlayController(private val context: Context) {
             text = "🪂"
             textSize = 22f
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
+            elevation = dp(6).toFloat()
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#0891B2"), Color.parseColor("#0F766E"))
+            ).apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#0EA5E9"))
                 setStroke(dp(2), Color.WHITE)
             }
-            contentDescription = "DivePilot bubble: tap to talk, long press to stop"
+            contentDescription = "DivePilot bubble: tap করলে কথা, long-press করলে STOP"
         }
+        val uiPrefs = context.getSharedPreferences("divepilot_ui", Context.MODE_PRIVATE)
+        val dm0 = context.resources.displayMetrics
         val p = params(dp(58), dp(58)).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(12); y = dp(160)
+            x = uiPrefs.getInt("bubbleX", dp(12)).coerceIn(0, dm0.widthPixels - dp(58))
+            y = uiPrefs.getInt("bubbleY", dp(160)).coerceIn(0, dm0.heightPixels - dp(58))
         }
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
         var longPressed = false
         val longPressRunnable = Runnable {
             longPressed = true
+            tv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            tv.animate().scaleX(0.85f).scaleY(0.85f).setDuration(120).withEndAction {
+                tv.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+            }.start()
             onStop?.invoke()
         }
         tv.setOnTouchListener { v, e ->
@@ -103,7 +118,16 @@ class OverlayController(private val context: Context) {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     main.removeCallbacks(longPressRunnable)
+                    if (moved) {
+                        // Snap to the nearest edge so it never sits mid-screen over content.
+                        val dm = context.resources.displayMetrics
+                        p.x = if (p.x + dp(29) < dm.widthPixels / 2) dp(8)
+                            else dm.widthPixels - dp(58) - dp(8)
+                        try { wm.updateViewLayout(v, p) } catch (ex: Exception) {}
+                        uiPrefs.edit().putInt("bubbleX", p.x).putInt("bubbleY", p.y).apply()
+                    }
                     if (!moved && !longPressed && e.action == MotionEvent.ACTION_UP) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         onBubbleTap?.invoke()
                     }
                     true
@@ -118,9 +142,14 @@ class OverlayController(private val context: Context) {
         main.post { bubble?.visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE }
     }
 
+    /** Hides only the bubble — a pending approval card must survive this. */
     fun hideBubble() {
         bubble?.let { try { wm.removeView(it) } catch (e: Exception) {} }
         bubble = null
+    }
+
+    fun teardown() {
+        hideBubble()
         hideStatus(); hideMarker(); hidePointer(); hideApproval()
     }
 
@@ -129,7 +158,11 @@ class OverlayController(private val context: Context) {
             if (!canDraw()) return@post
             if (status == null) {
                 val tv = TextView(context).apply {
-                    setTextColor(Color.WHITE); textSize = 13f
+                    setTextColor(Color.WHITE); textSize = 13.5f
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    maxWidth = context.resources.displayMetrics.widthPixels - dp(32)
+                    elevation = dp(6).toFloat()
                     setPadding(dp(14), dp(8), dp(14), dp(8))
                     background = GradientDrawable().apply {
                         cornerRadius = dp(18).toFloat()
@@ -145,6 +178,14 @@ class OverlayController(private val context: Context) {
                 try { wm.addView(tv, p); status = tv } catch (e: Exception) {}
             }
             status?.text = text
+            statusHide?.let { main.removeCallbacks(it) }
+            if (text.startsWith("✅") || text.startsWith("🛑") ||
+                text.startsWith("❓") || text.startsWith("❌")
+            ) {
+                val hide = Runnable { hideStatus() }
+                statusHide = hide
+                main.postDelayed(hide, 6000)
+            }
         }
     }
 
@@ -161,17 +202,27 @@ class OverlayController(private val context: Context) {
             hideMarkerNow()
             if (!canDraw()) return@post
             val ring = TextView(context).apply {
-                text = "◎ $label"
-                setTextColor(Color.parseColor("#F59E0B"))
-                textSize = 15f
-                setShadowLayer(6f, 0f, 0f, Color.BLACK)
+                text = "◎ " + label.take(42)
+                setTextColor(Color.WHITE)
+                textSize = 13.5f
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = dp(220)
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    setColor(Color.parseColor("#E60B1220"))
+                    setStroke(dp(1.5f.toInt().coerceAtLeast(1)), Color.parseColor("#F59E0B"))
+                }
             }
+            val dm = context.resources.displayMetrics
             val p = params(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = (px - dp(14)).coerceAtLeast(0); y = (py - dp(14)).coerceAtLeast(0)
+                x = (px - dp(14)).coerceIn(0, (dm.widthPixels - dp(200)).coerceAtLeast(0))
+                y = (py - dp(14)).coerceIn(0, (dm.heightPixels - dp(64)).coerceAtLeast(0))
             }
             // Marker must never eat the tap it annotates.
             p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -302,7 +353,7 @@ class OverlayController(private val context: Context) {
         }
     }
 
-    /** Approval gate card. Callback on main thread. */
+    /** Approval gate card. Modal, equal buttons, visible 60s countdown. Callback on main thread. */
     fun askApproval(title: String, detail: String, onResult: (Boolean) -> Unit) {
         main.post {
             hideApprovalNow()
@@ -310,44 +361,109 @@ class OverlayController(private val context: Context) {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(18), dp(16), dp(18), dp(16))
+                elevation = dp(12).toFloat()
+                isFocusable = true
                 background = GradientDrawable().apply {
                     cornerRadius = dp(20).toFloat()
-                    setColor(Color.parseColor("#111827"))
+                    setColor(Color.parseColor("#111A2B"))
                     setStroke(dp(2), Color.parseColor("#F59E0B"))
                 }
             }
             card.addView(TextView(context).apply {
-                text = "⚠️ অনুমতি লাগবে"; setTextColor(Color.parseColor("#F59E0B")); textSize = 17f
+                text = "⚠️ অনুমতি লাগবে"
+                setTextColor(Color.parseColor("#FBBF24")); textSize = 17f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
             })
             card.addView(TextView(context).apply {
-                text = title.take(200); setTextColor(Color.WHITE); textSize = 16f; maxLines = 4
+                text = title.take(240); setTextColor(Color.WHITE); textSize = 16f; maxLines = 5
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 setPadding(0, dp(8), 0, 0)
             })
             if (detail.isNotBlank()) card.addView(TextView(context).apply {
-                text = detail.take(300); setTextColor(Color.parseColor("#CBD5E1")); textSize = 14f; maxLines = 5
+                text = detail.take(360); setTextColor(Color.parseColor("#CBD5E1")); textSize = 14f; maxLines = 6
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 setPadding(0, dp(6), 0, 0)
             })
+            val countdownView = TextView(context).apply {
+                setTextColor(Color.parseColor("#94A3B8")); textSize = 13f
+                setPadding(0, dp(10), 0, 0)
+            }
+            card.addView(countdownView)
+            var secondsLeft = 60
+            fun tick() {
+                countdownView.text = "⏳ ${secondsLeft} সেকেন্ডে উত্তর না পেলে নিজে থেকে “না” হবে"
+            }
+            tick()
+            val tickRunnable = object : Runnable {
+                override fun run() {
+                    secondsLeft--
+                    if (secondsLeft > 0 && approvalCard != null) {
+                        tick(); main.postDelayed(this, 1000)
+                    }
+                }
+            }
+            approvalCountdown = tickRunnable
+            main.postDelayed(tickRunnable, 1000)
+
+            fun approvalButton(text: String, primary: Boolean, result: Boolean) = Button(context).apply {
+                this.text = text
+                isAllCaps = false; textSize = 16f; minHeight = dp(56)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                if (primary) {
+                    setTextColor(Color.parseColor("#2B1A03"))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(14).toFloat()
+                        setColor(Color.parseColor("#FBBF24"))
+                    }
+                } else {
+                    setTextColor(Color.WHITE)
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(14).toFloat()
+                        setColor(Color.parseColor("#182640"))
+                        setStroke(dp(1), Color.parseColor("#24365A"))
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { if (!primary) marginEnd = dp(10) }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    hideApprovalNow(); onResult(result)
+                }
+            }
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(14), 0, 0)
             }
-            row.addView(Button(context).apply {
-                text = "✅ হ্যাঁ, করো"
-                setOnClickListener { hideApprovalNow(); onResult(true) }
-            })
-            row.addView(Button(context).apply {
-                text = "🛑 না, থামো"
-                setOnClickListener { hideApprovalNow(); onResult(false) }
-            })
+            row.addView(approvalButton("🛑 না, থামো", primary = false, result = false))
+            row.addView(approvalButton("✅ হ্যাঁ, করো", primary = true, result = true))
             card.addView(row)
-            val cardW = minOf(dp(320), context.resources.displayMetrics.widthPixels - dp(32))
-            val p = params(cardW, WindowManager.LayoutParams.WRAP_CONTENT, focusable = true)
-                .apply { gravity = Gravity.CENTER }
-            try { wm.addView(card, p); approvalCard = card } catch (e: Exception) { onResult(false) }
+            val cardW = minOf(dp(340), context.resources.displayMetrics.widthPixels - dp(32))
+            card.layoutParams = android.widget.FrameLayout.LayoutParams(
+                cardW, WindowManager.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+            )
+            // Full-screen dim backdrop: touches must not fall through to the
+            // app behind a payment gate.
+            val backdrop = android.widget.FrameLayout(context).apply {
+                setBackgroundColor(Color.parseColor("#99000000"))
+                addView(card)
+            }
+            val p = params(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                focusable = true, modal = true
+            ).apply { gravity = Gravity.CENTER }
+            try {
+                wm.addView(backdrop, p); approvalCard = backdrop
+                card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                card.requestFocus()
+                card.announceForAccessibility("অনুমতি লাগবে: $title")
+            } catch (e: Exception) { onResult(false) }
         }
     }
 
     private fun hideApprovalNow() {
+        approvalCountdown?.let { main.removeCallbacks(it) }
+        approvalCountdown = null
         approvalCard?.let { try { wm.removeView(it) } catch (e: Exception) {} }
         approvalCard = null
     }

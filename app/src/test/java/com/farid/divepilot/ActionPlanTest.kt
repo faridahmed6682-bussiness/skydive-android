@@ -128,3 +128,24 @@ class TrainingPrivacyTest {
         assertFalse(TrainingPrivacy.isSafeLabel("user@example.com"))
     }
 }
+
+class ReadinessTest {
+    @org.junit.Test fun nextStepOrder() {
+        org.junit.Assert.assertEquals(Readiness.ACCESSIBILITY,
+            Readiness.nextStep(false, false, false, false))
+        org.junit.Assert.assertEquals(Readiness.SCREEN,
+            Readiness.nextStep(true, false, false, false))
+        org.junit.Assert.assertEquals(Readiness.OVERLAY,
+            Readiness.nextStep(true, true, false, false))
+        org.junit.Assert.assertEquals(Readiness.API_KEY,
+            Readiness.nextStep(true, true, true, false))
+        org.junit.Assert.assertEquals(Readiness.READY,
+            Readiness.nextStep(true, true, true, true))
+    }
+
+    @org.junit.Test fun missingCount() {
+        org.junit.Assert.assertEquals(4, Readiness.missingCount(false, false, false, false))
+        org.junit.Assert.assertEquals(0, Readiness.missingCount(true, true, true, true))
+        org.junit.Assert.assertEquals(2, Readiness.missingCount(true, false, true, false))
+    }
+}
