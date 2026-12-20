@@ -41,6 +41,73 @@ object GeminiKeyResolver {
     }
 }
 
+/** Pure JVM-testable parser for multi-provider bulk API key uploads. */
+object BulkKeyParser {
+    data class ParseResult(
+        val byProvider: Map<String, List<String>>,
+        val unrecognizedCount: Int,
+        val duplicateCount: Int
+    ) {
+        val totalValid: Int get() = byProvider.values.sumOf { it.size }
+    }
+
+    fun parse(text: String, defaultProvider: String? = null): ParseResult {
+        val seen = LinkedHashMap<String, LinkedHashSet<String>>()
+        var unrecognized = 0
+        var duplicates = 0
+        for (raw in text.split("\n", ",", ";")) {
+            val trimmed = raw.trim().trim('"', '\'')
+            if (trimmed.isBlank()) continue
+            if (trimmed.length < 12) {
+                unrecognized++
+                continue
+            }
+            var line = trimmed
+            var provider: String? = null
+            val colon = line.indexOf(':')
+            if (colon in 2..12) {
+                val tag = line.substring(0, colon).lowercase().replace("-", "").replace("_", "")
+                provider = when (tag) {
+                    "gemini", "google" -> "gemini"
+                    "groq" -> "groq"
+                    "openrouter", "or" -> "openrouter"
+                    "sambanova", "samba" -> "sambanova"
+                    "nvidia", "nim" -> "nvidia"
+                    "zai", "glm", "zhipu" -> "zai"
+                    else -> null
+                }
+                if (provider != null) line = line.substring(colon + 1).trim()
+            }
+            if (provider == null) {
+                provider = when {
+                    GeminiKeyResolver.isGeminiKey(line) -> "gemini"
+                    line.startsWith("gsk_") -> "groq"
+                    line.startsWith("sk-or") -> "openrouter"
+                    line.startsWith("nvapi-") -> "nvidia"
+                    else -> defaultProvider?.takeIf { it.isNotBlank() }
+                }
+            }
+            if (provider == null || line.length < 12) {
+                unrecognized++
+                continue
+            }
+            val bucket = seen.getOrPut(provider) { LinkedHashSet() }
+            if (!bucket.add(line)) duplicates++
+        }
+        return ParseResult(
+            byProvider = seen.mapValues { it.value.toList() },
+            unrecognizedCount = unrecognized,
+            duplicateCount = duplicates
+        )
+    }
+
+    /** Formats parsed keys with explicit provider prefixes so Settings.importKeysBulk routes them accurately. */
+    fun prepareForImport(text: String, defaultProvider: String?): String =
+        parse(text, defaultProvider).byProvider.entries.flatMap { (provider, keys) ->
+            keys.map { "$provider:$it" }
+        }.joinToString("\n")
+}
+
 object Presets {
     val all = listOf(
         ModelPreset(
@@ -232,12 +299,20 @@ class Settings(context: Context) {
     fun groqKey(): String {
         val dedicated = readEncrypted("groqKeyEnc")
         if (dedicated.isNotBlank()) return dedicated
-        return if (baseUrl.contains("api.groq.com")) apiKey() else ""
+        if (baseUrl.contains("api.groq.com")) {
+            val primary = apiKey()
+            if (primary.isNotBlank()) return primary
+        }
+        return readEncrypted("pool_groqEnc").lineSequence().map { it.trim() }.firstOrNull { it.isNotBlank() }.orEmpty()
     }
     fun openRouterKey(): String {
         val dedicated = readEncrypted("openRouterKeyEnc")
         if (dedicated.isNotBlank()) return dedicated
-        return if (baseUrl.contains("openrouter.ai")) apiKey() else ""
+        if (baseUrl.contains("openrouter.ai")) {
+            val primary = apiKey()
+            if (primary.isNotBlank()) return primary
+        }
+        return readEncrypted("pool_openrouterEnc").lineSequence().map { it.trim() }.firstOrNull { it.isNotBlank() }.orEmpty()
     }
     // ---- Key pools (bulk upload): many keys per provider, encrypted ----
     fun keyPool(provider: String): List<String> {
@@ -259,44 +334,17 @@ class Settings(context: Context) {
     /**
      * Bulk import: one key per line. Optional "provider:key" prefix
      * (gemini/groq/openrouter/sambanova/nvidia/zai); otherwise auto-detect
-     * by prefix (AIza=Gemini, gsk_=Groq, sk-or=OpenRouter, nvapi=NVIDIA).
+     * by prefix (AIza/AQ.=Gemini, gsk_=Groq, sk-or=OpenRouter, nvapi=NVIDIA).
      * Returns imported count per provider. Keys never logged/shown.
      */
     fun importKeysBulk(text: String): Map<String, Int> {
-        val added = HashMap<String, MutableList<String>>()
-        for (raw in text.split("\n", ",", ";")) {
-            var line = raw.trim().trim('"', '\'')
-            if (line.length < 12) continue
-            var provider: String? = null
-            val colon = line.indexOf(':')
-            if (colon in 2..12) {
-                val tag = line.substring(0, colon).lowercase().replace("-", "").replace("_", "")
-                provider = when (tag) {
-                    "gemini", "google" -> "gemini"
-                    "groq" -> "groq"
-                    "openrouter", "or" -> "openrouter"
-                    "sambanova", "samba" -> "sambanova"
-                    "nvidia", "nim" -> "nvidia"
-                    "zai", "glm", "zhipu" -> "zai"
-                    else -> null
-                }
-                if (provider != null) line = line.substring(colon + 1).trim()
-            }
-            if (provider == null) provider = when {
-                GeminiKeyResolver.isGeminiKey(line) -> "gemini"
-                line.startsWith("gsk_") -> "groq"
-                line.startsWith("sk-or") -> "openrouter"
-                line.startsWith("nvapi-") -> "nvidia"
-                else -> null
-            }
-            if (provider == null || line.length < 12) continue
-            added.getOrPut(provider) { ArrayList() }.add(line)
-        }
+        val parsed = BulkKeyParser.parse(text)
         val counts = HashMap<String, Int>()
-        for ((provider, keys) in added) {
+        for ((provider, keys) in parsed.byProvider) {
+            if (keys.isEmpty()) continue
             val merged = (keyPool(provider) + keys).distinct()
             saveEncrypted("pool_${provider}Enc", merged.joinToString("\n"))
-            counts[provider] = keys.distinct().size
+            counts[provider] = keys.size
         }
         return counts
     }

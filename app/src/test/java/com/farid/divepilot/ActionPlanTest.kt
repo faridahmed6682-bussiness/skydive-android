@@ -715,6 +715,30 @@ class GeminiKeyResolverTest {
         assertFalse(LiveProtocol.isKeyRotatableClose(404, "model not found"))
         assertFalse(LiveProtocol.isKeyRotatableClose(1007, "invalid setup"))
     }
+
+    @Test fun parsesMixedBulkKeysWithDuplicatesAndUnknownLines() {
+        val raw = """
+            AIzaSyGeminiOne123456
+            AQ.Ab8RN6GeminiTwo12345
+            AIzaSyGeminiOne123456
+            gsk_groqKeyOne123456
+            sk-or-v1-openRouterKey12345
+            nvapi-nvidiaKey123456
+            sambanova:sambaKey1234567
+            badline
+            tiny
+        """.trimIndent()
+
+        val result = BulkKeyParser.parse(raw)
+        assertEquals(6, result.totalValid)
+        assertEquals(2, result.byProvider["gemini"]?.size)
+        assertEquals(1, result.byProvider["groq"]?.size)
+        assertEquals(1, result.byProvider["openrouter"]?.size)
+        assertEquals(1, result.byProvider["nvidia"]?.size)
+        assertEquals(1, result.byProvider["sambanova"]?.size)
+        assertEquals(1, result.duplicateCount)
+        assertEquals(2, result.unrecognizedCount)
+    }
 }
 
 

@@ -22,7 +22,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CenterFocusStrong
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
@@ -31,7 +30,6 @@ import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -42,6 +40,7 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -79,7 +78,6 @@ fun ModelsTab(
 ) {
     var presetExpanded by remember { mutableStateOf(false) }
     var keysExpanded by remember { mutableStateOf(false) }
-    var bulkExpanded by remember { mutableStateOf(false) }
     var omniExpanded by remember { mutableStateOf(false) }
     var groundingExpanded by remember { mutableStateOf(false) }
 
@@ -91,7 +89,6 @@ fun ModelsTab(
     var groundingUrl by remember(state.groundingBaseUrl) { mutableStateOf(state.groundingBaseUrl) }
     var groundingModel by remember(state.groundingModel) { mutableStateOf(state.groundingModel) }
     var groundingKey by remember { mutableStateOf("") }
-    var heroGeminiKey by remember { mutableStateOf("") }
     var mainKey by remember { mutableStateOf("") }
     var groqKey by remember { mutableStateOf("") }
     var openRouterKey by remember { mutableStateOf("") }
@@ -116,9 +113,9 @@ fun ModelsTab(
     ) {
         // Header
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("মডেল ও API Keys", style = MaterialTheme.typography.headlineSmall)
+            Text("API Keys ও মডেল", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "একটি Gemini key দিলেই Vision ও Gemini Live দুটোই স্বয়ংক্রিয়ভাবে চালু হয়",
+                "একটি জায়গা থেকেই প্রভাইডার বেছে ১টি বা অনেক key সেভ করুন",
                 style = MaterialTheme.typography.bodySmall,
                 color = PilotMuted
             )
@@ -131,101 +128,20 @@ fun ModelsTab(
             poolTotal = poolTotal
         )
 
-        // Hero Card: Single Gemini Key for Vision + Gemini Live
-        GeminiHeroKeyCard(
-            geminiReady = state.hasGeminiKey,
-            liveModel = state.liveModel,
-            geminiKeyInput = heroGeminiKey,
-            onGeminiKeyChange = { heroGeminiKey = it },
-            onSaveGemini = {
-                val gUrl = if (baseUrl.contains("generativelanguage.googleapis.com", true)) baseUrl
-                else Presets.all[0].baseUrl
-                val gModel = if (baseUrl.contains("generativelanguage.googleapis.com", true)) model
-                else Presets.all[0].model
-                actions.onSaveModels(gUrl, gModel, "", heroGeminiKey.trim(), "", "", liveModel)
-                heroGeminiKey = ""
-            },
-            onTestGemini = {
-                val gUrl = if (baseUrl.contains("generativelanguage.googleapis.com", true)) baseUrl
-                else Presets.all[0].baseUrl
-                val gModel = if (baseUrl.contains("generativelanguage.googleapis.com", true)) model
-                else Presets.all[0].model
-                actions.onTestSelectedModel(gUrl, gModel, heroGeminiKey.trim())
-                heroGeminiKey = ""
-            },
+        // Unified 3-Provider Key Upload Card (1 key OR bulk keys)
+        BulkKeyPoolCard(
+            poolCounts = state.poolCounts,
+            laneCount = state.lanes.size,
+            testingLanes = state.testingLanes,
+            bulkText = bulkText,
+            onBulkTextChange = { bulkText = it },
+            onImportBulkKeys = actions.onImportBulkKeys,
+            onClearKeyPools = actions.onClearKeyPools,
+            onTestAllLanes = actions.onTestAllLanes,
             fieldColors = fieldColors
         )
 
-        val groqPresets = remember {
-            Presets.all.mapIndexedNotNull { idx, p ->
-                if (p.baseUrl.contains("api.groq.com")) {
-                    p.name.substringAfter("• ").substringBefore(" (") to idx
-                } else null
-            }
-        }
-        val openRouterPresets = remember {
-            Presets.all.mapIndexedNotNull { idx, p ->
-                if (p.baseUrl.contains("openrouter.ai")) {
-                    p.name.substringAfter("• ").substringBefore(" (") to idx
-                } else null
-            }
-        }
-
-        SectionLabel("Groq Cloud ও OpenRouter", accent = PilotCyan)
-
-        CloudProviderQuickCard(
-            providerTitle = "Groq Cloud (LPU Vision)",
-            subtitle = "Qwen 3.8 27B ও Llama 4 Maverick/Scout — অতি দ্রুত",
-            keySaved = state.hasGroqKey,
-            keyHint = "Groq API Key (gsk_…)",
-            models = groqPresets,
-            selectedPresetIdx = safeIdx,
-            keyInput = groqKey,
-            onKeyChange = { groqKey = it },
-            onSelectModel = { idx -> actions.onSelectPreset(idx) },
-            onSaveKey = {
-                actions.onSaveModels(baseUrl, model, "", "", groqKey.trim(), "", liveModel)
-                groqKey = ""
-            },
-            onTestModel = {
-                val targetIdx = if (groqPresets.any { it.second == safeIdx }) safeIdx
-                else groqPresets.firstOrNull()?.second ?: safeIdx
-                val preset = Presets.all[targetIdx]
-                actions.onTestSelectedModel(preset.baseUrl, preset.model, groqKey.trim())
-                groqKey = ""
-            },
-            accent = PilotCyan,
-            fieldColors = fieldColors,
-            tagPrefix = "groq"
-        )
-
-        CloudProviderQuickCard(
-            providerTitle = "OpenRouter (Free Router & Gemma 4)",
-            subtitle = "openrouter/free, Gemma 4 31B/26B ও Nemotron VL",
-            keySaved = state.hasOpenRouterKey,
-            keyHint = "OpenRouter Key (sk-or-…)",
-            models = openRouterPresets,
-            selectedPresetIdx = safeIdx,
-            keyInput = openRouterKey,
-            onKeyChange = { openRouterKey = it },
-            onSelectModel = { idx -> actions.onSelectPreset(idx) },
-            onSaveKey = {
-                actions.onSaveModels(baseUrl, model, "", "", "", openRouterKey.trim(), liveModel)
-                openRouterKey = ""
-            },
-            onTestModel = {
-                val targetIdx = if (openRouterPresets.any { it.second == safeIdx }) safeIdx
-                else openRouterPresets.firstOrNull()?.second ?: safeIdx
-                val preset = Presets.all[targetIdx]
-                actions.onTestSelectedModel(preset.baseUrl, preset.model, openRouterKey.trim())
-                openRouterKey = ""
-            },
-            accent = PilotEmerald,
-            fieldColors = fieldColors,
-            tagPrefix = "openrouter"
-        )
-
-        SectionLabel("প্রাইমারি মডেল ও Failover")
+        SectionLabel("অ্যাডভান্সড সেটিংস (ঐচ্ছিক)")
 
         // Preset selector card
         Card(
@@ -281,7 +197,7 @@ fun ModelsTab(
                         colors = fieldColors,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                             .fillMaxWidth()
                             .testTag("preset_dropdown")
                     )
@@ -423,109 +339,6 @@ fun ModelsTab(
                                     .height(48.dp)
                                     .testTag("test_selected_model_button")
                             ) { Text("Test") }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Expandable Bulk Key Import Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
-            border = BorderStroke(1.dp, CockpitBorder),
-            shape = RoundedCornerShape(20.dp)
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { bulkExpanded = !bulkExpanded }
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = PilotEmerald, modifier = Modifier.size(22.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Bulk Key Pool Import", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            if (state.poolCounts.isEmpty()) "একাধিক key পেস্ট করলে অটো-ফেইলওভার ও Live চালু হবে"
-                            else state.poolCounts.entries.joinToString(" • ") { "${it.key}: ${it.value}" },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (state.poolCounts.isEmpty()) PilotMuted else PilotEmerald
-                        )
-                    }
-                    Icon(
-                        imageVector = if (bulkExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = if (bulkExpanded) "সংকুচিত করুন" else "বিস্তারিত দেখুন",
-                        tint = PilotMuted
-                    )
-                }
-                AnimatedVisibility(visible = bulkExpanded) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            "প্রতি লাইনে একটি key: AIza বা AQ.=Gemini (Live-সহ), gsk_=Groq Cloud, sk-or=OpenRouter, nvapi-=NVIDIA অথবা sambanova:KEY / zai:KEY",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PilotMuted
-                        )
-                        if (state.poolCounts.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                state.poolCounts.forEach { (provider, count) ->
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = CockpitSurfaceHigh,
-                                        border = BorderStroke(1.dp, PilotEmerald.copy(alpha = 0.35f))
-                                    ) {
-                                        Text(
-                                            text = "$provider ($count)",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = PilotEmerald,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        OutlinedTextField(
-                            value = bulkText,
-                            onValueChange = { bulkText = it },
-                            placeholder = { Text("এখানে keys paste করুন…") },
-                            minLines = 3,
-                            maxLines = 6,
-                            colors = fieldColors,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("bulk_keys_input")
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    actions.onImportBulkKeys(bulkText)
-                                    bulkText = ""
-                                },
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("bulk_import_button")
-                            ) { Text("Import করুন") }
-                            OutlinedButton(
-                                onClick = actions.onClearKeyPools,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("clear_pool_button")
-                            ) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Pool মুছুন", modifier = Modifier.size(18.dp))
-                            }
                         }
                     }
                 }
@@ -874,6 +687,14 @@ fun ModelsTab(
                         }
                     }
                 }
+            }
+            if (state.lanes.size > 15) {
+                Text(
+                    text = "…এবং আরও ${state.lanes.size - 15}টি lane ব্যাকগ্রাউন্ডে অটো-ফেইলওভারের জন্য সক্রিয়",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                )
             }
         }
 
