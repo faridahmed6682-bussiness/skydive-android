@@ -337,6 +337,29 @@ class AgentIntelligenceTest {
         assertEquals(ReflectionVerdict.PROGRESSED, progressed.verdict)
     }
 
+    @Test fun loopGuardAllowsProgressingRepeatsAndStopsStuckLoops() {
+        val guard = ActionLoopGuard()
+        val tapSame = AgentAction("tap", 500, 420, reason = "Next item")
+        // 10 consecutive taps at the same slot where screen keeps changing must NEVER abort.
+        repeat(10) {
+            assertEquals(LoopVerdict.OK, guard.evaluate(tapSame, "list_sig", lastStepNoChange = false))
+            guard.onStepResult(noChange = false)
+        }
+        assertFalse(guard.isStuck)
+
+        // Repeated taps with NO screen change must warn at stuck=2 and stop at stuck=4.
+        assertEquals(LoopVerdict.OK, guard.evaluate(tapSame, "stuck_sig", lastStepNoChange = false))
+        guard.onStepResult(noChange = true)
+        assertEquals(LoopVerdict.OK, guard.evaluate(tapSame, "stuck_sig", lastStepNoChange = true))
+        guard.onStepResult(noChange = true)
+        assertEquals(LoopVerdict.WARN_SWITCH_STRATEGY, guard.evaluate(tapSame, "stuck_sig", lastStepNoChange = true))
+        assertTrue(guard.isStuck)
+        guard.onStepResult(noChange = true)
+        assertEquals(LoopVerdict.OK, guard.evaluate(tapSame, "stuck_sig", lastStepNoChange = true))
+        guard.onStepResult(noChange = true)
+        assertEquals(LoopVerdict.STOP_STUCK, guard.evaluate(tapSame, "stuck_sig", lastStepNoChange = true))
+    }
+
     @Test fun hierarchicalPlannerSplitsMultiStepGoals() {
         val plan = HierarchicalPlanner.decompose("YouTube খুলে cricket search করে প্রথম ভিডিও চালাও")
         assertTrue(plan.isMultiStep)

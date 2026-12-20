@@ -187,8 +187,7 @@ class AgentEngine(
             }
             onStepUpdate(resumeStep, maxSteps, goal, plan.activeSubgoal?.take(28) ?: "ভাবছি…")
             val endStep = resumeStep - 1 + maxSteps
-            var lastSignature = ""
-            var repeatCount = 0
+            val loopGuard = ActionLoopGuard()
             var forceScreenshot = false
             var lastNoChange = false
             for (step in resumeStep..endStep) {
@@ -208,7 +207,7 @@ class AgentEngine(
                 val elementsText = screenElems.joinToString("\n") { it.toPromptLine() }
                 val richTree = isRichTextTree(elementsText)
                 val screenSig = TrainingContext.signature(screenElems)
-                val useTextOnly = !forceScreenshot && repeatCount < 2 && richTree
+                val useTextOnly = !forceScreenshot && !loopGuard.isStuck && richTree
                 forceScreenshot = false
 
                 var w: Int
@@ -267,7 +266,7 @@ class AgentEngine(
                         }
                         if (extraElems.isNotEmpty()) combinedElems = screenElems + extraElems
                     }
-                    val maxDetailShot = !settings.tokenSaverEnabled || repeatCount >= 2 || lastNoChange
+                    val maxDetailShot = !settings.tokenSaverEnabled || loopGuard.isStuck || lastNoChange
                     b64 = ModelClient.screenshotBase64(
                         bitmap,
                         if (blackFrame) emptyList() else combinedElems,
@@ -297,7 +296,7 @@ class AgentEngine(
                     history to 0L
                 }
                 if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
-                val skillBlock = AppSkillRegistry.promptFor(beforePkg, isStuck = repeatCount >= 2 || lastNoChange)
+                val skillBlock = AppSkillRegistry.promptFor(beforePkg, isStuck = loopGuard.isStuck || lastNoChange)
                 var usedLane = ""
                 var usedMs = 0L
                 val rawAction = try {
@@ -365,17 +364,17 @@ class AgentEngine(
                         continue
                     }
                 }
-                val signature = "${action.action}:${action.x},${action.y}:${action.text}"
-                repeatCount = if (signature == lastSignature) repeatCount + 1 else 1
-                lastSignature = signature
-                if (repeatCount == 2 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
-                    history.add("LOOP: same action repeated and screen did not change. " +
-                        "Choose a DIFFERENT element from the list, or scroll, or back. Do not tap same coordinates.")
-                    forceScreenshot = true
-                    log("🔁 একই tap বারবার — SoM screenshot সহ অন্য জায়গা/element চেষ্টা করবে")
-                }
-                if (repeatCount >= 4 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
-                    fail("একই ধাপ বারবার হচ্ছে — থামলাম, নিজে দেখুন"); return
+                when (loopGuard.evaluate(action, screenSig, lastNoChange)) {
+                    LoopVerdict.WARN_SWITCH_STRATEGY -> {
+                        history.add("LOOP: same action repeated and screen did not change. " +
+                            "Choose a DIFFERENT element from the list, or scroll, or back. Do not tap same coordinates.")
+                        forceScreenshot = true
+                        log("🔁 একই tap-এ স্ক্রিন বদলায়নি — SoM screenshot সহ অন্য element/scroll চেষ্টা করবে")
+                    }
+                    LoopVerdict.STOP_STUCK -> {
+                        fail("একই ধাপে স্ক্রিন বদলাচ্ছে না — থামলাম, নিজে দেখুন"); return
+                    }
+                    LoopVerdict.OK -> {}
                 }
                 val idTag = if (action.targetId.isNotBlank()) " [${action.targetId}]" else ""
                 log("ধাপ $step: ${describe(action)}$idTag$timingTag")
@@ -542,6 +541,7 @@ class AgentEngine(
                 val afterElems = a11y.screenElements()
                 val reflection = ActionReflector.reflect(action, beforePkg, afterPkg, screenElems, afterElems, ok)
                 lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
+                loopGuard.onStepResult(lastNoChange)
                 if (plan.isMultiStep && (reflection.verdict == ReflectionVerdict.APP_SWITCHED ||
                         (reflection.verdict == ReflectionVerdict.PROGRESSED && action.action in setOf("tap", "enter")))
                 ) {

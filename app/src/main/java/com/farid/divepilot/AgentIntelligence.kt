@@ -261,3 +261,74 @@ object AppSkillRegistry {
         }
     }
 }
+
+enum class LoopVerdict {
+    OK,
+    WARN_SWITCH_STRATEGY,
+    STOP_STUCK
+}
+
+/**
+ * Distinguishes real stuck loops (same action repeated with NO screen change)
+ * from legitimate repetitive tasks (e.g. tapping Next, checking off list items,
+ * or acting on a scrolling feed where the next item moves into the same slot).
+ */
+class ActionLoopGuard(
+    private val warnAfterStuck: Int = 2,
+    private val stopAfterStuck: Int = 4,
+    private val blindSameScreenCap: Int = 10
+) {
+    private var lastSignature = ""
+    private var lastScreenSig = ""
+    private var stuckCount = 0
+    private var blindSameScreenStreak = 0
+
+    val isStuck: Boolean get() = stuckCount >= warnAfterStuck
+
+    fun evaluate(
+        action: AgentAction,
+        screenSig: String,
+        lastStepNoChange: Boolean
+    ): LoopVerdict {
+        if (action.action in setOf("wait", "scroll_down", "scroll_up")) {
+            stuckCount = 0
+            blindSameScreenStreak = 0
+            lastSignature = "${action.action}:${action.x},${action.y}:${action.text}"
+            lastScreenSig = screenSig
+            return LoopVerdict.OK
+        }
+        val sig = "${action.action}:${action.x},${action.y}:${action.text}"
+        val sameAction = sig == lastSignature
+        val sameScreen = screenSig.isNotBlank() && screenSig == lastScreenSig
+
+        if (sameAction && lastStepNoChange) {
+            stuckCount++
+        } else if (!lastStepNoChange) {
+            stuckCount = 0
+        }
+
+        if (sameAction && sameScreen) {
+            blindSameScreenStreak++
+        } else {
+            blindSameScreenStreak = 0
+        }
+
+        lastSignature = sig
+        lastScreenSig = screenSig
+
+        return when {
+            stuckCount >= stopAfterStuck -> LoopVerdict.STOP_STUCK
+            blindSameScreenStreak >= blindSameScreenCap -> LoopVerdict.STOP_STUCK
+            stuckCount == warnAfterStuck -> LoopVerdict.WARN_SWITCH_STRATEGY
+            else -> LoopVerdict.OK
+        }
+    }
+
+    fun onStepResult(noChange: Boolean) {
+        if (!noChange) {
+            stuckCount = 0
+            blindSameScreenStreak = 0
+        }
+    }
+}
+
