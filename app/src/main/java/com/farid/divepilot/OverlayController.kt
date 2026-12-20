@@ -114,6 +114,10 @@ class OverlayController(private val context: Context) {
         try { wm.addView(tv, p); bubble = tv } catch (e: Exception) {}
     }
 
+    fun setBubbleVisible(visible: Boolean) {
+        main.post { bubble?.visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE }
+    }
+
     fun hideBubble() {
         bubble?.let { try { wm.removeView(it) } catch (e: Exception) {} }
         bubble = null

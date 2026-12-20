@@ -137,6 +137,8 @@ class CaptureService : Service() {
             }
             Thread.sleep(120)
         }
+        // Reject stale frames (>3s): acting on an old screen is worse than retrying.
+        if (System.currentTimeMillis() - lastFrameAtMs > 3000) return null
         return lastBitmap?.copy(Bitmap.Config.ARGB_8888, false)
     }
 
@@ -145,6 +147,7 @@ class CaptureService : Service() {
         try { imageReader?.close() } catch (e: Exception) {}
         try { projection?.stop() } catch (e: Exception) {}
         virtualDisplay = null; imageReader = null; projection = null
+        lastBitmap?.recycle(); lastBitmap = null; lastFrameAtMs = 0
         thread?.quitSafely(); thread = null; handler = null
         if (instance === this) instance = null
     }

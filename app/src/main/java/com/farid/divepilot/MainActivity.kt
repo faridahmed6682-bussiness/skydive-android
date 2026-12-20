@@ -392,10 +392,14 @@ class MainActivity : Activity() {
             toast("আগে 'Screen দেখা চালু' করুন, তারপর আবার শুরু করুন")
             requestCapture(); return "Screen দেখা চালু নেই, ব্যবহারকারীকে অনুমতি দিতে বলো"
         }
-        if (overlay.canDraw()) overlay.showBubble()
-        if (!engine.start(g)) return "আগের কাজ চলছে — আগে থামাতে হবে"
-        // Move ourselves out of the way so the agent sees the target app.
+        if (!overlay.canDraw()) {
+            toast("Overlay/bubble অনুমতি দিন — অনুমতির card-এর জন্য লাগবে")
+            return "Overlay অনুমতি নেই, ব্যবহারকারীকে দিতে বলো"
+        }
+        overlay.showBubble()
+        // Background ourselves FIRST so the first screenshot is not DivePilot.
         moveTaskToBack(true)
+        if (!engine.start(g)) return "আগের কাজ চলছে — আগে থামাতে হবে"
         return "কাজ শুরু হয়েছে: $g"
     }
 

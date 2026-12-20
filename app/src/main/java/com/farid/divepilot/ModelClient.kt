@@ -21,7 +21,7 @@ object FailoverPolicy {
         0 -> 60_000L // network / unparseable reply
         else -> 5 * 60_000L
     }
-    fun shouldFailover(httpCode: Int): Boolean = httpCode != 400
+    fun shouldFailover(httpCode: Int): Boolean = true // 400 is often provider/model-specific
 }
 
 object ModelClient {
@@ -86,7 +86,7 @@ object ModelClient {
 
     private fun systemPrompt(): String = """
 You are DivePilot, an Android phone agent. You see one screenshot (with a coordinate grid feel: x and y are 0..1000, origin top-left) and a user goal in Bengali or English. Reply with ONE JSON object only, no prose, no code fence:
-{"action":"tap|long_press|type|swipe|scroll_down|scroll_up|back|home|wait|done|ask","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","sensitive":false,"confidence":0.9}
+{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","sensitive":false,"confidence":0.9}
 Rules:
 - tap/long_press: x,y = centre of the exact element to touch.
 - type: first tap the field in an earlier step; when the keyboard is open and field focused, use type with text. Include x,y of the field if visible.
@@ -98,6 +98,7 @@ Rules:
 - If a loading spinner is visible, wait.
 - Prefer the smallest safe next step. Do not repeat a tap that clearly already worked.
 - "Screen elements" lists real elements as [button @ x,y] label / [input @ x,y] label with exact 0..1000 centres. When you tap/type on a listed element, copy its x,y exactly instead of estimating from the screenshot.
+- enter: submit/search from keyboard (IME action). Use after type when a search/send key is needed; sensitive sends still gate.
 - If the needed app is not on screen, tap its icon if listed/visible; otherwise scroll or use back/home to find it. Never say done unless the goal is visibly achieved.
 """.trimIndent()
 

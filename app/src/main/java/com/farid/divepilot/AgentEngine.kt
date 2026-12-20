@@ -69,17 +69,24 @@ class AgentEngine(
                 }
                 // Let animations settle, and keep our own status pill out of the shot briefly.
                 overlay.hideStatus(); overlay.hideMarker(); overlay.hidePointer()
-                Thread.sleep(450)
+                overlay.setBubbleVisible(false)
+                Thread.sleep(if (step == 1) 1200 else 450)
                 if (stopRequested) return
-                val bitmap = capture.captureBitmap()
-                if (bitmap == null) { fail("Screenshot পাওয়া যায়নি — আবার চেষ্টা করুন"); return }
+                var bitmap = capture.captureBitmap()
+                if (bitmap == null) { Thread.sleep(800); bitmap = capture.captureBitmap() }
+                overlay.setBubbleVisible(true)
+                if (bitmap == null) {
+                    fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
+                    return
+                }
                 val w = capture.screenW; val h = capture.screenH
                 val b64 = ModelClient.screenshotBase64(bitmap)
                 bitmap.recycle()
                 overlay.showStatus("🪂 ধাপ $step/$maxSteps — দেখছি…")
                 val action = try {
                     ModelClient.nextActionWithFailover(
-                        settings.lanes(), goal, history, a11y.screenText(), b64,
+                        settings.lanes(), goal, history,
+                        "Current app package: ${PilotAccessibilityService.currentPackage}\n" + a11y.screenText(), b64,
                         log = { log(it) }, isStopped = { stopRequested }
                     )
                 } catch (e: ModelException) {
@@ -181,6 +188,7 @@ class AgentEngine(
             }
             fail("ধাপের limit শেষ — কাজ অসম্পূর্ণ থাকতে পারে")
         } finally {
+            overlay.setBubbleVisible(true)
             running.set(false)
             overlay.hideMarker()
             overlay.hidePointer()
@@ -257,6 +265,7 @@ class AgentEngine(
             "scroll_up" -> awaitGesture { done ->
                 a11y.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.72f, done)
             }
+            "enter" -> a11y.enter()
             "back" -> a11y.back()
             "home" -> a11y.home()
             "recents" -> a11y.recents()

@@ -111,6 +111,6 @@ class LiveAndFailoverTest {
         assertTrue(FailoverPolicy.cooldownMs(429) > FailoverPolicy.cooldownMs(500))
         assertTrue(FailoverPolicy.shouldFailover(429))
         assertTrue(FailoverPolicy.shouldFailover(401))
-        assertFalse(FailoverPolicy.shouldFailover(400))
+        assertTrue(FailoverPolicy.shouldFailover(400))
     }
 }

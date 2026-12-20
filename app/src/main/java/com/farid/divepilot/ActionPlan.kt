@@ -15,7 +15,7 @@ data class AgentAction(
 
 object ActionParser {
     private val known = setOf(
-        "tap", "long_press", "type", "swipe", "scroll_down", "scroll_up",
+        "tap", "long_press", "type", "enter", "swipe", "scroll_down", "scroll_up",
         "back", "home", "recents", "wait", "done", "ask"
     )
 
@@ -25,7 +25,13 @@ object ActionParser {
         val end = raw.lastIndexOf('}')
         if (start < 0 || end <= start) return null
         val json = raw.substring(start, end + 1)
-        val action = stringField(json, "action")?.lowercase()?.trim() ?: return null
+        var action = stringField(json, "action")?.lowercase()?.trim() ?: return null
+        action = when (action) {
+            "click", "press", "touch" -> "tap"
+            "input", "write" -> "type"
+            "enter", "submit_search" -> "enter"
+            else -> action
+        }
         if (action !in known) return null
         return AgentAction(
             action = action,
@@ -74,8 +80,11 @@ object ActionParser {
         return sb.toString()
     }
 
-    fun intField(json: String, name: String): Int? =
-        numberField(json, name)?.toDoubleOrNull()?.toInt()
+    fun intField(json: String, name: String): Int? {
+        val v = numberField(json, name)?.toDoubleOrNull() ?: return null
+        // Models sometimes return 0..1 fractions instead of 0..1000.
+        return if (v > 0.0 && v <= 1.0) (v * 1000).toInt() else v.toInt()
+    }
 
     fun doubleField(json: String, name: String): Double? =
         numberField(json, name)?.toDoubleOrNull()
@@ -116,7 +125,7 @@ object ActionParser {
 object SafetyGate {
     private val sensitiveWords = listOf(
         "pay", "payment", "buy", "purchase", "checkout", "order", "send", "submit",
-        "confirm", "yes", "allow", "continue", "ok", "transfer", "delete", "remove",
+        "confirm", "allow", "transfer", "delete", "remove",
         "password", "otp", "pin", "login", "sign in", "log in", "install", "uninstall",
         "grant", "post", "publish", "bkash", "nagad", "rocket", "bank", "card",
         "withdraw", "recharge", "code", "verification", "verify",
@@ -137,7 +146,7 @@ object SafetyGate {
 
     fun needsApproval(action: AgentAction, goal: String, targetText: String = ""): Boolean {
         if (action.sensitive) return true
-        val hay = (action.reason + " " + action.text + " " + goal + " " + targetText).lowercase()
+        val hay = (action.reason + " " + action.text + " " + targetText).lowercase()
         if (action.action == "type") {
             return secretWords.any { containsWord(hay, it) }
         }
