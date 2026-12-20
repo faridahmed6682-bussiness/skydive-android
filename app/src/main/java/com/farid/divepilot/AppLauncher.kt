@@ -33,7 +33,10 @@ object AppLauncher {
     /** Returns launched app label, or null. Only when goal asks to open/go to an app. */
     fun tryLaunch(context: Context, goal: String): String? {
         val g = goal.lowercase()
-        if (openWords.none { it in g }) return null
+        // Mentioning a known app is enough ("Facebook-এ পোস্ট দেখো") — launch by
+        // package intent instead of hunting icons/tapping wrong coordinates.
+        val mentioned = aliases.any { (names, _) -> names.any { it in g } }
+        if (!mentioned && openWords.none { it in g }) return null
         val pm = context.packageManager
         for ((names, pkg) in aliases) {
             if (names.none { it in g }) continue

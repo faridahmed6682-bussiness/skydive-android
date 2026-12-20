@@ -50,8 +50,9 @@ class AgentEngine(
             log("🎯 কাজ: $goal")
             AppLauncher.tryLaunch(context, goal)?.let { app ->
                 log("📱 $app খুললাম")
-                history.add("opened app $app directly")
-                Thread.sleep(1800)
+                history.add("opened app $app directly by package intent")
+                Thread.sleep(2200)
+                log("📱 এখন screen: ${PilotAccessibilityService.currentPackage}")
             }
             overlay.showStatus("🪂 ভাবছি…")
             val maxSteps = settings.maxSteps
@@ -79,15 +80,23 @@ class AgentEngine(
                     fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
                     return
                 }
-                val w = capture.screenW; val h = capture.screenH
+                // Coordinate scaling must match the actual captured frame.
+                val w = bitmap.width; val h = bitmap.height
+                val blackFrame = isNearBlack(bitmap)
                 val b64 = ModelClient.screenshotBase64(bitmap)
                 bitmap.recycle()
+                val elements = a11y.screenText()
+                if (blackFrame && elements.isBlank()) {
+                    fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
+                    return
+                }
                 overlay.showStatus("🪂 ধাপ $step/$maxSteps — দেখছি…")
                 val action = try {
                     ModelClient.nextActionWithFailover(
                         settings.lanes(), goal, history,
                         "Current app package: ${PilotAccessibilityService.currentPackage}\n" +
-                            learnedText() + a11y.screenText(), b64,
+                            (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact centres; do not guess coordinates.\n" else "") +
+                            learnedText() + elements, b64,
                         log = { log(it) }, isStopped = { stopRequested }
                     )
                 } catch (e: ModelException) {
@@ -99,7 +108,12 @@ class AgentEngine(
                 val signature = "${action.action}:${action.x},${action.y}:${action.text}"
                 repeatCount = if (signature == lastSignature) repeatCount + 1 else 1
                 lastSignature = signature
-                if (repeatCount >= 3 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
+                if (repeatCount == 2 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
+                    history.add("LOOP: same action repeated and screen did not change. " +
+                        "Choose a DIFFERENT element from the list, or scroll, or back. Do not tap same coordinates.")
+                    log("🔁 একই tap বারবার — অন্য জায়গা/element চেষ্টা করবে")
+                }
+                if (repeatCount >= 4 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
                     fail("একই ধাপ বারবার হচ্ছে — থামলাম, নিজে দেখুন"); return
                 }
                 log("ধাপ $step: ${describe(action)}")
@@ -194,6 +208,27 @@ class AgentEngine(
             overlay.hideMarker()
             overlay.hidePointer()
         }
+    }
+
+    private fun isNearBlack(bitmap: android.graphics.Bitmap): Boolean {
+        return try {
+            var dark = 0; var total = 0
+            val stepX = (bitmap.width / 16).coerceAtLeast(1)
+            val stepY = (bitmap.height / 16).coerceAtLeast(1)
+            var y = stepY / 2
+            while (y < bitmap.height) {
+                var x = stepX / 2
+                while (x < bitmap.width) {
+                    val px = bitmap.getPixel(x, y)
+                    val lum = (android.graphics.Color.red(px) + android.graphics.Color.green(px) +
+                        android.graphics.Color.blue(px)) / 3
+                    if (lum < 12) dark++
+                    total++; x += stepX
+                }
+                y += stepY
+            }
+            total > 0 && dark * 100 / total >= 92
+        } catch (_: Exception) { false }
     }
 
     private val trainingStore by lazy { TrainingStore(context) }
