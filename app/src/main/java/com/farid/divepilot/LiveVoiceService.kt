@@ -28,6 +28,12 @@ class LiveVoiceService : Service() {
             .setContentText("কথা শুনছে — বন্ধ করতে app থেকে Live বন্ধ করুন")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
+            .setContentIntent(android.app.PendingIntent.getActivity(
+                this, 98,
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            ))
             .addAction(android.R.drawable.ic_media_pause, "🛑 STOP",
                 android.app.PendingIntent.getBroadcast(
                     this, 99,
@@ -35,10 +41,16 @@ class LiveVoiceService : Service() {
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
                 ))
             .build()
-        if (Build.VERSION.SDK_INT >= 30) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (_: Exception) {
+            // Mic permission revoked / background-start refused: do not
+            // crash the process; AgentService still holds the session.
+            stopSelf()
         }
         return START_NOT_STICKY
     }

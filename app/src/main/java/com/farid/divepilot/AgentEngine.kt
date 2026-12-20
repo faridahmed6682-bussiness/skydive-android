@@ -46,8 +46,7 @@ class AgentEngine(
 
     fun stop(clearCheckpoint: Boolean = true) {
         if (stopRequested && !running.get()) {
-            if (clearCheckpoint) checkpoints.clear()
-            return // idle STOP: no-op, no spam
+            return // idle STOP: no-op; keep resumable checkpoint
         }
         stopRequested = true
         outcome = if (clearCheckpoint) "stopped" else "paused"

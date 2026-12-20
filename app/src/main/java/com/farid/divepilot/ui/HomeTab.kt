@@ -164,6 +164,38 @@ fun HomeTab(
             }
         )
 
+        // Background / long-running status banner
+        AnimatedVisibility(visible = state.liveActive || state.running) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CockpitSurfaceHigh),
+                border = BorderStroke(1.dp, PilotEmerald.copy(alpha = 0.5f)),
+                shape = MaterialTheme.shapes.medium
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = if (state.liveActive) "🎙️ Background voice চালু" else "🪂 Background-এ কাজ চলছে",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = PilotEmerald
+                    )
+                    Text(
+                        text = "অন্য app-এ গেলেও / এই screen বন্ধ করলেও চলবে। থামাতে notification-এর STOP চাপুন বা বলুন \"থামো\"।" +
+                            if (!state.batteryExempt) " দীর্ঘ সময় চলতে Setup থেকে Battery Unrestricted করুন, নাহলে Samsung বন্ধ করে দিতে পারে।" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PilotMuted
+                    )
+                    if (!state.batteryExempt) {
+                        OutlinedButton(
+                            onClick = onGoSetup,
+                            modifier = Modifier.height(48.dp).testTag("home_battery_setup_button")
+                        ) { Text("Battery সেটআপে যান") }
+                    }
+                }
+            }
+        }
+
         // Active Task Progress Card
         AnimatedVisibility(visible = state.running) {
             Card(

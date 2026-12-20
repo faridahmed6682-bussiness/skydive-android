@@ -82,8 +82,8 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        AgentService.onStopAll = { engine.stop(); live?.stop() }
-        overlay.onStop = { engine.stop(); live?.stop() }
+        AgentService.onStopAll = { stopAll() }
+        overlay.onStop = { stopAll() }
         overlay.onBubbleTap = {
             runOnUiThread {
                 if (engine.isRunning()) engine.stop()
@@ -202,29 +202,35 @@ class MainActivity : ComponentActivity() {
     private val stopReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(c: android.content.Context?, i: Intent?) {
             if (AgentService.instance != null) return
-            engine.stop(); live?.stop()
+            stopAll()
         }
     }
 
     override fun onDestroy() {
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
-        if (isFinishing) {
+        val backgroundSession = liveActive || live?.isActive() == true ||
+            engine.isRunning() || trainingActive
+        if (isFinishing && !backgroundSession) {
             live?.stop(); LiveVoiceService.stop(this)
             engine.stop(clearCheckpoint = false)
-            if (trainingActive) setTraining(false)
             AgentService.stop(this)
             overlay.hideBubble()
             retainedLive = null; retainedEngine = null; retainedOverlay = null
+        } else if (isFinishing) {
+            // Background voice/task must survive closing the app screen:
+            // keep Live/engine/training + foreground services running;
+            // STOP stays available from the notification / voice.
+            appendLog("🪂 Background-এ চলছে — থামাতে notification-এর STOP চাপুন")
         }
         recognizer?.destroy()
-        tts?.shutdown()
+        if (!backgroundSession) tts?.shutdown()
         super.onDestroy()
     }
 
     private fun buildActions() = DivePilotActions(
         onGoalChange = { txt -> updateState { it.copy(goalText = txt) } },
         onStartGoal = { goal -> startGoal(goal) },
-        onStopAll = { engine.stop(); live?.stop(); refreshAllState() },
+        onStopAll = { stopAll() },
         onVoiceTap = { startListening() },
         onToggleLive = { toggleLive() },
         onResumeCheckpoint = {
@@ -540,6 +546,18 @@ class MainActivity : ComponentActivity() {
                 logs = logBuffer.toList()
             )
         }
+    }
+
+    /** Notification/bubble/in-app STOP: stop everything, incl. training
+     *  and screen capture, and release foreground services. */
+    private fun stopAll() {
+        engine.stop()
+        live?.stop()
+        if (trainingActive) setTraining(false)
+        CaptureService.stop(this)
+        LiveVoiceService.stop(this)
+        AgentService.stop(this)
+        refreshAllState()
     }
 
     private fun maybeStopAgentService() {

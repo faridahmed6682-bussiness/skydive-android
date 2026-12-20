@@ -74,8 +74,8 @@ data class DivePilotUiState(
     val logs: List<String> = emptyList()
 ) {
     val readinessCount: Int
-        get() = listOf(accessibilityReady, overlayReady, micReady, captureReady, batteryExempt).count { it }
-    val totalChecks: Int get() = 5
+        get() = listOf(accessibilityReady, overlayReady, micReady, captureReady, batteryExempt, hasApiKey).count { it }
+    val totalChecks: Int get() = 6
 }
 
 class DivePilotActions(

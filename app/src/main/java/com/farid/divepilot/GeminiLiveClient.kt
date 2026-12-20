@@ -185,7 +185,7 @@ class GeminiLiveClient(
         // background voice must not silently die after a few drops.
         // A session that never established (bad key/model) still fails fast.
         val wasEstablished = everEstablished
-        if (!wasEstablished && LiveProtocol.isFatalClose(code, reason)) {
+        if (LiveProtocol.isFatalClose(code, reason) || (code == 429 && reconnectAttempts >= 5)) {
             active.set(false); setupDone = false
             log("❌ ${LiveProtocol.classifyClose(code, reason)} — fallback voice (recognizer/TTS) ব্যবহার হবে")
             onState(false, "Live ব্যর্থ — fallback voice")
@@ -442,6 +442,13 @@ class GeminiLiveClient(
         if (!started) {
             log("❌ Mic রেকর্ড শুরু করা যায়নি (অন্য app ব্যবহার করছে হতে পারে)")
             stop(); return
+        }
+        if (gen != generation.get() || !active.get() || userWantsStop) {
+            // STOP raced audio init: never leave the mic recording.
+            try { rec.stop() } catch (_: Exception) {}
+            try { rec.release() } catch (_: Exception) {}
+            if (recorder === rec) recorder = null
+            return
         }
         Thread {
             val buf = ByteArray(3200) // 100ms @16kHz PCM16

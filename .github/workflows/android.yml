@@ -15,11 +15,29 @@ jobs:
         with: { distribution: temurin, java-version: "17", cache: gradle }
       - name: Unit tests
         run: ./gradlew testReleaseUnitTest --stacktrace 2>&1 | tee test.log; test ${PIPESTATUS[0]} -eq 0
+      - name: Decode pinned release keystore (if secrets are set)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Pinned release signing: ON" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Signing secrets not set - APK will use the debug key; updates may need uninstall. Add ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD secrets."
+            echo "Pinned release signing: OFF (secrets missing, debug key used)" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Build release APK
         env:
           ANDROID_VERSION_CODE: ${{ github.run_number }}
           ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace 2>&1 | tee build.log; test ${PIPESTATUS[0]} -eq 0
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
       - name: Publish release
         if: github.event_name == 'push'
         env:
