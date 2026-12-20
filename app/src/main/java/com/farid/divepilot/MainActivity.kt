@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
     @Volatile private var liveActive = false
     @Volatile private var liveFailedOnce = false
     @Volatile private var pendingCaptureAfterNotif = false
+    @Volatile private var isActivityResumed = false
     @Volatile private var lastCursorHintMs = 0L
 
     private val uiState = mutableStateOf(DivePilotUiState())
@@ -53,11 +54,12 @@ class MainActivity : ComponentActivity() {
         trainingStore = TrainingStore.get(this)
         macroStore = MacroStore.get(this)
 
-        overlay = retainedOverlay ?: OverlayController(applicationContext)
+        val appCtx = applicationContext
+        overlay = retainedOverlay ?: OverlayController(appCtx)
             .also { retainedOverlay = it }
         engine = retainedEngine ?: AgentEngine(
-            applicationContext, settings, overlay,
-            { line -> appendLog(line) }, { speak(it) }
+            appCtx, settings, overlay,
+            {}, {}
         ).also { retainedEngine = it }
 
         engine.log = { line -> appendLog(line) }
@@ -65,7 +67,7 @@ class MainActivity : ComponentActivity() {
         engine.onFinished = {
             runOnUiThread {
                 refreshAllState()
-                maybeStopAgentService()
+                maybeStopAgentServiceBackground(appCtx)
             }
         }
         engine.onStepUpdate = { step, maxSteps, detail, phase ->
@@ -82,8 +84,8 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        AgentService.onStopAll = { stopAll() }
-        overlay.onStop = { stopAll() }
+        AgentService.onStopAll = { stopAllBackground(appCtx) }
+        overlay.onStop = { stopAllBackground(appCtx) }
         overlay.onBubbleTap = {
             runOnUiThread {
                 if (engine.isRunning()) engine.stop()
@@ -130,11 +132,15 @@ class MainActivity : ComponentActivity() {
         live = liveClient
         liveClient.log = { appendLog(it) }
         liveClient.onState = { active, label ->
+            if (!active) {
+                LiveVoiceService.stop(appCtx)
+                maybeStopAgentServiceBackground(appCtx)
+            }
             runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
                 if (active) liveFailedOnce = false
                 else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
                 liveActive = active
-                if (!active) { LiveVoiceService.stop(this); maybeStopAgentService() }
                 updateState { it.copy(liveActive = active, liveStatusLabel = label) }
                 refreshAllState()
             }
@@ -194,43 +200,75 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         refreshAllState()
         if (settings.showBubble && overlay.canDraw()) overlay.showBubble()
         if (settings.showCursorBar && overlay.canDraw()) overlay.showCursorBar()
     }
 
+    override fun onPause() {
+        isActivityResumed = false
+        super.onPause()
+    }
+
     private val stopReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(c: android.content.Context?, i: Intent?) {
             if (AgentService.instance != null) return
-            stopAll()
+            stopAllBackground(applicationContext)
         }
     }
 
     override fun onDestroy() {
+        val appCtx = applicationContext
+        isActivityResumed = false
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
-        val backgroundSession = liveActive || live?.isActive() == true ||
-            engine.isRunning() || trainingActive
-        if (isFinishing && !backgroundSession) {
-            live?.stop(); LiveVoiceService.stop(this)
+
+        // Detach Activity-capturing callbacks so retained objects never leak this Activity.
+        engine.log = {}
+        engine.speak = {}
+        engine.onStepUpdate = { _, _, _, _ -> }
+        engine.onFinished = { maybeStopAgentServiceBackground(appCtx) }
+
+        live?.log = {}
+        live?.onState = { active, _ ->
+            if (!active) {
+                LiveVoiceService.stop(appCtx)
+                maybeStopAgentServiceBackground(appCtx)
+            }
+        }
+        live?.onGoal = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলে চেষ্টা করুন" }
+        live?.onStopTask = { retainedEngine?.stop() }
+        live?.onTraining = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলুন" }
+
+        overlay.onBubbleTap = null
+        overlay.onCursorLeft = null
+        overlay.onCursorRight = null
+        overlay.onCursorBackspace = null
+        overlay.onCursorEnter = null
+        overlay.onCursorBarClose = null
+
+        val sessionActive = engine.isRunning() || liveActive || live?.isActive() == true || trainingActive
+        if (isFinishing && !sessionActive) {
+            live?.stop(); LiveVoiceService.stop(appCtx)
             engine.stop(clearCheckpoint = false)
-            AgentService.stop(this)
+            AgentService.stop(appCtx)
             overlay.hideBubble()
+            AgentService.onStopAll = null
+            overlay.onStop = null
             retainedLive = null; retainedEngine = null; retainedOverlay = null
-        } else if (isFinishing) {
-            // Background voice/task must survive closing the app screen:
-            // keep Live/engine/training + foreground services running;
-            // STOP stays available from the notification / voice.
-            appendLog("🪂 Background-এ চলছে — থামাতে notification-এর STOP চাপুন")
+        } else {
+            AgentService.onStopAll = { stopAllBackground(appCtx) }
+            overlay.onStop = { stopAllBackground(appCtx) }
         }
         recognizer?.destroy()
-        if (!backgroundSession) tts?.shutdown()
+        tts?.shutdown()
         super.onDestroy()
     }
 
     private fun buildActions() = DivePilotActions(
         onGoalChange = { txt -> updateState { it.copy(goalText = txt) } },
         onStartGoal = { goal -> startGoal(goal) },
-        onStopAll = { stopAll() },
+        onStopAll = { engine.stop(); live?.stop(); refreshAllState() },
         onVoiceTap = { startListening() },
         onToggleLive = { toggleLive() },
         onResumeCheckpoint = {
@@ -548,18 +586,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Notification/bubble/in-app STOP: stop everything, incl. training
-     *  and screen capture, and release foreground services. */
-    private fun stopAll() {
-        engine.stop()
-        live?.stop()
-        if (trainingActive) setTraining(false)
-        CaptureService.stop(this)
-        LiveVoiceService.stop(this)
-        AgentService.stop(this)
-        refreshAllState()
-    }
-
     private fun maybeStopAgentService() {
         if (!liveActive && !engine.isRunning() && !trainingActive) AgentService.stop(this)
     }
@@ -705,9 +731,14 @@ class MainActivity : ComponentActivity() {
             return "Accessibility চালু নেই, ব্যবহারকারীকে চালু করতে বলো"
         }
         if (CaptureService.instance == null) {
-            toast("আগে 'Screen দেখা চালু' করুন, তারপর আবার শুরু করুন")
-            requestCapture()
-            return "Screen দেখা চালু নেই, ব্যবহারকারীকে অনুমতি দিতে বলো"
+            if (isActivityResumed && !isFinishing && !isDestroyed) {
+                toast("আগে 'Screen দেখা চালু' করুন, তারপর আবার শুরু করুন")
+                requestCapture()
+                return "Screen দেখা চালু নেই, ব্যবহারকারীকে অনুমতি দিতে বলো"
+            } else {
+                appendLog("📺 Screen অনুমতি দিতে DivePilot অ্যাপটি খুলুন")
+                return "অ্যাপটি খুলে 'Screen দেখা চালু' করতে হবে, তারপর আবার চেষ্টা করো"
+            }
         }
         if (!overlay.canDraw()) {
             toast("Overlay/bubble অনুমতি দিন — অনুমতির card-এর জন্য লাগবে")
@@ -885,5 +916,25 @@ class MainActivity : ComponentActivity() {
         @Volatile private var trainingActive: Boolean = false
         private val trainingGen = AtomicInteger(0)
         private val logBuffer = ArrayList<String>()
+
+        private fun maybeStopAgentServiceBackground(appCtx: android.content.Context) {
+            val engRunning = retainedEngine?.isRunning() == true
+            val liveRunning = retainedLive?.isActive() == true
+            if (!liveRunning && !engRunning && !trainingActive) {
+                AgentService.stop(appCtx)
+            }
+        }
+
+        private fun stopAllBackground(appCtx: android.content.Context) {
+            retainedEngine?.stop()
+            retainedLive?.stop()
+            if (trainingActive) {
+                trainingActive = false
+                trainingGen.incrementAndGet()
+                PilotAccessibilityService.trainingListener = null
+            }
+            LiveVoiceService.stop(appCtx)
+            AgentService.stop(appCtx)
+        }
     }
 }

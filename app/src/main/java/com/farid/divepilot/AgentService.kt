@@ -61,7 +61,12 @@ class AgentService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val status = intent?.getStringExtra(EXTRA_STATUS) ?: "কাজ চলছে"
-        startForegroundNotification(status)
+        try {
+            startForegroundNotification(status)
+        } catch (_: Exception) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         acquireWakeLock()
         heartbeat.removeCallbacks(heartbeatRunnable)
         heartbeat.postDelayed(heartbeatRunnable, 30 * 60 * 1000L)
@@ -109,16 +114,14 @@ class AgentService : Service() {
                 )
             )
             .build()
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(
-                    NOTIF_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                )
-            } else {
-                startForeground(NOTIF_ID, notification)
-            }
-        } catch (_: Exception) { stopSelf() }
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(
+                NOTIF_ID, notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
     }
 
     private fun notificationBuilder(): Notification.Builder =

@@ -15,18 +15,28 @@ jobs:
         with: { distribution: temurin, java-version: "17", cache: gradle }
       - name: Unit tests
         run: ./gradlew testReleaseUnitTest --stacktrace 2>&1 | tee test.log; test ${PIPESTATUS[0]} -eq 0
-      - name: Decode pinned release keystore (if secrets are set)
+      - name: Prepare release keystore
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
-            echo "Pinned release signing: ON" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::warning::Signing secrets not set - APK will use the debug key; updates may need uninstall. Add ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD secrets."
-            echo "Pinned release signing: OFF (secrets missing, debug key used)" >> "$GITHUB_STEP_SUMMARY"
+          missing=""
+          [ -z "$KEYSTORE_BASE64" ] && missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -z "$KEYSTORE_PASSWORD" ] && missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -z "$KEY_ALIAS" ] && missing="$missing ANDROID_KEY_ALIAS"
+          [ -z "$KEY_PASSWORD" ] && missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing GitHub Secrets required for consistent release signing:$missing"
+            echo "Missing secrets:$missing" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
+          KS_PATH="${RUNNER_TEMP}/release.keystore"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
+          test -s "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
       - name: Build release APK
         env:
           ANDROID_VERSION_CODE: ${{ github.run_number }}
@@ -37,7 +47,7 @@ jobs:
         run: ./gradlew assembleRelease --stacktrace 2>&1 | tee build.log; test ${PIPESTATUS[0]} -eq 0
       - name: Remove temporary keystore
         if: always()
-        run: rm -f "$RUNNER_TEMP/release.keystore"
+        run: rm -f "${RUNNER_TEMP}/release.keystore"
       - name: Publish release
         if: github.event_name == 'push'
         env:

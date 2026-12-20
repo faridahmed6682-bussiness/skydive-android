@@ -44,7 +44,11 @@ class CaptureService : Service() {
         val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
             intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
         else @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
-        startForegroundNotification()
+        try {
+            startForegroundNotification()
+        } catch (_: Exception) {
+            stopCapture(); stopSelf(); return START_NOT_STICKY
+        }
         if (resultCode == Activity.RESULT_OK && data != null) {
             try {
                 startProjection(resultCode, data)
@@ -78,13 +82,11 @@ class CaptureService : Service() {
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
                 ))
             .build()
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-            } else {
-                startForeground(NOTIF_ID, notif)
-            }
-        } catch (_: Exception) { stopSelf() }
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
@@ -104,22 +106,30 @@ class CaptureService : Service() {
             screenW = metrics.widthPixels.coerceAtLeast(1)
             screenH = metrics.heightPixels.coerceAtLeast(1)
         }
-        thread = HandlerThread("divepilot-capture").apply { start() }
-        handler = Handler(thread!!.looper)
-        imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
+        val ht = HandlerThread("divepilot-capture").apply { start() }
+        val h = Handler(ht.looper)
+        val ir = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
+        synchronized(bitmapLock) {
+            thread = ht
+            handler = h
+            imageReader = ir
+        }
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 stopCapture()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
-        }, handler)
-        virtualDisplay = proj.createVirtualDisplay(
+        }, h)
+        val vd = proj.createVirtualDisplay(
             "DivePilot", screenW, screenH, densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader!!.surface, null, handler
+            ir.surface, null, h
         )
-        instance = this
+        synchronized(bitmapLock) {
+            virtualDisplay = vd
+            instance = this
+        }
     }
 
     private val bitmapLock = Any()
@@ -223,7 +233,10 @@ class CaptureService : Service() {
                     Intent(context, CaptureService::class.java).setAction(ACTION_STOP)
                 )
             } catch (e: Exception) {
-                instance?.stopCapture()
+                instance?.let {
+                    it.stopCapture()
+                    it.stopSelf()
+                }
             }
         }
     }

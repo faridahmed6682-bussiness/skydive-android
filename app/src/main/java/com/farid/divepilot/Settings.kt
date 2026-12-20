@@ -201,12 +201,16 @@ class Settings(context: Context) {
     fun saveOpenRouterKey(key: String) = saveEncrypted("openRouterKeyEnc", key)
     private fun saveEncrypted(pref: String, key: String) {
         if (key.isBlank()) { prefs.edit().remove(pref).apply(); return }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
-        val ct = cipher.doFinal(key.trim().toByteArray(Charsets.UTF_8))
-        val blob = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(ct, Base64.NO_WRAP)
-        prefs.edit().putString(pref, blob).apply()
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+            val ct = cipher.doFinal(key.trim().toByteArray(Charsets.UTF_8))
+            val blob = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(ct, Base64.NO_WRAP)
+            prefs.edit().putString(pref, blob).apply()
+        } catch (e: Exception) {
+            android.util.Log.w("DivePilot", "Keystore encryption failed for $pref", e)
+        }
     }
 
     fun apiKey(): String = readEncrypted("apiKeyEnc")
