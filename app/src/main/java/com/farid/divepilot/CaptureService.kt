@@ -113,14 +113,15 @@ class CaptureService : Service() {
         instance = this
     }
 
+    private val bitmapLock = Any()
     @Volatile private var lastBitmap: Bitmap? = null
     @Volatile var lastFrameAtMs: Long = 0
 
     /** Latest frame as a Bitmap; falls back to the last frame on a static screen. */
     fun captureBitmap(): Bitmap? {
-        val reader = imageReader ?: return null
         // A fresh frame may need a moment after screen changes; poll briefly.
         repeat(12) {
+            val reader = synchronized(bitmapLock) { imageReader } ?: return null
             val image = try { reader.acquireLatestImage() } catch (e: Exception) { null }
             if (image != null) {
                 try {
@@ -135,9 +136,17 @@ class CaptureService : Service() {
                     val cropped = if (rowPadding == 0) bmp
                         else Bitmap.createBitmap(bmp, 0, 0, screenW, screenH)
                     if (cropped !== bmp) bmp.recycle()
-                    lastBitmap?.recycle()
-                    lastBitmap = cropped.copy(Bitmap.Config.ARGB_8888, false)
-                    lastFrameAtMs = System.currentTimeMillis()
+                    val snapshot = cropped.copy(Bitmap.Config.ARGB_8888, false)
+                    synchronized(bitmapLock) {
+                        if (imageReader == null) {
+                            snapshot.recycle()
+                            cropped.recycle()
+                            return null
+                        }
+                        lastBitmap?.recycle()
+                        lastBitmap = snapshot
+                        lastFrameAtMs = System.currentTimeMillis()
+                    }
                     return cropped
                 } catch (e: Exception) {
                     return null
@@ -147,19 +156,30 @@ class CaptureService : Service() {
             }
             Thread.sleep(60)
         }
-        // Reject stale frames (>3s): acting on an old screen is worse than retrying.
-        if (System.currentTimeMillis() - lastFrameAtMs > 3000) return null
-        return lastBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+        return synchronized(bitmapLock) {
+            // Reject stale frames (>3s): acting on an old screen is worse than retrying.
+            val lb = lastBitmap ?: return@synchronized null
+            if (lb.isRecycled || System.currentTimeMillis() - lastFrameAtMs > 3000) null
+            else lb.copy(Bitmap.Config.ARGB_8888, false)
+        }
     }
 
     fun stopCapture() {
-        try { virtualDisplay?.release() } catch (e: Exception) {}
-        try { imageReader?.close() } catch (e: Exception) {}
-        try { projection?.stop() } catch (e: Exception) {}
-        virtualDisplay = null; imageReader = null; projection = null
-        lastBitmap?.recycle(); lastBitmap = null; lastFrameAtMs = 0
-        thread?.quitSafely(); thread = null; handler = null
-        if (instance === this) instance = null
+        val vd: VirtualDisplay?
+        val ir: ImageReader?
+        val proj: MediaProjection?
+        val ht: HandlerThread?
+        synchronized(bitmapLock) {
+            vd = virtualDisplay; ir = imageReader; proj = projection; ht = thread
+            virtualDisplay = null; imageReader = null; projection = null
+            lastBitmap?.recycle(); lastBitmap = null; lastFrameAtMs = 0
+            thread = null; handler = null
+            if (instance === this) instance = null
+        }
+        try { vd?.release() } catch (e: Exception) {}
+        try { ir?.close() } catch (e: Exception) {}
+        try { proj?.stop() } catch (e: Exception) {}
+        ht?.quitSafely()
     }
 
     override fun onDestroy() {

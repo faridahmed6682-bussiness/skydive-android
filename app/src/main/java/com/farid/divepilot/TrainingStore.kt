@@ -80,7 +80,7 @@ class TrainingStore(context: Context) {
         return "Training: ${spots.size}টা জায়গা, ${apps}টা app, ${screens.size}টা screen snapshot"
     }
 
-    @Synchronized fun clear() { spots.clear(); screens.clear(); save() }
+    @Synchronized fun clear() { spots.clear(); screens.clear(); save(force = true) }
 
     @Synchronized fun exportJson(): String {
         val arr = JSONArray()
@@ -138,11 +138,42 @@ class TrainingStore(context: Context) {
     }
 
     @Volatile private var lastSaveMs = 0L
-    @Synchronized private fun save() {
+    @Volatile private var flushScheduled = false
+
+    @Synchronized private fun save(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (now - lastSaveMs < 2000) return // debounce: clicks come in bursts
+        if (!force && now - lastSaveMs < 2000) {
+            scheduleFlush()
+            return
+        }
+        writeNow(now)
+    }
+
+    private fun writeNow(now: Long = System.currentTimeMillis()) {
         lastSaveMs = now
+        flushScheduled = false
         try { file.writeText(exportJson()) } catch (_: Exception) {}
+    }
+
+    private fun scheduleFlush() {
+        if (flushScheduled) return
+        flushScheduled = true
+        Thread {
+            try { Thread.sleep(2100) } catch (_: InterruptedException) { return@Thread }
+            flushIfDirty()
+        }.apply { isDaemon = true; start() }
+    }
+
+    @Synchronized private fun flushIfDirty() {
+        if (flushScheduled) writeNow()
+    }
+
+    companion object {
+        @Volatile private var instance: TrainingStore? = null
+        fun get(context: Context): TrainingStore =
+            instance ?: synchronized(this) {
+                instance ?: TrainingStore(context.applicationContext).also { instance = it }
+            }
     }
 
     private fun load() {

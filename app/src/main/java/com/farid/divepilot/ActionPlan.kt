@@ -46,75 +46,110 @@ object ActionParser {
         )
     }
 
-    fun stringField(json: String, name: String): String? {
-        val key = "\"$name\""
-        var i = json.indexOf(key)
-        if (i < 0) return null
-        i = json.indexOf(':', i + key.length)
-        if (i < 0) return null
-        i++
-        while (i < json.length && json[i].isWhitespace()) i++
-        if (i >= json.length || json[i] != '"') return null
-        val sb = StringBuilder()
-        i++
-        while (i < json.length) {
-            val c = json[i]
-            when {
-                c == '\\' && i + 1 < json.length -> {
-                    when (val n = json[i + 1]) {
-                        'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r')
-                        '"' -> sb.append('"'); '\\' -> sb.append('\\'); '/' -> sb.append('/')
-                        'u' -> {
-                            val hex = json.substring(i + 2, minOf(i + 6, json.length))
-                            hex.toIntOrNull(16)?.let { sb.append(it.toChar()) }
-                            i += 4
+    private fun parseTopLevelFields(json: String): Map<String, String> {
+        val fields = HashMap<String, String>()
+        var i = 0
+        val n = json.length
+        fun skipWs() { while (i < n && json[i].isWhitespace()) i++ }
+        fun readStringToken(): String? {
+            if (i >= n || json[i] != '"') return null
+            val sb = StringBuilder()
+            i++
+            while (i < n) {
+                val c = json[i]
+                when {
+                    c == '\\' && i + 1 < n -> {
+                        when (val next = json[i + 1]) {
+                            'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r')
+                            '"' -> sb.append('"'); '\\' -> sb.append('\\'); '/' -> sb.append('/')
+                            'u' -> {
+                                if (i + 6 <= n) {
+                                    json.substring(i + 2, i + 6).toIntOrNull(16)
+                                        ?.let { sb.append(it.toChar()) }
+                                    i += 4
+                                }
+                            }
+                            else -> sb.append(next)
                         }
-                        else -> sb.append(n)
+                        i += 2
                     }
-                    i += 2
+                    c == '"' -> { i++; return sb.toString() }
+                    else -> { sb.append(c); i++ }
                 }
-                c == '"' -> return sb.toString()
-                else -> { sb.append(c); i++ }
+            }
+            return sb.toString()
+        }
+        fun skipNestedValue() {
+            var depth = 0
+            var inStr = false
+            while (i < n) {
+                val c = json[i]
+                if (inStr) {
+                    if (c == '\\') { i += 2; continue }
+                    if (c == '"') inStr = false
+                } else {
+                    when (c) {
+                        '"' -> inStr = true
+                        '{', '[' -> depth++
+                        '}', ']' -> { depth--; if (depth == 0) { i++; return } }
+                    }
+                }
+                i++
             }
         }
-        return sb.toString()
+        skipWs()
+        if (i >= n || json[i] != '{') return fields
+        i++
+        while (i < n) {
+            skipWs()
+            if (i >= n || json[i] == '}') break
+            if (json[i] == ',') { i++; continue }
+            val key = readStringToken() ?: break
+            skipWs()
+            if (i >= n || json[i] != ':') break
+            i++
+            skipWs()
+            if (i >= n) break
+            when (json[i]) {
+                '"' -> readStringToken()?.let { fields[key] = it }
+                '{', '[' -> skipNestedValue()
+                else -> {
+                    val start = i
+                    while (i < n && json[i] != ',' && json[i] != '}') i++
+                    fields[key] = json.substring(start, i).trim()
+                }
+            }
+        }
+        return fields
     }
 
+    fun stringField(json: String, name: String): String? = parseTopLevelFields(json)[name]
+
     fun intField(json: String, name: String): Int? {
-        val v = numberField(json, name)?.toDoubleOrNull() ?: return null
-        // Models sometimes return 0..1 fractions instead of 0..1000.
-        return if (v > 0.0 && v <= 1.0) (v * 1000).toInt() else v.toInt()
+        val raw = numberField(json, name) ?: return null
+        val v = raw.toDoubleOrNull() ?: return null
+        // Models sometimes return 0.0..1.0 decimal fractions instead of 0..1000.
+        val isFraction = '.' in raw && v > 0.0 && v <= 1.0
+        return if (isFraction) (v * 1000).toInt() else v.toInt()
     }
 
     fun doubleField(json: String, name: String): Double? =
         numberField(json, name)?.toDoubleOrNull()
 
     private fun numberField(json: String, name: String): String? {
-        val key = "\"$name\""
-        var i = json.indexOf(key)
-        if (i < 0) return null
-        i = json.indexOf(':', i + key.length)
-        if (i < 0) return null
-        i++
-        while (i < json.length && json[i].isWhitespace()) i++
-        // quoted number tolerated
-        if (i < json.length && json[i] == '"') i++
-        val start = i
-        while (i < json.length && (json[i].isDigit() || json[i] in "-+.")) i++
-        if (i == start) return null
-        return json.substring(start, i)
+        val raw = parseTopLevelFields(json)[name]?.trim()?.trim('"') ?: return null
+        if (raw.isEmpty()) return null
+        var i = 0
+        while (i < raw.length && (raw[i].isDigit() || raw[i] in "-+.")) i++
+        if (i == 0) return null
+        return raw.substring(0, i)
     }
 
     fun boolField(json: String, name: String): Boolean? {
-        val key = "\"$name\""
-        var i = json.indexOf(key)
-        if (i < 0) return null
-        i = json.indexOf(':', i + key.length)
-        if (i < 0) return null
-        val rest = json.substring(i + 1).trimStart().trim('"')
-        return when {
-            rest.startsWith("true") -> true
-            rest.startsWith("false") -> false
+        val raw = parseTopLevelFields(json)[name]?.trim()?.trim('"')?.lowercase() ?: return null
+        return when (raw) {
+            "true" -> true
+            "false" -> false
             else -> null
         }
     }

@@ -62,7 +62,6 @@ class MainActivity : Activity() {
     private lateinit var githubRepoInput: EditText
     private lateinit var githubTokenInput: EditText
     lateinit var trainingStore: TrainingStore
-    @Volatile var trainingActive = false
 
     private val bg = Color.parseColor("#0B1220")
     private val card = Color.parseColor("#111827")
@@ -73,7 +72,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
-        trainingStore = TrainingStore(this)
+        trainingStore = TrainingStore.get(this)
         overlay = retainedOverlay ?: OverlayController(applicationContext)
             .also { retainedOverlay = it }
         engine = retainedEngine ?: AgentEngine(
@@ -95,61 +94,40 @@ class MainActivity : Activity() {
                 overlay.showStatus(if (m) "🔇 Mic mute" else "🎙️ Mic চালু")
             } else startListening()
         } }
-        live = retainedLive ?: GeminiLiveClient(
+        val liveClient = retainedLive ?: GeminiLiveClient(
             applicationContext,
             log = { appendLog(it) },
-            onState = { active, label -> runOnUiThread {
-                if (active) liveFailedOnce = false
-                else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
-                liveActive = active
-                if (!active) { LiveVoiceService.stop(this); maybeStopAgentService() }
-                if (::liveStatusView.isInitialized) liveStatusView.text =
-                    if (active) "🟢 Voice mode: $label (default)" else "⚪ Voice mode: fallback recognizer/TTS — $label"
-                if (::liveButton.isInitialized) liveButton.text =
-                    if (active) "⏹️ Gemini Live বন্ধ করুন" else "🎙️ Gemini Live চালু করুন (default voice)"
-                refreshStatus()
-            } },
-            onGoal = { goal ->
-                val latch = java.util.concurrent.CountDownLatch(1)
-                var result = "কাজ শুরু করা যায়নি"
-                runOnUiThread {
-                    try { goalInput.setText(goal); result = startGoal(goal) }
-                    finally { latch.countDown() }
-                }
-                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                result
-            },
-            onStopTask = { engine.stop() },
-            onTraining = { start -> setTraining(start) }
-        )
-        retainedLive = live
-        live?.let { client ->
-            client.log = { appendLog(it) }
-            client.onState = { active, label -> runOnUiThread {
-                if (active) liveFailedOnce = false
-                else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
-                liveActive = active
-                if (!active) { LiveVoiceService.stop(this); maybeStopAgentService() }
-                if (::liveStatusView.isInitialized) liveStatusView.text =
-                    if (active) "🟢 Voice mode: $label (default)" else "⚪ Voice mode: fallback recognizer/TTS — $label"
-                if (::liveButton.isInitialized) liveButton.text =
-                    if (active) "⏹️ Gemini Live বন্ধ করুন" else "🎙️ Gemini Live চালু করুন (default voice)"
-                refreshStatus()
-            } }
-            client.onGoal = { goal ->
-                val latch = java.util.concurrent.CountDownLatch(1)
-                var result = "কাজ শুরু করা যায়নি"
-                runOnUiThread {
-                    try { goalInput.setText(goal); result = startGoal(goal) }
-                    finally { latch.countDown() }
-                }
-                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                result
+            onState = { _, _ -> },
+            onGoal = { "কাজ শুরু করা যায়নি" },
+            onStopTask = {},
+            onTraining = { "training unavailable" }
+        ).also { retainedLive = it }
+        live = liveClient
+        liveClient.log = { appendLog(it) }
+        liveClient.onState = { active, label -> runOnUiThread {
+            if (active) liveFailedOnce = false
+            else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
+            liveActive = active
+            if (!active) { LiveVoiceService.stop(this); maybeStopAgentService() }
+            if (::liveStatusView.isInitialized) liveStatusView.text =
+                if (active) "🟢 Voice mode: $label (default)" else "⚪ Voice mode: fallback recognizer/TTS — $label"
+            if (::liveButton.isInitialized) liveButton.text =
+                if (active) "⏹️ Gemini Live বন্ধ করুন" else "🎙️ Gemini Live চালু করুন (default voice)"
+            refreshStatus()
+        } }
+        liveClient.onGoal = { goal ->
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var result = "কাজ শুরু করা যায়নি"
+            runOnUiThread {
+                try { goalInput.setText(goal); result = startGoal(goal) }
+                finally { latch.countDown() }
             }
-            client.onStopTask = { engine.stop() }
-            client.onTraining = { start -> setTraining(start) }
-            liveActive = client.isActive()
+            latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            result
         }
+        liveClient.onStopTask = { engine.stop() }
+        liveClient.onTraining = { start -> setTraining(start) }
+        liveActive = liveClient.isActive()
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 val bn = Locale("bn", "BD")
@@ -174,6 +152,8 @@ class MainActivity : Activity() {
 
     private val stopReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(c: android.content.Context?, i: Intent?) {
+            // AgentService handles ACTION_STOP_ALL when alive to avoid duplicate stops.
+            if (AgentService.instance != null) return
             engine.stop(); live?.stop()
         }
     }
@@ -182,7 +162,8 @@ class MainActivity : Activity() {
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
         if (isFinishing) {
             live?.stop(); LiveVoiceService.stop(this)
-            engine.stop()
+            engine.stop(clearCheckpoint = false)
+            if (trainingActive) setTraining(false)
             AgentService.stop(this)
             overlay.hideBubble()
             retainedLive = null; retainedEngine = null; retainedOverlay = null
@@ -378,8 +359,12 @@ class MainActivity : Activity() {
         geminiKeyInput = input(
             if (settings.hasGeminiKey()) "Gemini key সেভ আছে (Live+vision) — বদলাতে নতুনটা" else "Gemini API key (Live-এর জন্য)",
             "", password = true); root.addView(geminiKeyInput)
-        groqKeyInput = input("Groq API key (failover, optional)", "", password = true); root.addView(groqKeyInput)
-        openRouterKeyInput = input("OpenRouter API key (failover, optional)", "", password = true); root.addView(openRouterKeyInput)
+        groqKeyInput = input(
+            if (settings.groqKey().isNotBlank()) "Groq key সেভ আছে — বদলাতে নতুনটা" else "Groq API key (failover, optional)",
+            "", password = true); root.addView(groqKeyInput)
+        openRouterKeyInput = input(
+            if (settings.openRouterKey().isNotBlank()) "OpenRouter key সেভ আছে — বদলাতে নতুনটা" else "OpenRouter API key (failover, optional)",
+            "", password = true); root.addView(openRouterKeyInput)
         root.addView(button("💾 Key + model সেভ করুন") {
             settings.baseUrl = baseInput.text.toString()
             settings.model = modelInput.text.toString()
@@ -389,7 +374,7 @@ class MainActivity : Activity() {
                 saveExtraKeys()
             } catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@button }
             toast("সেভ হয়েছে (key encrypted থাকে)")
-            refreshStatus()
+            refreshPoolStatus(); refreshStatus()
         })
         root.addView(label("📥 API bulk upload (অনেক key একসাথে)", 16f, ink, true))
         root.addView(label(
@@ -401,7 +386,7 @@ class MainActivity : Activity() {
             minLines = 4; gravity = Gravity.TOP
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
         root.addView(bulkKeysInput)
         poolStatusView = label("", 13f, accent); root.addView(poolStatusView)
@@ -424,7 +409,10 @@ class MainActivity : Activity() {
             settings.baseUrl = baseInput.text.toString()
             settings.model = modelInput.text.toString()
             val key = keyInput.text.toString()
-            if (key.isNotBlank()) { settings.saveApiKey(key); keyInput.setText("") }
+            if (key.isNotBlank()) {
+                try { settings.saveApiKey(key); keyInput.setText("") }
+                catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@button }
+            }
             appendLog("🧪 Test চলছে…")
             Thread {
                 val result = try {
@@ -548,7 +536,7 @@ class MainActivity : Activity() {
         if (!::statusView.isInitialized) return
         val a11y = PilotAccessibilityService.instance != null
         val cap = CaptureService.instance != null
-        val key = settings.hasApiKey()
+        val key = settings.lanes().isNotEmpty()
         val ovl = overlay.canDraw()
         statusView.text = "Accessibility ${mark(a11y)}  •  Screen ${mark(cap)}  •  " +
             "Bubble ${mark(ovl)}  •  API key ${mark(key)}  •  Battery ${mark(batteryExempt())}  •  " +
@@ -573,6 +561,7 @@ class MainActivity : Activity() {
             appendLog(msg); return msg
         }
         trainingActive = start
+        val gen = trainingGen.incrementAndGet()
         if (start) AgentService.start(this, "Training scan") else maybeStopAgentService()
         PilotAccessibilityService.trainingListener = if (start) { pkg, label, x, y ->
             trainingStore.record(pkg, label, x, y)
@@ -580,14 +569,14 @@ class MainActivity : Activity() {
         if (start) {
             // Background scan: snapshot current screen structure periodically.
             Thread {
-                while (trainingActive) {
+                while (trainingActive && gen == trainingGen.get()) {
                     val a11y = PilotAccessibilityService.instance
                     if (a11y != null) {
                         trainingStore.recordScreen(
                             PilotAccessibilityService.currentPackage, a11y.screenText())
                     }
-                    runOnUiThread { refreshTrainingStatus() }
-                    Thread.sleep(4000)
+                    refreshTrainingStatus()
+                    try { Thread.sleep(4000) } catch (_: InterruptedException) { break }
                 }
             }.apply { isDaemon = true; start() }
         }
@@ -599,9 +588,11 @@ class MainActivity : Activity() {
     }
 
     private fun refreshTrainingStatus() {
-        if (::trainingStatusView.isInitialized) {
-            trainingStatusView.text = (if (trainingActive) "🟢 Scan চলছে • " else "") +
-                trainingStore.summary()
+        runOnUiThread {
+            if (::trainingStatusView.isInitialized) {
+                trainingStatusView.text = (if (trainingActive) "🟢 Scan চলছে • " else "") +
+                    trainingStore.summary()
+            }
         }
     }
 
@@ -629,7 +620,10 @@ class MainActivity : Activity() {
         }
         try { saveExtraKeys() } catch (e: Exception) { toast("Key সেভ হয়নি"); return }
         val typed = keyInput.text.toString()
-        if (typed.isNotBlank()) { settings.saveApiKey(typed); keyInput.setText("") }
+        if (typed.isNotBlank()) {
+            try { settings.saveApiKey(typed); keyInput.setText("") }
+            catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return }
+        }
         settings.baseUrl = baseInput.text.toString(); settings.model = modelInput.text.toString()
         if (!settings.hasGeminiKey()) {
             toast("Gemini API key বসান — Live-এর জন্য লাগবে"); appendLog("❌ Gemini key নেই, Live চালু হয়নি")
@@ -638,6 +632,7 @@ class MainActivity : Activity() {
         recognizer?.destroy(); recognizer = null
         AgentService.start(this, "Gemini Live")
         try { LiveVoiceService.start(this) } catch (e: Exception) {
+            maybeStopAgentService()
             appendLog("⚠️ Background-এ Live চালু করা যায় না — app খুলে Live চালু করুন, fallback voice ব্যবহার হচ্ছে")
             startRecognizer(); return
         }
@@ -649,8 +644,8 @@ class MainActivity : Activity() {
         if (g.isBlank()) { toast("আগে কাজটা লিখুন বা বলুন"); return "কাজ খালি" }
         if (g.lowercase() in setOf("stop", "থামো", "বন্ধ করো", "থামাও")) { engine.stop(); return "থামানো হয়েছে" }
         val gl = g.lowercase()
-        if ("training" in gl || "ট্রেনিং" in gl) {
-            return setTraining(!("বন্ধ" in gl || "stop" in gl || "off" in gl))
+        if (isTrainingCommand(gl)) {
+            return setTraining(!("বন্ধ" in gl || "stop" in gl || "off" in gl || "disable" in gl))
         }
         // Save whatever is currently typed so an unsaved key/model is never ignored.
         settings.baseUrl = baseInput.text.toString()
@@ -680,8 +675,22 @@ class MainActivity : Activity() {
         moveTaskToBack(true)
         val started = if (resume != null) engine.start(g, resume.history, resume.nextStep)
             else engine.start(g)
-        if (!started) return "আগের কাজ চলছে — আগে থামাতে হবে"
+        if (!started) {
+            maybeStopAgentService()
+            return "আগের কাজ চলছে — আগে থামাতে হবে"
+        }
         return "কাজ শুরু হয়েছে: $g"
+    }
+
+    private fun isTrainingCommand(gl: String): Boolean {
+        val hasTraining = "training" in gl || "ট্রেনিং" in gl
+        if (!hasTraining) return false
+        val scanKeywords = listOf("scan", "mode", "স্ক্যান", "মোড")
+        val controlWords = listOf("শুরু", "বন্ধ", "চালু", "অফ", "start", "stop", "off", "on", "enable", "disable", "toggle")
+        if (scanKeywords.any { it in gl } && controlWords.any { it in gl }) return true
+        val words = gl.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.size <= 4 && (scanKeywords.any { it in gl } || controlWords.any { it in gl })) return true
+        return gl == "training" || gl == "ট্রেনিং"
     }
 
     private fun requestCapture() {
@@ -715,8 +724,12 @@ class MainActivity : Activity() {
         if (liveActive) { appendLog("🎙️ Live শুনছে — কথা বলুন"); return }
         try { saveExtraKeys() } catch (_: Exception) {}
         if (settings.hasGeminiKey() && !liveFailedOnce) { startLive(); return }
-        if (liveFailedOnce) { liveFailedOnce = false; appendLog("⚪ Live ব্যর্থ হয়েছিল — এবার fallback recognizer, পরেরবার আবার Live") }
-        appendLog("⚪ Gemini key নেই — fallback recognizer ব্যবহার হচ্ছে")
+        if (liveFailedOnce) {
+            liveFailedOnce = false
+            appendLog("⚪ Live ব্যর্থ হয়েছিল — এবার fallback recognizer, পরেরবার আবার Live")
+        } else {
+            appendLog("⚪ Gemini key নেই — fallback recognizer ব্যবহার হচ্ছে")
+        }
         startRecognizer()
     }
 
@@ -778,5 +791,7 @@ class MainActivity : Activity() {
         @Volatile private var retainedLive: GeminiLiveClient? = null
         @Volatile private var retainedEngine: AgentEngine? = null
         @Volatile private var retainedOverlay: OverlayController? = null
+        @Volatile private var trainingActive: Boolean = false
+        private val trainingGen = java.util.concurrent.atomic.AtomicInteger(0)
     }
 }

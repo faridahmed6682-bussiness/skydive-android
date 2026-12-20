@@ -43,11 +43,14 @@ class AgentEngine(
         return true
     }
 
-    fun stop() {
-        if (stopRequested && !running.get()) return // idle STOP: no-op, no spam
+    fun stop(clearCheckpoint: Boolean = true) {
+        if (stopRequested && !running.get()) {
+            if (clearCheckpoint) checkpoints.clear()
+            return // idle STOP: no-op, no spam
+        }
         stopRequested = true
-        outcome = "stopped"
-        checkpoints.clear()
+        outcome = if (clearCheckpoint) "stopped" else "paused"
+        if (clearCheckpoint) checkpoints.clear()
         ModelClient.cancelActive()
         overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval()
         overlay.showStatus("🛑 থামানো হয়েছে")
@@ -223,18 +226,24 @@ class AgentEngine(
                     overlay.animatePointer(ex, ey)
                 }
                 val beforeText = a11y.screenText()
-                var ok = execute(action, a11y, w, h)
+                val res = execute(action, a11y, w, h)
+                val ok = res.ok
                 overlay.hideMarker()
                 if (ok && action.action in setOf("tap", "long_press")) {
                     Thread.sleep(900)
                     val afterText = a11y.screenText()
                     if (afterText == beforeText && beforeText.isNotBlank()) {
-                        // Gesture may have been swallowed (overlay/app quirk):
-                        // retry via accessibility click on the real node.
-                        val clicked = a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
-                        log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
-                            else "⚠️ Tap-এ screen বদলায়নি")
-                        if (clicked) Thread.sleep(900)
+                        if (!res.viaNodeClick) {
+                            // Gesture may have been swallowed (overlay/app quirk):
+                            // retry via accessibility click on the real node.
+                            val clicked = a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
+                            log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
+                                else "⚠️ Tap-এ screen বদলায়নি")
+                            if (clicked) Thread.sleep(900)
+                        } else {
+                            // Node click already ran; avoid double-tapping slow-loading screens.
+                            log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
+                        }
                     }
                 }
                 history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
@@ -280,7 +289,7 @@ class AgentEngine(
         } catch (_: Exception) { false }
     }
 
-    private val trainingStore by lazy { TrainingStore(context) }
+    private val trainingStore by lazy { TrainingStore.get(context) }
     private fun learnedText(): String {
         val spots = try {
             trainingStore.spotsFor(PilotAccessibilityService.currentPackage).take(30)
@@ -323,21 +332,23 @@ class AgentEngine(
         return result
     }
 
-    private fun execute(action: AgentAction, a11y: PilotAccessibilityService, w: Int, h: Int): Boolean {
+    private data class ExecResult(val ok: Boolean, val viaNodeClick: Boolean = false)
+
+    private fun execute(action: AgentAction, a11y: PilotAccessibilityService, w: Int, h: Int): ExecResult {
         fun px(v: Int, total: Int) = (v.coerceIn(0, 1000) * total / 1000f)
         return when (action.action) {
             "tap", "long_press" -> {
-                if (action.x !in 0..1000 || action.y !in 0..1000) false
+                if (action.x !in 0..1000 || action.y !in 0..1000) ExecResult(false)
                 else if (action.action == "tap" &&
                     a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
-                ) true
-                else awaitGesture { done ->
+                ) ExecResult(true, viaNodeClick = true)
+                else ExecResult(awaitGesture { done ->
                     a11y.tap(px(action.x, w), px(action.y, h), action.action == "long_press", done)
-                }
+                })
             }
             "type" -> {
                 if (action.text.isBlank()) {
-                    log("⌨️ খালি লেখা — field মুছব না"); return false
+                    log("⌨️ খালি লেখা — field মুছব না"); return ExecResult(false)
                 }
                 // Only tap first when the target really is an editable field —
                 // never let a "type" action press a Send/Submit button.
@@ -348,23 +359,23 @@ class AgentEngine(
                     Thread.sleep(600)
                 }
                 if (a11y.focusedIsPassword()) {
-                    log("🔒 Password field — নিজে লিখুন"); false
-                } else a11y.typeText(action.text)
+                    log("🔒 Password field — নিজে লিখুন"); ExecResult(false)
+                } else ExecResult(a11y.typeText(action.text))
             }
-            "swipe" -> awaitGesture { done ->
+            "swipe" -> ExecResult(awaitGesture { done ->
                 a11y.swipe(px(action.x, w), px(action.y, h), px(action.x2, w), px(action.y2, h), done)
-            }
-            "scroll_down" -> awaitGesture { done ->
+            })
+            "scroll_down" -> ExecResult(awaitGesture { done ->
                 a11y.swipe(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.30f, done)
-            }
-            "scroll_up" -> awaitGesture { done ->
+            })
+            "scroll_up" -> ExecResult(awaitGesture { done ->
                 a11y.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.72f, done)
-            }
-            "enter" -> a11y.enter()
-            "back" -> a11y.back()
-            "home" -> a11y.home()
-            "recents" -> a11y.recents()
-            else -> false
+            })
+            "enter" -> ExecResult(a11y.enter())
+            "back" -> ExecResult(a11y.back())
+            "home" -> ExecResult(a11y.home())
+            "recents" -> ExecResult(a11y.recents())
+            else -> ExecResult(false)
         }
     }
 

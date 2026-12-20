@@ -33,6 +33,15 @@ class ActionPlanTest {
         assertEquals(800, a.y); assertEquals(300, a.y2)
     }
 
+    @Test fun ignoresQuotedKeysInsideReasonAndKeepsIntegerOne() {
+        val a = ActionParser.parse(
+            """{"reason":"text box \"x\": 999 \"action\": \"done\"","action":"tap","x":1,"y":0.5}"""
+        )!!
+        assertEquals("tap", a.action)
+        assertEquals(1, a.x)
+        assertEquals(500, a.y)
+    }
+
     @Test fun sensitiveFlagGates() {
         val a = AgentAction("tap", 1, 1, reason = "ok", sensitive = true)
         assertTrue(SafetyGate.needsApproval(a, "anything"))

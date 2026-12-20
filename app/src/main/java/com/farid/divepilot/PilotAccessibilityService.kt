@@ -26,9 +26,9 @@ class PilotAccessibilityService : AccessibilityService() {
         val bounds = android.graphics.Rect()
         node.getBoundsInScreen(bounds)
         if (bounds.width() <= 0 || bounds.height() <= 0) return
-        val dm = resources.displayMetrics
-        val x = (bounds.centerX() * 1000 / dm.widthPixels.coerceAtLeast(1)).coerceIn(0, 1000)
-        val y = (bounds.centerY() * 1000 / dm.heightPixels.coerceAtLeast(1)).coerceIn(0, 1000)
+        val (screenW, screenH) = realScreenSize()
+        val x = (bounds.centerX() * 1000 / screenW).coerceIn(0, 1000)
+        val y = (bounds.centerY() * 1000 / screenH).coerceIn(0, 1000)
         listener(currentPackage, label, x, y)
     }
 
@@ -102,14 +102,29 @@ class PilotAccessibilityService : AccessibilityService() {
             "পাসওয়ার্ড", "কোড").any { it in label }
     }
 
-    /** Real label of the deepest clickable/editable element under a point. */
+    /** Real label of the deepest clickable/editable element under a point,
+     *  including non-password child labels inside clickable containers. */
     fun nodeTextAt(px: Int, py: Int): String {
         val root = rootInActiveWindow ?: return ""
         val node = deepestAt(root, px, py) ?: return ""
-        return listOfNotNull(
-            node.text?.toString(), node.contentDescription?.toString(),
-            node.hintText?.toString()
-        ).joinToString(" ").trim()
+        val parts = ArrayList<String>()
+        var visited = 0
+        fun collectLabels(n: AccessibilityNodeInfo) {
+            if (visited >= 25 || n.isPassword) return
+            visited++
+            val label = listOfNotNull(
+                n.text?.toString()?.trim(),
+                n.contentDescription?.toString()?.trim(),
+                n.hintText?.toString()?.trim()
+            ).filter { it.isNotEmpty() }.joinToString(" ")
+            if (label.isNotEmpty() && label !in parts) parts.add(label)
+            for (i in 0 until n.childCount) {
+                if (visited >= 25) break
+                n.getChild(i)?.let { collectLabels(it) }
+            }
+        }
+        collectLabels(node)
+        return parts.joinToString(" ").trim().take(150)
     }
 
     fun isEditableAt(px: Int, py: Int): Boolean {
@@ -163,10 +178,24 @@ class PilotAccessibilityService : AccessibilityService() {
      * (dialogs/keyboard included), so taps can be grounded exactly.
      * Password node text is never included.
      */
-    fun screenText(limit: Int = 90): String {
+    private fun realScreenSize(): Pair<Int, Int> {
+        val wm = getSystemService(android.view.WindowManager::class.java)
+        if (wm != null) {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val b = wm.maximumWindowMetrics.bounds
+                return b.width().coerceAtLeast(1) to b.height().coerceAtLeast(1)
+            } else {
+                val metrics = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+                return metrics.widthPixels.coerceAtLeast(1) to metrics.heightPixels.coerceAtLeast(1)
+            }
+        }
         val metrics = resources.displayMetrics
-        val w = metrics.widthPixels.coerceAtLeast(1)
-        val h = metrics.heightPixels.coerceAtLeast(1)
+        return metrics.widthPixels.coerceAtLeast(1) to metrics.heightPixels.coerceAtLeast(1)
+    }
+
+    fun screenText(limit: Int = 90): String {
+        val (w, h) = realScreenSize()
         val out = ArrayList<String>()
         val seen = HashSet<String>()
         val roots = ArrayList<AccessibilityNodeInfo>()

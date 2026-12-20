@@ -26,9 +26,18 @@ object FailoverPolicy {
 
 object ModelClient {
     @Volatile private var activeConn: HttpURLConnection? = null
-    private val cooldownUntil = HashMap<String, Long>()
+    private val cooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    private fun laneId(lane: ModelLane) = lane.baseUrl + "|" + lane.model
+    private fun keyFingerprint(apiKey: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(apiKey.toByteArray(Charsets.UTF_8))
+        return buildString(12) {
+            for (i in 0 until 6) append("%02x".format(digest[i]))
+        }
+    }
+
+    private fun laneId(lane: ModelLane) =
+        "${lane.baseUrl}|${lane.model}|${keyFingerprint(lane.apiKey)}"
 
     /**
      * Try lanes in order; on limit/auth/model/server/network failure cool that

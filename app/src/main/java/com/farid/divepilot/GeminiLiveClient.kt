@@ -113,6 +113,7 @@ class GeminiLiveClient(
     @Volatile private var everEstablished = false
     @Volatile private var userWantsStop = false
     @Volatile private var muted = false
+    @Volatile private var pausedByFocus = false
     @Volatile private var apiKey = ""
     @Volatile private var model = LiveProtocol.DEFAULT_MODEL
     @Volatile private var resumptionHandle = ""
@@ -137,7 +138,7 @@ class GeminiLiveClient(
         if (key.isBlank()) { active.set(false); onState(false, "Gemini API key নেই"); return }
         apiKey = key.trim()
         model = requestedModel.trim().ifBlank { LiveProtocol.DEFAULT_MODEL }
-        userWantsStop = false; muted = false
+        userWantsStop = false; muted = false; pausedByFocus = false
         resumptionHandle = ""; reconnectAttempts = 0; everEstablished = false
         connect()
     }
@@ -174,19 +175,17 @@ class GeminiLiveClient(
         // socket): resume transparently, forever, with capped backoff —
         // background voice must not silently die after a few drops.
         // A session that never established (bad key/model) still fails fast.
-        if (setupDone || reconnectAttempts < 3) {
-            val wasEstablished = everEstablished
+        val wasEstablished = everEstablished
+        if (wasEstablished || reconnectAttempts < 2) {
+            val scheduledGen = generation.get()
             reconnectAttempts++
             val waitMs = LiveProtocol.reconnectDelayMs(reconnectAttempts)
             log("🔄 Live reconnect চেষ্টা $reconnectAttempts (${waitMs / 1000}s পরে)…")
-            if (!wasEstablished && reconnectAttempts >= 3) {
-                // fall through to failure below after this last wait
-            }
             Thread {
-                Thread.sleep(waitMs)
-                if (active.get() && !userWantsStop) connect()
+                try { Thread.sleep(waitMs) } catch (_: InterruptedException) { return@Thread }
+                if (scheduledGen == generation.get() && active.get() && !userWantsStop) connect()
             }.apply { isDaemon = true; start() }
-            if (wasEstablished || reconnectAttempts < 3) return
+            return
         }
         active.set(false); setupDone = false
         log("❌ ${LiveProtocol.classifyClose(code, reason)} — fallback voice (recognizer/TTS) ব্যবহার হবে")
@@ -302,8 +301,17 @@ class GeminiLiveClient(
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
                 )
                 .setOnAudioFocusChangeListener { change ->
-                    if (change == AudioManager.AUDIOFOCUS_LOSS) {
-                        log("🔇 অন্য app audio নিয়েছে — Live mic pause, ফিরলে আবার শুনবে")
+                    when (change) {
+                        AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                            pausedByFocus = true
+                            log("🔇 অন্য app audio নিয়েছে — Live mic pause, ফিরলে আবার শুনবে")
+                        }
+                        AudioManager.AUDIOFOCUS_GAIN -> {
+                            if (pausedByFocus) {
+                                pausedByFocus = false
+                                log("🎙️ Audio focus ফিরেছে — Live mic আবার চালু")
+                            }
+                        }
                     }
                 }
                 .build()
@@ -373,7 +381,7 @@ class GeminiLiveClient(
             while (gen == generation.get() && active.get() && setupDone) {
                 val n = try { rec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
                 if (n > 0) {
-                    if (!muted) {
+                    if (!muted && !pausedByFocus) {
                         val sent = ws?.send(LiveProtocol.audioJson(buf, n)) ?: false
                         if (!sent) {
                             // Dead socket (background/NAT drop): close it so
