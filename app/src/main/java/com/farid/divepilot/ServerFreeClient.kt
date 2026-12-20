@@ -53,7 +53,7 @@ object ServerFreeClient {
 
     /** Blocking; run on a background thread. Returns pairingId or throws. */
     fun pair(base: String, serverToken: String): String {
-        val body = JSONObject().put("token", serverToken.trim()).toString()
+        val v=serverToken.trim(); val body=JSONObject().put(if(v.matches(Regex("\\d{6}")))"code" else "token", v).toString()
         val req = Request.Builder()
             .url(originOf(base) + "/api/auth/pair")
             .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -62,7 +62,7 @@ object ServerFreeClient {
             val text = resp.body?.string() ?: ""
             if (resp.code !in 200..299) {
                 throw ModelException(
-                    if (resp.code == 401) "Server token ঠিক নেই"
+                    if (resp.code == 401) "Pairing code ঠিক নেই / মেয়াদ শেষ"
                     else "Pairing ব্যর্থ (HTTP ${resp.code})", resp.code
                 )
             }

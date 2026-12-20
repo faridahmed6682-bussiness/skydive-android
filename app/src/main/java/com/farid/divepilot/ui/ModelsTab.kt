@@ -159,7 +159,7 @@ fun ModelsTab(
                     if (state.hasServerPairing)
                         "চালু আছে — provider: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকে, এই ফোনে আসে না।"
                     else
-                        "Website Builder server-এর token একবার বসালে ৯টা provider চালু হবে: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকবে।",
+                        "Website Settings থেকে pairing code বানিয়ে একবার বসালে ৯টা provider চালু হবে: Z.ai, FreeAI, BazaarLink, AI Horde, SEA-LION, Kilo, xKiro, Agnes, NaraRouter। API key server-এই থাকবে।",
                     style = MaterialTheme.typography.bodySmall, color = PilotMuted
                 )
                 if (state.hasServerPairing) {
@@ -172,7 +172,7 @@ fun ModelsTab(
                     OutlinedTextField(
                         value = serverToken,
                         onValueChange = { serverToken = it },
-                        placeholder = { Text("Server token বসান…") },
+                        placeholder = { Text("৬ সংখ্যার pairing code বসান…") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         colors = fieldColors,

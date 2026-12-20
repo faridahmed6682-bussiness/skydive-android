@@ -505,7 +505,7 @@ class MainActivity : ComponentActivity() {
         },
         onTestAllLanes = { testAllLanes() },
         onPairServer = { token ->
-            if (token.isBlank()) { toast("Server token দিন"); return@DivePilotActions }
+            if (token.isBlank()) { toast("Pairing code দিন"); return@DivePilotActions }
             appendLog("🔗 Server-এর সঙ্গে pair হচ্ছে… (Render জাগতে সময় লাগতে পারে)")
             Thread {
                 try {
