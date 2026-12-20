@@ -51,6 +51,8 @@ class MainActivity : Activity() {
     private lateinit var openRouterKeyInput: EditText
     private lateinit var liveStatusView: TextView
     private lateinit var liveButton: Button
+    private lateinit var bulkKeysInput: EditText
+    private lateinit var poolStatusView: TextView
 
     private val bg = Color.parseColor("#0B1220")
     private val card = Color.parseColor("#111827")
@@ -105,7 +107,7 @@ class MainActivity : Activity() {
             }
         }
         setContentView(buildUi())
-        refreshStatus()
+        refreshStatus(); refreshPoolStatus()
     }
 
     override fun onResume() {
@@ -260,6 +262,35 @@ class MainActivity : Activity() {
             toast("সেভ হয়েছে (key encrypted থাকে)")
             refreshStatus()
         })
+        root.addView(label("📥 API bulk upload (অনেক key একসাথে)", 16f, ink, true))
+        root.addView(label(
+            "প্রতি লাইনে একটা key paste করুন। Auto-detect: AIza=Gemini, gsk_=Groq, " +
+                "sk-or=OpenRouter, nvapi=NVIDIA। অথবা লিখুন sambanova:KEY / zai:KEY। " +
+                "সব key encrypted থাকে, একটা fail হলে পরের key/model/provider চলবে।",
+            13f, dim))
+        bulkKeysInput = input("Keys paste করুন (প্রতি লাইনে একটা)", "", password = false).apply {
+            minLines = 4; gravity = Gravity.TOP
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        root.addView(bulkKeysInput)
+        poolStatusView = label("", 13f, accent); root.addView(poolStatusView)
+        root.addView(button("📥 Bulk keys import করুন") {
+            val text = bulkKeysInput.text.toString()
+            if (text.isBlank()) { toast("আগে keys paste করুন"); return@button }
+            try {
+                val counts = settings.importKeysBulk(text)
+                bulkKeysInput.setText("")
+                if (counts.isEmpty()) appendLog("❌ কোনো key চেনা যায়নি — format দেখুন")
+                else appendLog("✅ Import: " + counts.entries.joinToString { "${it.key} ${it.value}টা" })
+                refreshPoolStatus(); refreshStatus()
+            } catch (e: Exception) { toast("Import হয়নি: ${e.message}") }
+        })
+        root.addView(button("🧪 সব API/model test করুন") { testAllLanes() })
+        root.addView(button("🗑️ Bulk key pool মুছুন") {
+            settings.clearKeyPools(); refreshPoolStatus(); appendLog("🗑️ Key pool মোছা হয়েছে")
+        })
         root.addView(button("🧪 Model test করুন") {
             settings.baseUrl = baseInput.text.toString()
             settings.model = modelInput.text.toString()
@@ -308,6 +339,33 @@ class MainActivity : Activity() {
         logView = label("", 13f, dim)
         root.addView(logView)
         return ScrollView(this).apply { addView(root) }
+    }
+
+    private fun refreshPoolStatus() {
+        if (!::poolStatusView.isInitialized) return
+        val counts = settings.poolCounts()
+        poolStatusView.text = if (counts.isEmpty()) "Key pool: খালি"
+            else "Key pool: " + counts.entries.joinToString { "${it.key} ${it.value}টা" } +
+                " • মোট lane ${settings.lanes().size}টা"
+    }
+
+    /** API test system: ping every lane (provider × model × key), report each. */
+    private fun testAllLanes() {
+        try { saveExtraKeys() } catch (_: Exception) {}
+        val lanes = settings.lanes().take(40)
+        if (lanes.isEmpty()) { toast("কোনো API key নেই"); return }
+        appendLog("🧪 ${lanes.size}টা lane test শুরু…")
+        Thread {
+            var ok = 0
+            for (lane in lanes) {
+                val result = try {
+                    ModelClient.testConnection(lane.baseUrl, lane.apiKey, lane.model)
+                } catch (e: Exception) { "❌ ${e.message}" }
+                if (result.startsWith("✅")) ok++
+                appendLog("${if (result.startsWith("✅")) "✅" else "❌"} ${lane.label} — ${result.take(90)}")
+            }
+            appendLog("🧪 Test শেষ: $ok/${lanes.size} lane কাজ করছে")
+        }.start()
     }
 
     private fun refreshStatus() {

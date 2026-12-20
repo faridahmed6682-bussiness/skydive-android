@@ -50,3 +50,16 @@ Android-এর accessibility সীমার কারণে desktop Skydive-এ
   Groq Qwen → OpenRouter Gemma (lanes with keys only). 429/401/403/404/5xx/
   network failures cool the lane down and switch provider/model/key.
   Keys are Keystore-encrypted on the phone, never in the APK.
+
+## Providers, bulk keys, API test
+- Best free vision lanes (Dec 2026 verified): Gemini 3.5 Flash-Lite / 3.8 Flash /
+  4 Hydrogen / 3.6 Flash / 3.1 Flash-Lite, Groq Qwen3.8-27B, OpenRouter
+  Gemma 4 31B :free + Nemotron 3.5 Super VL :free, SambaNova Gemma 4,
+  NVIDIA Nemotron 3.5 Super VL, Z.ai GLM-4.6V-Flash.
+- Bulk upload: paste many keys, one per line; auto-detect by prefix or
+  `provider:key`. Pools are Keystore-encrypted; failover rotates
+  provider → model → key with cooldowns.
+- "Test all" pings every lane and reports each result in the log.
+- Approval only for payment-type/irreversible actions (pay/buy/order/send/
+  delete/install/post...). Entering any app, OK/Continue/Allow/login never
+  gate. OTP/password typing remains blocked.

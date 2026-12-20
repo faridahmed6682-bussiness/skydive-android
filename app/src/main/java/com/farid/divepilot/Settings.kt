@@ -56,6 +56,14 @@ object Presets {
             "google/gemma-4-31b-it:free",
             "openrouter.ai থেকে free key। দিনে ~50 action।"
         ),
+        ModelPreset("OpenRouter Nemotron VL (free)", "https://openrouter.ai/api/v1",
+            "nvidia/nemotron-3.5-super-vl:free", "Free :free model (Dec 2026)।"),
+        ModelPreset("SambaNova Gemma (free)", "https://api.sambanova.ai/v1",
+            "gemma-4-31B-it", "Free tier, দিনে ~20/model।"),
+        ModelPreset("NVIDIA Nemotron VL (free)", "https://integrate.api.nvidia.com/v1",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b", "build.nvidia.com free catalog।"),
+        ModelPreset("Z.ai GLM Vision (free)", "https://api.z.ai/api/paas/v4",
+            "glm-4.6v-flash", "GLM Flash free (Dec 2026)।"),
         ModelPreset("Custom (OpenAI-compatible)", "", "", "নিজের base URL + model বসান।")
     )
 }
@@ -118,7 +126,79 @@ class Settings(context: Context) {
         if (dedicated.isNotBlank()) return dedicated
         return if (baseUrl.contains("openrouter.ai")) apiKey() else ""
     }
-    /** Failover lanes: selected first, then every preset whose key is present. */
+    // ---- Key pools (bulk upload): many keys per provider, encrypted ----
+    fun keyPool(provider: String): List<String> {
+        val stored = readEncrypted("pool_${provider}Enc")
+            .split("\n").map { it.trim() }.filter { it.isNotBlank() }
+        val single = when (provider) {
+            "gemini" -> listOfNotNull(geminiKey().takeIf { it.isNotBlank() })
+            "groq" -> listOfNotNull(groqKey().takeIf { it.isNotBlank() })
+            "openrouter" -> listOfNotNull(openRouterKey().takeIf { it.isNotBlank() })
+            else -> emptyList()
+        }
+        return (stored + single).distinct()
+    }
+
+    fun poolCounts(): Map<String, Int> =
+        listOf("gemini", "groq", "openrouter", "sambanova", "nvidia", "zai")
+            .associateWith { keyPool(it).size }.filterValues { it > 0 }
+
+    /**
+     * Bulk import: one key per line. Optional "provider:key" prefix
+     * (gemini/groq/openrouter/sambanova/nvidia/zai); otherwise auto-detect
+     * by prefix (AIza=Gemini, gsk_=Groq, sk-or=OpenRouter, nvapi=NVIDIA).
+     * Returns imported count per provider. Keys never logged/shown.
+     */
+    fun importKeysBulk(text: String): Map<String, Int> {
+        val added = HashMap<String, MutableList<String>>()
+        for (raw in text.split("\n", ",", ";")) {
+            var line = raw.trim().trim('"', '\'')
+            if (line.length < 12) continue
+            var provider: String? = null
+            val colon = line.indexOf(':')
+            if (colon in 2..12) {
+                val tag = line.substring(0, colon).lowercase().replace("-", "").replace("_", "")
+                provider = when (tag) {
+                    "gemini", "google" -> "gemini"
+                    "groq" -> "groq"
+                    "openrouter", "or" -> "openrouter"
+                    "sambanova", "samba" -> "sambanova"
+                    "nvidia", "nim" -> "nvidia"
+                    "zai", "glm", "zhipu" -> "zai"
+                    else -> null
+                }
+                if (provider != null) line = line.substring(colon + 1).trim()
+            }
+            if (provider == null) provider = when {
+                line.startsWith("AIza") -> "gemini"
+                line.startsWith("gsk_") -> "groq"
+                line.startsWith("sk-or") -> "openrouter"
+                line.startsWith("nvapi-") -> "nvidia"
+                else -> null
+            }
+            if (provider == null || line.length < 12) continue
+            added.getOrPut(provider) { ArrayList() }.add(line)
+        }
+        val counts = HashMap<String, Int>()
+        for ((provider, keys) in added) {
+            val merged = (keyPool(provider) + keys).distinct()
+            saveEncrypted("pool_${provider}Enc", merged.joinToString("\n"))
+            counts[provider] = keys.distinct().size
+        }
+        return counts
+    }
+
+    fun clearKeyPools() {
+        for (provider in listOf("gemini", "groq", "openrouter", "sambanova", "nvidia", "zai")) {
+            prefs.edit().remove("pool_${provider}Enc").apply()
+        }
+    }
+
+    /**
+     * Failover lanes across providers × models × keys: selected first, then
+     * best free vision models of every provider with keys. A failing
+     * provider/model/key cools down and the next lane continues the task.
+     */
     fun lanes(): List<ModelLane> {
         val out = ArrayList<ModelLane>()
         fun add(label: String, base: String, model: String, key: String) {
@@ -127,17 +207,39 @@ class Settings(context: Context) {
             out.add(ModelLane(label, base, model, key))
         }
         add("Selected ($model)", baseUrl, model, apiKey())
-        // All verified free Gemini vision models (Dec 2026 pricing page), best first.
-        val geminiBase = Presets.all[0].baseUrl
-        for ((label, m) in listOf(
-            "Gemini 3.5 Flash-Lite" to "gemini-3.5-flash-lite",
-            "Gemini 3.8 Flash" to "gemini-3.8-flash",
-            "Gemini 4 Hydrogen" to "gemini-4-hydrogen",
-            "Gemini 3.6 Flash" to "gemini-3.6-flash",
-            "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite",
-        )) add(label, geminiBase, m, geminiKey())
-        add("Groq Qwen", "https://api.groq.com/openai/v1", "qwen/qwen3.8-27b", groqKey())
-        add("OpenRouter Gemma", "https://openrouter.ai/api/v1", "google/gemma-4-31b-it:free", openRouterKey())
+        val catalog: List<Triple<String, String, List<Pair<String, String>>>> = listOf(
+            Triple("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", listOf(
+                "Gemini 3.5 Flash-Lite" to "gemini-3.5-flash-lite",
+                "Gemini 3.8 Flash" to "gemini-3.8-flash",
+                "Gemini 4 Hydrogen" to "gemini-4-hydrogen",
+                "Gemini 3.6 Flash" to "gemini-3.6-flash",
+                "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite"
+            )),
+            Triple("groq", "https://api.groq.com/openai/v1", listOf(
+                "Groq Qwen3.8" to "qwen/qwen3.8-27b"
+            )),
+            Triple("openrouter", "https://openrouter.ai/api/v1", listOf(
+                "OpenRouter Gemma4" to "google/gemma-4-31b-it:free",
+                "OpenRouter Nemotron VL" to "nvidia/nemotron-3.5-super-vl:free"
+            )),
+            Triple("sambanova", "https://api.sambanova.ai/v1", listOf(
+                "SambaNova Gemma4" to "gemma-4-31B-it"
+            )),
+            Triple("nvidia", "https://integrate.api.nvidia.com/v1", listOf(
+                "NVIDIA Nemotron VL" to "nvidia/nemotron-3.5-super-vl-120b-a12b"
+            )),
+            Triple("zai", "https://api.z.ai/api/paas/v4", listOf(
+                "Z.ai GLM-4.6V Flash" to "glm-4.6v-flash"
+            ))
+        )
+        for ((provider, base, models) in catalog) {
+            val keys = keyPool(provider)
+            for ((label, m) in models) {
+                for ((i, key) in keys.withIndex()) {
+                    add(if (keys.size > 1) "$label #${i + 1}" else label, base, m, key)
+                }
+            }
+        }
         return out
     }
     private fun readEncrypted(pref: String): String {

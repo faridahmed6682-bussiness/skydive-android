@@ -58,7 +58,8 @@ class ActionPlanTest {
         // Model says "blue button" but the real element is Pay — must gate.
         val a = AgentAction("tap", 500, 500, reason = "নীল বাটনে চাপ দিই")
         assertTrue(SafetyGate.needsApproval(a, "recharge", "Pay now"))
-        assertTrue(SafetyGate.needsApproval(a, "delete photo", "Yes"))
+        assertFalse(SafetyGate.needsApproval(a, "delete photo", "Yes")) // entering/confirming alone never gates
+        assertTrue(SafetyGate.needsApproval(a, "x", "Delete"))
         assertTrue(SafetyGate.needsApproval(a, "send", "Send"))
     }
 
