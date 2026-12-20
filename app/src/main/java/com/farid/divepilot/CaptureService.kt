@@ -57,12 +57,16 @@ class CaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun notificationBuilder(): Notification.Builder =
+        if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+
     private fun startForegroundNotification() {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
+        if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "DivePilot screen", NotificationManager.IMPORTANCE_LOW)
         )
-        val notif: Notification = Notification.Builder(this, CHANNEL)
+        val notif: Notification = notificationBuilder()
             .setContentTitle("DivePilot screen দেখছে")
             .setContentText("STOP চাপলে বা app থেকে বন্ধ করলে থামবে")
             .setSmallIcon(android.R.drawable.ic_menu_camera)

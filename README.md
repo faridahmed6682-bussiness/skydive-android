@@ -76,3 +76,17 @@ Android-এর accessibility সীমার কারণে desktop Skydive-এ
   (Keystore-encrypted).
 - Floating bubble/icon is hidden by default (toggle in app); STOP remains via
   notification STOP action, in-app STOP, and voice "থামো".
+
+## Skydive-on-Android feasibility (researched 2026-12-20)
+Possible: realtime voice (Gemini Live), screen seeing (MediaProjection +
+accessibility element tree), tap/type/swipe/back/home (accessibility gestures),
+overlay pointer/annotation, approval gates, interrupt, app launching, training.
+Android limits (cannot be bypassed without root): FLAG_SECURE screens
+(banking/DRM) capture black; biometric prompts cannot be spoofed; MediaProjection
+needs per-session user consent (Android 14+ single-use token, FGS type required,
+single-app capture option); background microphone FGS cannot start from
+background on Android 14+ (start Live while app is foreground); games/canvas/
+Flutter-without-semantics expose little accessibility tree (screenshot+vision
+fallback); sideloaded accessibility may need restricted-settings allowance.
+So: near-Skydive for normal apps, not exact parity on secure/biometric screens.
+minSdk 24 (Android 7+) for old phones; APK stays lightweight (~250KB).

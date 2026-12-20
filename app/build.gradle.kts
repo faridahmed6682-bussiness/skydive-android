@@ -9,7 +9,7 @@ android {
     compileSdk = 34
     defaultConfig {
         applicationId = "com.farid.divepilot"
-        minSdk = 26
+        minSdk = 24 // Android 7+ : lightweight, old phones supported
         targetSdk = 34
         versionCode = ciVersionCode
         versionName = ciVersionName

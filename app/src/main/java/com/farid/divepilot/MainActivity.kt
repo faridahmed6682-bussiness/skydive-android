@@ -358,7 +358,7 @@ class MainActivity : Activity() {
             setTextColor(ink); isChecked = settings.showBubble
             setOnCheckedChangeListener { _, checked ->
                 settings.showBubble = checked
-                if (checked && overlay.canDraw()) overlay.showBubble() else overlay.hideBubble()
+                if (checked && this@MainActivity.overlay.canDraw()) this@MainActivity.overlay.showBubble() else this@MainActivity.overlay.hideBubble()
             }
         }
         root.addView(bubbleToggle)

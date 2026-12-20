@@ -14,12 +14,16 @@ import android.os.IBinder
 class LiveVoiceService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun notificationBuilder(): Notification.Builder =
+        if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
+        if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "DivePilot Live", NotificationManager.IMPORTANCE_LOW)
         )
-        val notification: Notification = Notification.Builder(this, CHANNEL)
+        val notification: Notification = notificationBuilder()
             .setContentTitle("🎙️ DivePilot Gemini Live")
             .setContentText("কথা শুনছে — বন্ধ করতে app থেকে Live বন্ধ করুন")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)

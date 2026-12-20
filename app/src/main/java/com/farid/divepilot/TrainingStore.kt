@@ -77,7 +77,7 @@ class TrainingStore(context: Context) {
 
     @Synchronized fun summary(): String {
         val apps = spots.values.map { it.pkg }.distinct().size
-        return "Training: ${spots.size}টা জায়গা, $appsটা app, ${screens.size}টা screen snapshot"
+        return "Training: ${spots.size}টা জায়গা, ${apps}টা app, ${screens.size}টা screen snapshot"
     }
 
     @Synchronized fun clear() { spots.clear(); screens.clear(); save() }
