@@ -137,7 +137,11 @@ class TrainingStore(context: Context) {
         } finally { put.disconnect() }
     }
 
+    @Volatile private var lastSaveMs = 0L
     @Synchronized private fun save() {
+        val now = System.currentTimeMillis()
+        if (now - lastSaveMs < 2000) return // debounce: clicks come in bursts
+        lastSaveMs = now
         try { file.writeText(exportJson()) } catch (_: Exception) {}
     }
 

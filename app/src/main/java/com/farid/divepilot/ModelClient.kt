@@ -73,13 +73,13 @@ object ModelClient {
     }
 
     fun screenshotBase64(bitmap: Bitmap): String {
-        val maxW = 900
+        val maxW = 720
         val scaled = if (bitmap.width > maxW) {
             val h = (bitmap.height.toFloat() * maxW / bitmap.width).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(bitmap, maxW, h, true)
         } else bitmap
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 62, out)
         if (scaled !== bitmap) scaled.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
@@ -123,7 +123,7 @@ Rules:
         val body = JSONObject().apply {
             put("model", model)
             put("temperature", 0)
-            put("max_tokens", 900)
+            put("max_tokens", 500)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system"); put("content", systemPrompt())
@@ -144,8 +144,8 @@ Rules:
         }
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 30_000
-            readTimeout = 90_000
+            connectTimeout = 15_000
+            readTimeout = 60_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             if (apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer $apiKey")

@@ -145,7 +145,7 @@ class CaptureService : Service() {
                     image.close()
                 }
             }
-            Thread.sleep(120)
+            Thread.sleep(60)
         }
         // Reject stale frames (>3s): acting on an old screen is worse than retrying.
         if (System.currentTimeMillis() - lastFrameAtMs > 3000) return null

@@ -70,7 +70,7 @@ class AgentEngine(
                 // Let animations settle, and keep our own status pill out of the shot briefly.
                 overlay.hideStatus(); overlay.hideMarker(); overlay.hidePointer()
                 overlay.setBubbleVisible(false)
-                Thread.sleep(if (step == 1) 1200 else 450)
+                Thread.sleep(if (step == 1) 900 else 250)
                 if (stopRequested) return
                 var bitmap = capture.captureBitmap()
                 if (bitmap == null) { Thread.sleep(800); bitmap = capture.captureBitmap() }
@@ -141,7 +141,7 @@ class AgentEngine(
                     action.action in setOf("tap", "long_press", "type")
                 ) {
                     overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
-                    Thread.sleep(700)
+                    Thread.sleep(400)
                 }
                 if (needsGate) {
                     val approved = awaitApproval(action, targetText)
@@ -185,7 +185,7 @@ class AgentEngine(
                 }
                 history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
                 if (!ok) log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
-                Thread.sleep(900)
+                Thread.sleep(500)
             }
             fail("ধাপের limit শেষ — কাজ অসম্পূর্ণ থাকতে পারে")
         } finally {
@@ -196,9 +196,10 @@ class AgentEngine(
         }
     }
 
+    private val trainingStore by lazy { TrainingStore(context) }
     private fun learnedText(): String {
         val spots = try {
-            TrainingStore(context).spotsFor(PilotAccessibilityService.currentPackage).take(30)
+            trainingStore.spotsFor(PilotAccessibilityService.currentPackage).take(30)
         } catch (_: Exception) { emptyList() }
         if (spots.isEmpty()) return ""
         return "Learned locations in this app (training, use these exact centres):\n" +
