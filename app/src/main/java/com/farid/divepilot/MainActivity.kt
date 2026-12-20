@@ -486,10 +486,12 @@ class MainActivity : ComponentActivity() {
                         baseUrl.contains("generativelanguage.googleapis.com", true) -> settings.geminiKey()
                         baseUrl.contains("api.groq.com", true) -> settings.groqKey()
                         baseUrl.contains("openrouter.ai", true) -> settings.openRouterKey()
-                        else -> settings.apiKey()
+                        else -> FreeProviders.all.firstOrNull {
+                            val host = java.net.URI(it.baseUrl).host
+                            host != null && baseUrl.contains(host, true)
+                        }?.let { settings.keyPool(it.id).firstOrNull() }.orEmpty()
                     }
                 }
-                .ifBlank { settings.apiKey() }
             appendLog("🧪 Test চলছে…")
             Thread {
                 val result = try {

@@ -19,7 +19,8 @@ import java.util.concurrent.TimeUnit
 
 class ModelException(message: String, val httpCode: Int = 0) : Exception(message)
 
-data class ModelLane(val label: String, val baseUrl: String, val model: String, val apiKey: String)
+data class ModelLane(val label: String, val baseUrl: String, val model: String, val apiKey: String,
+                     val priority: Int = 0, val vision: Boolean = true)
 
 data class LaneHealth(
     val label: String,
@@ -102,6 +103,8 @@ object FailoverPolicy {
     fun chatCompletionsUrl(baseUrl: String): String {
         val clean = baseUrl.trim().trimEnd('/')
         return if (clean.endsWith("/chat/completions", ignoreCase = true)) clean
+        else if (clean.contains("text.pollinations.ai", ignoreCase = true) &&
+            clean.endsWith("/openai", ignoreCase = true)) clean
         else "$clean/chat/completions"
     }
 }
@@ -245,11 +248,14 @@ object ModelClient {
         onTiming: (String, Long) -> Unit = { _, _ -> },
         tokenSaver: Boolean = true
     ): AgentAction {
-        if (lanes.isEmpty()) throw ModelException("কোনো API key নেই — Gemini/Groq/OpenRouter key বসান")
+        if (lanes.isEmpty()) throw ModelException("কোনো lane নেই — key বসান বা keyless lane চালু করুন")
         val now = System.currentTimeMillis()
+        // Clean lanes first, caution (train-on-prompts) last: priority group
+        // dominates latency so a fast caution lane never jumps the queue.
         val ordered = lanes.sortedWith(
             compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
                 .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
+                .thenBy { it.priority }
                 .thenBy { keyLastUsedSeq[keyId(it)] ?: 0L }
                 .thenBy { laneScore(laneId(it)) }
         )
@@ -275,9 +281,13 @@ object ModelClient {
             keyLastUsedSeq[kid] = roundRobinSeq.incrementAndGet()
             return try {
                 val action = nextAction(
-                    lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText, jpegBase64,
+                    lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText,
+                    if (lane.vision) jpegBase64 else null,
                     tokenSaver = tokenSaver
                 )
+                if (action.action == "need_screenshot" && !lane.vision && jpegBase64 != null) {
+                    throw ModelException("text lane screenshot চেয়েছে — vision lane-এ যাচ্ছি")
+                }
                 val elapsed = System.currentTimeMillis() - t0
                 clearFailureOnSuccess(lane)
                 recordLatency(lid, elapsed)

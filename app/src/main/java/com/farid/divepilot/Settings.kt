@@ -65,7 +65,7 @@ object BulkKeyParser {
             var line = trimmed
             var provider: String? = null
             val colon = line.indexOf(':')
-            if (colon in 2..12) {
+            if (colon in 2..16) {
                 val tag = line.substring(0, colon).lowercase().replace("-", "").replace("_", "")
                 provider = when (tag) {
                     "gemini", "google" -> "gemini"
@@ -74,7 +74,7 @@ object BulkKeyParser {
                     "sambanova", "samba" -> "sambanova"
                     "nvidia", "nim" -> "nvidia"
                     "zai", "glm", "zhipu" -> "zai"
-                    else -> null
+                    else -> FreeProviders.ids.firstOrNull { it.replace("-", "") == tag }
                 }
                 if (provider != null) line = line.substring(colon + 1).trim()
             }
@@ -106,6 +106,69 @@ object BulkKeyParser {
         parse(text, defaultProvider).byProvider.entries.flatMap { (provider, keys) ->
             keys.map { "$provider:$it" }
         }.joinToString("\n")
+}
+
+/** One free provider lane family. vision=false lanes never receive screenshots. */
+data class FreeProvider(
+    val id: String, val label: String, val baseUrl: String,
+    val models: List<Pair<String, String>>, val priority: Int,
+    val vision: Boolean = false, val keyless: Boolean = false, val caution: Boolean = false,
+    val visionModels: Set<String> = emptySet()
+)
+
+/**
+ * All Website Builder free lanes + Gemini/Groq/OpenRouter/NVIDIA.
+ * Keys are NEVER in the APK: keyed lanes run only with keys the user
+ * bulk-imports in-app (Keystore-encrypted); keyless lanes need no key.
+ * Caution (may train on prompts) lanes sort last via priority.
+ */
+object FreeProviders {
+    val all = listOf(
+        FreeProvider("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", listOf(
+            "Gemini 3.5 Flash-Lite" to "gemini-3.5-flash-lite",
+            "Gemini 3.8 Flash" to "gemini-3.8-flash",
+            "Gemini 4 Hydrogen" to "gemini-4-hydrogen",
+            "Gemini 3.6 Flash" to "gemini-3.6-flash",
+            "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite"), 5, vision = true, visionModels = setOf("gemini-3.5-flash-lite","gemini-3.8-flash","gemini-4-hydrogen","gemini-3.6-flash","gemini-3.1-flash-lite")),
+        FreeProvider("zai", "Z.ai GLM", "https://api.z.ai/api/paas/v4", listOf(
+            "Z.ai GLM-4.7 Flash" to "glm-4.7-flash",
+            "Z.ai GLM-4.5 Flash" to "glm-4.5-flash",
+            "Z.ai GLM-4.6V Flash" to "glm-4.6v-flash"), 10, vision = true, visionModels = setOf("glm-4.6v-flash")),
+        FreeProvider("groq", "Groq Cloud", "https://api.groq.com/openai/v1", listOf(
+            "Groq Cloud Qwen 3.8" to "qwen/qwen3.8-27b",
+            "Groq Cloud Llama 4 Maverick" to "meta-llama/llama-4-maverick-17b-128e-instruct",
+            "Groq Cloud Llama 4 Scout" to "meta-llama/llama-4-scout-17b-16e-instruct"), 15, vision = true, visionModels = setOf("qwen/qwen3.8-27b","meta-llama/llama-4-maverick-17b-128e-instruct","meta-llama/llama-4-scout-17b-16e-instruct")),
+        FreeProvider("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", listOf(
+            "OpenRouter Free Auto" to "openrouter/free",
+            "OpenRouter Gemma 4 31B" to "google/gemma-4-31b-it:free",
+            "OpenRouter Gemma 4 26B" to "google/gemma-4-26b-a4b-it:free",
+            "OpenRouter Nemotron VL" to "nvidia/nemotron-3.5-super-vl:free"), 18, vision = true, visionModels = setOf("google/gemma-4-31b-it:free","google/gemma-4-26b-a4b-it:free","nvidia/nemotron-3.5-super-vl:free")),
+        FreeProvider("freeai", "FreeAI", "https://www.freeai.com/api/v1", listOf(
+            "FreeAI Nemotron Lightning" to "nemotron-3.5-lightning-free"), 20),
+        FreeProvider("sambanova", "SambaNova", "https://api.sambanova.ai/v1", listOf(
+            "SambaNova Gemma4" to "gemma-4-31B-it",
+            "SambaNova gpt-oss-120b" to "gpt-oss-120b",
+            "SambaNova GLM-5.3" to "GLM-5.3"), 45, vision = true, visionModels = setOf("gemma-4-31B-it")),
+        FreeProvider("bazaarlink", "BazaarLink", "https://api.bazaarlink.ai/v1", listOf(
+            "BazaarLink DeepSeek Flash" to "deepseek/deepseek-flash-free"), 47),
+        FreeProvider("nvidia", "NVIDIA", "https://integrate.api.nvidia.com/v1", listOf(
+            "NVIDIA Nemotron VL" to "nvidia/nemotron-3.5-super-vl-120b-a12b"), 55, vision = true, visionModels = setOf("nvidia/nemotron-3.5-super-vl-120b-a12b")),
+        FreeProvider("kilo", "Kilo Gateway", "https://ai-gateway.kilo.ai/api/v1", listOf(
+            "Kilo Nemotron VL (keyless)" to "nvidia/nemotron-3.5-super-vl:free",
+            "Kilo Auto Free (keyless)" to "kilo-auto/free"), 200, vision = true, keyless = true, caution = true, visionModels = setOf("nvidia/nemotron-3.5-super-vl:free")),
+        FreeProvider("xkiro", "xKiro", "https://api.xkiro.com/v1", listOf(
+            "xKiro Qwen Omni Flash" to "qwen/qwen3.8-omni-flash:free"), 201, caution = true),
+        FreeProvider("agnes", "Agnes AI", "https://apihub.agnes-ai.com/v1", listOf(
+            "Agnes 3.0 Flash" to "agnes-3.0-flash",
+            "Agnes 2.5 Flash" to "agnes-2.5-flash"), 202, caution = true),
+        FreeProvider("aihorde", "AI Horde", "https://oai.aihorde.net/v1", listOf(
+            "AI Horde Apertus (keyless)" to "koboldcpp/Apertus-v1.5-8B"), 90, keyless = true),
+        FreeProvider("nara", "NaraRouter", "https://router.bynara.id/v1", listOf(
+            "NaraRouter GLM Flash" to "glm-5.3-flash-free"), 203, caution = true),
+        FreeProvider("sealion", "SEA-LION", "https://api.sea-lion.ai/v1", listOf(
+            "SEA-LION Qwen 27B" to "aisingapore/Qwen-SEA-LION-v4.5-27B-IT"), 97),
+    )
+    val ids: List<String> = all.map { it.id }
 }
 
 object Presets {
@@ -188,6 +251,16 @@ object Presets {
             "nvidia/nemotron-3.5-super-vl-120b-a12b", "build.nvidia.com free catalog।"),
         ModelPreset("Z.ai GLM Vision (free)", "https://api.z.ai/api/paas/v4",
             "glm-4.6v-flash", "GLM Flash free।"),
+        ModelPreset("FreeAI Nemotron (free)", "https://www.freeai.com/api/v1",
+            "nemotron-3.5-lightning-free", "freeai:KEY bulk import করুন।"),
+        ModelPreset("Kilo Nemotron VL (keyless free)", "https://ai-gateway.kilo.ai/api/v1",
+            "nvidia/nemotron-3.5-super-vl:free", "Key লাগে না; prompt শিখতে পারে — সতর্ক lane, সবার শেষে।"),
+        ModelPreset("Agnes 3.0 Flash (free, caution)", "https://apihub.agnes-ai.com/v1",
+            "agnes-3.0-flash", "agnes:KEY; prompt শিখতে পারে — সতর্ক lane।"),
+        ModelPreset("BazaarLink DeepSeek (free)", "https://api.bazaarlink.ai/v1",
+            "deepseek/deepseek-flash-free", "bazaarlink:KEY bulk import করুন।"),
+        ModelPreset("xKiro Qwen Omni (free, caution)", "https://api.xkiro.com/v1",
+            "qwen/qwen3.8-omni-flash:free", "xkiro:KEY; সতর্ক lane।"),
         ModelPreset("Open-AutoGLM (AutoGLM-Phone-9B)", "",
             "autoglm-phone-9b", "নিজের Open-AutoGLM / vLLM endpoint URL বসান।"),
         ModelPreset("Custom (OpenAI-compatible)", "", "", "নিজের base URL + model বসান।")
@@ -330,12 +403,11 @@ class Settings(context: Context) {
     }
 
     fun poolCounts(): Map<String, Int> =
-        listOf("gemini", "groq", "openrouter", "sambanova", "nvidia", "zai")
-            .associateWith { keyPool(it).size }.filterValues { it > 0 }
+        FreeProviders.ids.associateWith { keyPool(it).size }.filterValues { it > 0 }
 
     /**
      * Bulk import: one key per line. Optional "provider:key" prefix
-     * (gemini/groq/openrouter/sambanova/nvidia/zai); otherwise auto-detect
+     * (any FreeProviders id: freeai/agnes/bazaarlink/kilo/xkiro/aihorde/nara/sealion/zai/...); otherwise auto-detect
      * by prefix (AIza/AQ.=Gemini, gsk_=Groq, sk-or=OpenRouter, nvapi=NVIDIA).
      * Returns imported count per provider. Keys never logged/shown.
      */
@@ -353,7 +425,7 @@ class Settings(context: Context) {
     }
 
     fun clearKeyPools() {
-        for (provider in listOf("gemini", "groq", "openrouter", "sambanova", "nvidia", "zai")) {
+        for (provider in FreeProviders.ids) {
             prefs.edit().remove("pool_${provider}Enc").apply()
         }
     }
@@ -365,49 +437,43 @@ class Settings(context: Context) {
      */
     fun lanes(): List<ModelLane> {
         val out = ArrayList<ModelLane>()
-        fun add(label: String, base: String, model: String, key: String) {
-            if (base.isBlank() || model.isBlank() || key.isBlank()) return
+        fun add(label: String, base: String, model: String, key: String,
+                priority: Int = 0, vision: Boolean = true, keyless: Boolean = false) {
+            if (base.isBlank() || model.isBlank()) return
+            if (key.isBlank() && !keyless) return
             if (out.any { it.baseUrl == base && it.model == model && it.apiKey == key }) return
-            out.add(ModelLane(label, base, model, key))
+            out.add(ModelLane(label, base, model, key, priority, vision))
         }
-        val primaryOrGemini = apiKey().ifBlank {
-            if (baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)) geminiKey() else ""
+        // Selected inherits its provider tier/vision; a stored generic key is
+        // never sent to a known free-provider host (key-leak guard).
+        val matched = FreeProviders.all.firstOrNull {
+            val host = java.net.URI(it.baseUrl).host
+            host != null && baseUrl.contains(host, ignoreCase = true)
         }
-        add("Selected ($model)", baseUrl, model, primaryOrGemini)
-        val catalog: List<Triple<String, String, List<Pair<String, String>>>> = listOf(
-            Triple("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", listOf(
-                "Gemini 3.5 Flash-Lite" to "gemini-3.5-flash-lite",
-                "Gemini 3.8 Flash" to "gemini-3.8-flash",
-                "Gemini 4 Hydrogen" to "gemini-4-hydrogen",
-                "Gemini 3.6 Flash" to "gemini-3.6-flash",
-                "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite"
-            )),
-            Triple("groq", "https://api.groq.com/openai/v1", listOf(
-                "Groq Cloud Qwen 3.8" to "qwen/qwen3.8-27b",
-                "Groq Cloud Llama 4 Maverick" to "meta-llama/llama-4-maverick-17b-128e-instruct",
-                "Groq Cloud Llama 4 Scout" to "meta-llama/llama-4-scout-17b-16e-instruct"
-            )),
-            Triple("openrouter", "https://openrouter.ai/api/v1", listOf(
-                "OpenRouter Free Auto" to "openrouter/free",
-                "OpenRouter Gemma 4 31B" to "google/gemma-4-31b-it:free",
-                "OpenRouter Gemma 4 26B" to "google/gemma-4-26b-a4b-it:free",
-                "OpenRouter Nemotron VL" to "nvidia/nemotron-3.5-super-vl:free"
-            )),
-            Triple("sambanova", "https://api.sambanova.ai/v1", listOf(
-                "SambaNova Gemma4" to "gemma-4-31B-it"
-            )),
-            Triple("nvidia", "https://integrate.api.nvidia.com/v1", listOf(
-                "NVIDIA Nemotron VL" to "nvidia/nemotron-3.5-super-vl-120b-a12b"
-            )),
-            Triple("zai", "https://api.z.ai/api/paas/v4", listOf(
-                "Z.ai GLM-4.6V Flash" to "glm-4.6v-flash"
-            ))
-        )
-        for ((provider, base, models) in catalog) {
-            val keys = keyPool(provider)
-            for ((label, m) in models) {
-                for ((i, key) in keys.withIndex()) {
-                    add(if (keys.size > 1) "$label #${i + 1}" else label, base, m, key)
+        val selectedKey = when {
+            matched == null -> apiKey()
+            matched.keyless -> "divepilot-free"
+            else -> keyPool(matched.id).firstOrNull().orEmpty()
+        }
+        add("Selected ($model)", baseUrl, model, selectedKey,
+            priority = matched?.priority ?: 30,
+            vision = if (matched == null) true else model in matched.visionModels,
+            keyless = matched?.keyless == true)
+        for (p in FreeProviders.all) {
+            val keys = keyPool(p.id)
+            if (p.keyless) {
+                for ((label, m) in p.models) {
+                    // any-string auth lanes (Kilo/UncloseAI/AI Horde) need a
+                    // non-secret placeholder bearer; Pollinations needs none.
+                    val anon = if (p.id == "pollinations") "" else "divepilot-free"
+                    add(label, p.baseUrl, m, anon, p.priority, m in p.visionModels, keyless = true)
+                }
+            }
+            for ((label, m) in p.models) {
+                for ((i, rawKey) in keys.withIndex()) {
+                    val base = p.baseUrl
+                    val key = rawKey
+                    add(if (keys.size > 1) "$label #${i + 1}" else label, base, m, key, p.priority, m in p.visionModels)
                 }
             }
         }

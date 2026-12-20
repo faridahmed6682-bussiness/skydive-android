@@ -1,0 +1,43 @@
+package com.farid.divepilot
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FreeProvidersTest {
+    @Test fun onlyWorkingEightPlusZaiAndCore() {
+        val expected = listOf(
+            "gemini", "groq", "openrouter", "sambanova", "nvidia", "zai",
+            "freeai", "agnes", "bazaarlink", "kilo", "xkiro", "aihorde",
+            "nara", "sealion"
+        )
+        assertEquals(expected.toSet(), FreeProviders.ids.toSet())
+        assertEquals(FreeProviders.ids.size, FreeProviders.ids.toSet().size)
+    }
+
+    @Test fun cautionLanesAreFinalTier() {
+        val cleanMax = FreeProviders.all.filter { !it.caution }.maxOf { it.priority }
+        assertTrue(FreeProviders.all.filter { it.caution }.all { it.priority > cleanMax })
+        assertEquals(
+            setOf("kilo", "aihorde"),
+            FreeProviders.all.filter { it.keyless }.map { it.id }.toSet()
+        )
+    }
+
+    @Test fun perModelVision() {
+        val zai = FreeProviders.all.first { it.id == "zai" }
+        assertFalse("glm-4.5-flash" in zai.visionModels)
+        assertTrue("glm-4.6v-flash" in zai.visionModels)
+        for (id in listOf("sealion", "aihorde", "freeai", "agnes", "bazaarlink", "xkiro", "nara")) {
+            assertTrue(id, FreeProviders.all.first { it.id == id }.visionModels.isEmpty())
+        }
+    }
+
+    @Test fun everyProviderHasHttpsBaseAndModel() {
+        for (p in FreeProviders.all) {
+            assertTrue(p.id, p.baseUrl.startsWith("https://"))
+            assertTrue(p.id, p.models.isNotEmpty() && p.models.all { it.second.isNotBlank() })
+        }
+    }
+}

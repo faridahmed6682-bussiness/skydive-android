@@ -99,7 +99,16 @@ private val primaryProviders = listOf(
         subtitle = "Free Router, Gemma 4 ও Nemotron — sk-or-",
         hint = "sk-or-v1-... (১টি অথবা প্রতি লাইনে ১টি করে অনেক key)",
         accent = PilotEmerald
-    )
+    ),
+    ProviderOption("freeai", "FreeAI (free)", "Nemotron Lightning — freeai:KEY", "প্রতি লাইনে ১টি key", PilotEmerald),
+    ProviderOption("bazaarlink", "BazaarLink (free)", "DeepSeek Flash free", "প্রতি লাইনে ১টি key", PilotCyan),
+    ProviderOption("sealion", "SEA-LION (free)", "Qwen SEA-LION 27B, text-only", "প্রতি লাইনে ১টি key", PilotCyan),
+    ProviderOption("zai", "Z.ai GLM (free)", "GLM Flash, প্রতিদিন reset", "প্রতি লাইনে ১টি key", PilotAmber),
+    ProviderOption("sambanova", "SambaNova (free)", "Gemma 4 vision", "প্রতি লাইনে ১টি key", PilotCyan),
+    ProviderOption("nvidia", "NVIDIA (free)", "Nemotron VL vision — nvapi-", "nvapi-... প্রতি লাইনে ১টি", PilotEmerald),
+    ProviderOption("agnes", "Agnes AI (free, সতর্ক)", "Prompt শিখতে পারে — সবার শেষে", "প্রতি লাইনে ১টি key", PilotAmber),
+    ProviderOption("xkiro", "xKiro (free, সতর্ক)", "Qwen Omni Flash — সবার শেষে", "প্রতি লাইনে ১টি key", PilotAmber),
+    ProviderOption("nara", "NaraRouter (free, সতর্ক)", "GLM Flash — সবার শেষে", "প্রতি লাইনে ১টি key", PilotAmber)
 )
 
 private fun providerDisplayName(provider: String): String = when (provider.lowercase()) {
@@ -109,6 +118,14 @@ private fun providerDisplayName(provider: String): String = when (provider.lower
     "sambanova" -> "SambaNova"
     "nvidia" -> "NVIDIA"
     "zai" -> "Z.ai"
+    "freeai" -> "FreeAI"
+    "bazaarlink" -> "BazaarLink"
+    "sealion" -> "SEA-LION"
+    "agnes" -> "Agnes AI"
+    "xkiro" -> "xKiro"
+    "nara" -> "NaraRouter"
+    "kilo" -> "Kilo (keyless)"
+    "aihorde" -> "AI Horde (keyless)"
     else -> provider.replaceFirstChar { it.uppercase() }
 }
 

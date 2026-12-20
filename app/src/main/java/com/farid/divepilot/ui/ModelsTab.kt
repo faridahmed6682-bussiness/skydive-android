@@ -685,7 +685,7 @@ fun ModelsTab(
                 }
             }
         } else {
-            state.lanes.take(15).forEach { lane ->
+            state.lanes.take(40).forEach { lane ->
                 val cooling = lane.cooldownSec > 0
                 val badgeColor = when {
                     cooling -> PilotCoral
