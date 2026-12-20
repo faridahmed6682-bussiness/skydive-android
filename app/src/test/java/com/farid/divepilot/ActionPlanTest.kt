@@ -648,6 +648,35 @@ class GeminiKeyResolverTest {
             FailoverPolicy.chatCompletionsUrl("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions/")
         )
     }
+
+    @Test fun supportsAqAndAizaGeminiKeysAndProviderPresets() {
+        assertTrue(GeminiKeyResolver.isGeminiKey("AIzaSyD1234567890"))
+        assertTrue(GeminiKeyResolver.isGeminiKey("AQ.Ab8RN6abcdef123456"))
+        assertFalse(GeminiKeyResolver.isGeminiKey("gsk_1234567890"))
+        assertFalse(GeminiKeyResolver.isGeminiKey("sk-or-v1-12345"))
+
+        // AQ. key placed in Primary slot on a non-Gemini URL still activates Gemini Live
+        assertEquals(
+            "AQ.Ab8RN6testKey999",
+            GeminiKeyResolver.resolve(
+                dedicatedKey = "",
+                primaryKey = " AQ.Ab8RN6testKey999 ",
+                baseUrl = "https://api.groq.com/openai/v1",
+                poolKeys = emptyList()
+            )
+        )
+
+        val groqModels = Presets.all.filter { it.baseUrl.contains("api.groq.com") }.map { it.model }
+        assertTrue("qwen/qwen3.8-27b" in groqModels)
+        assertTrue("meta-llama/llama-4-maverick-17b-128e-instruct" in groqModels)
+        assertTrue("meta-llama/llama-4-scout-17b-16e-instruct" in groqModels)
+
+        val orModels = Presets.all.filter { it.baseUrl.contains("openrouter.ai") }.map { it.model }
+        assertTrue("openrouter/free" in orModels)
+        assertTrue("google/gemma-4-31b-it:free" in orModels)
+        assertTrue("google/gemma-4-26b-a4b-it:free" in orModels)
+        assertTrue("nvidia/nemotron-3.5-super-vl:free" in orModels)
+    }
 }
 
 

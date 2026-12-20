@@ -319,7 +319,11 @@ object AppLauncher {
                         "sound" -> AndroidSettings.ACTION_SOUND_SETTINGS
                         "airplane" -> AndroidSettings.ACTION_AIRPLANE_MODE_SETTINGS
                         "location" -> AndroidSettings.ACTION_LOCATION_SOURCE_SETTINGS
-                        "notifications" -> AndroidSettings.ACTION_ALL_APPS_NOTIFICATION_SETTINGS
+                        "notifications" -> if (android.os.Build.VERSION.SDK_INT >= 33) {
+                            AndroidSettings.ACTION_ALL_APPS_NOTIFICATION_SETTINGS
+                        } else {
+                            AndroidSettings.ACTION_SETTINGS
+                        }
                         "apps" -> AndroidSettings.ACTION_APPLICATION_SETTINGS
                         else -> AndroidSettings.ACTION_SETTINGS
                     }

@@ -18,6 +18,11 @@ data class ModelPreset(val name: String, val baseUrl: String, val model: String,
  * automatically powers Gemini Live without forcing duplicate key entry.
  */
 object GeminiKeyResolver {
+    fun isGeminiKey(key: String): Boolean {
+        val k = key.trim()
+        return k.startsWith("AIza") || k.startsWith("AQ.")
+    }
+
     fun resolve(
         dedicatedKey: String,
         primaryKey: String,
@@ -29,7 +34,7 @@ object GeminiKeyResolver {
         val primary = primaryKey.trim()
         if (primary.isNotBlank() && (
                 baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) ||
-                    primary.startsWith("AIza")
+                    isGeminiKey(primary)
                 )
         ) return primary
         return poolKeys.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
@@ -42,7 +47,7 @@ object Presets {
             "Gemini Flash-Lite (free, best)",
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "gemini-3.5-flash-lite",
-            "Google AI Studio থেকে free key নিন। দিনে ~500 action।"
+            "Google AI Studio থেকে AIza/AQ key দিন। দিনে ~500 action + Live।"
         ),
         ModelPreset(
             "Gemini Flash (hard screen)",
@@ -54,40 +59,68 @@ object Presets {
             "Gemini 4 Hydrogen (free)",
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "gemini-4-hydrogen",
-            "Free tier (Dec 2026 pricing page)। শক্তিশালী, limit কম হতে পারে।"
+            "Free tier; জটিল কাজের জন্য শক্তিশালী।"
         ),
         ModelPreset(
             "Gemini 3.6 Flash (free)",
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "gemini-3.6-flash",
-            "Free tier (Dec 2026)।"
+            "দ্রুত ভিশন + অ্যাকশন free tier।"
         ),
         ModelPreset(
             "Gemini 3.1 Flash-Lite (free)",
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "gemini-3.1-flash-lite",
-            "Free tier (Dec 2026)।"
+            "হালকা ও দ্রুত free tier।"
         ),
         ModelPreset(
-            "Groq Qwen Vision (free, fast)",
+            "Groq Cloud • Qwen 3.8 27B (vision, fast)",
             "https://api.groq.com/openai/v1",
             "qwen/qwen3.8-27b",
-            "console.groq.com থেকে free key। দ্রুত, limit কম।"
+            "console.groq.com থেকে gsk_ key — অতি দ্রুত LPU ভিশন।"
         ),
         ModelPreset(
-            "OpenRouter Gemma (free)",
+            "Groq Cloud • Llama 4 Maverick (vision)",
+            "https://api.groq.com/openai/v1",
+            "meta-llama/llama-4-maverick-17b-128e-instruct",
+            "Groq Cloud LPU-তে Meta Llama 4 Maverick মাল্টিমোডাল।"
+        ),
+        ModelPreset(
+            "Groq Cloud • Llama 4 Scout (fast vision)",
+            "https://api.groq.com/openai/v1",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "Groq Cloud-এ হালকা ও দ্রুত Llama 4 Scout ভিশন।"
+        ),
+        ModelPreset(
+            "OpenRouter • Auto Free Router (vision)",
+            "https://openrouter.ai/api/v1",
+            "openrouter/free",
+            "openrouter.ai থেকে sk-or key — সেরা available :free মডেল অটো বাছে।"
+        ),
+        ModelPreset(
+            "OpenRouter • Gemma 4 31B (free, vision)",
             "https://openrouter.ai/api/v1",
             "google/gemma-4-31b-it:free",
-            "openrouter.ai থেকে free key। দিনে ~50 action।"
+            "OpenRouter-এ শক্তিশালী Gemma 4 31B ভিশন (:free)।"
         ),
-        ModelPreset("OpenRouter Nemotron VL (free)", "https://openrouter.ai/api/v1",
-            "nvidia/nemotron-3.5-super-vl:free", "Free :free model (Dec 2026)।"),
+        ModelPreset(
+            "OpenRouter • Gemma 4 26B A4B (free, fast)",
+            "https://openrouter.ai/api/v1",
+            "google/gemma-4-26b-a4b-it:free",
+            "OpenRouter-এ দ্রুত MoE Gemma 4 26B ভিশন (:free)।"
+        ),
+        ModelPreset(
+            "OpenRouter • Nemotron 3.5 VL (free)",
+            "https://openrouter.ai/api/v1",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "NVIDIA Nemotron 3.5 Super VL GUI/স্ক্রিনশট (:free)।"
+        ),
         ModelPreset("SambaNova Gemma (free)", "https://api.sambanova.ai/v1",
             "gemma-4-31B-it", "Free tier, দিনে ~20/model।"),
         ModelPreset("NVIDIA Nemotron VL (free)", "https://integrate.api.nvidia.com/v1",
             "nvidia/nemotron-3.5-super-vl-120b-a12b", "build.nvidia.com free catalog।"),
         ModelPreset("Z.ai GLM Vision (free)", "https://api.z.ai/api/paas/v4",
-            "glm-4.6v-flash", "GLM Flash free (Dec 2026)।"),
+            "glm-4.6v-flash", "GLM Flash free।"),
         ModelPreset("Open-AutoGLM (AutoGLM-Phone-9B)", "",
             "autoglm-phone-9b", "নিজের Open-AutoGLM / vLLM endpoint URL বসান।"),
         ModelPreset("Custom (OpenAI-compatible)", "", "", "নিজের base URL + model বসান।")
@@ -246,7 +279,7 @@ class Settings(context: Context) {
                 if (provider != null) line = line.substring(colon + 1).trim()
             }
             if (provider == null) provider = when {
-                line.startsWith("AIza") -> "gemini"
+                GeminiKeyResolver.isGeminiKey(line) -> "gemini"
                 line.startsWith("gsk_") -> "groq"
                 line.startsWith("sk-or") -> "openrouter"
                 line.startsWith("nvapi-") -> "nvidia"
@@ -295,10 +328,14 @@ class Settings(context: Context) {
                 "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite"
             )),
             Triple("groq", "https://api.groq.com/openai/v1", listOf(
-                "Groq Qwen3.8" to "qwen/qwen3.8-27b"
+                "Groq Cloud Qwen 3.8" to "qwen/qwen3.8-27b",
+                "Groq Cloud Llama 4 Maverick" to "meta-llama/llama-4-maverick-17b-128e-instruct",
+                "Groq Cloud Llama 4 Scout" to "meta-llama/llama-4-scout-17b-16e-instruct"
             )),
             Triple("openrouter", "https://openrouter.ai/api/v1", listOf(
-                "OpenRouter Gemma4" to "google/gemma-4-31b-it:free",
+                "OpenRouter Free Auto" to "openrouter/free",
+                "OpenRouter Gemma 4 31B" to "google/gemma-4-31b-it:free",
+                "OpenRouter Gemma 4 26B" to "google/gemma-4-26b-a4b-it:free",
                 "OpenRouter Nemotron VL" to "nvidia/nemotron-3.5-super-vl:free"
             )),
             Triple("sambanova", "https://api.sambanova.ai/v1", listOf(

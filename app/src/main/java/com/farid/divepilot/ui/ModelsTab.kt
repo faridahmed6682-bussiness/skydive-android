@@ -156,6 +156,75 @@ fun ModelsTab(
             fieldColors = fieldColors
         )
 
+        val groqPresets = remember {
+            Presets.all.mapIndexedNotNull { idx, p ->
+                if (p.baseUrl.contains("api.groq.com")) {
+                    p.name.substringAfter("• ").substringBefore(" (") to idx
+                } else null
+            }
+        }
+        val openRouterPresets = remember {
+            Presets.all.mapIndexedNotNull { idx, p ->
+                if (p.baseUrl.contains("openrouter.ai")) {
+                    p.name.substringAfter("• ").substringBefore(" (") to idx
+                } else null
+            }
+        }
+
+        SectionLabel("Groq Cloud ও OpenRouter", accent = PilotCyan)
+
+        CloudProviderQuickCard(
+            providerTitle = "Groq Cloud (LPU Vision)",
+            subtitle = "Qwen 3.8 27B ও Llama 4 Maverick/Scout — অতি দ্রুত",
+            keySaved = state.hasGroqKey,
+            keyHint = "Groq API Key (gsk_…)",
+            models = groqPresets,
+            selectedPresetIdx = safeIdx,
+            keyInput = groqKey,
+            onKeyChange = { groqKey = it },
+            onSelectModel = { idx -> actions.onSelectPreset(idx) },
+            onSaveKey = {
+                actions.onSaveModels(baseUrl, model, "", "", groqKey.trim(), "", liveModel)
+                groqKey = ""
+            },
+            onTestModel = {
+                val targetIdx = if (groqPresets.any { it.second == safeIdx }) safeIdx
+                else groqPresets.firstOrNull()?.second ?: safeIdx
+                val preset = Presets.all[targetIdx]
+                actions.onTestSelectedModel(preset.baseUrl, preset.model, groqKey.trim())
+                groqKey = ""
+            },
+            accent = PilotCyan,
+            fieldColors = fieldColors,
+            tagPrefix = "groq"
+        )
+
+        CloudProviderQuickCard(
+            providerTitle = "OpenRouter (Free Router & Gemma 4)",
+            subtitle = "openrouter/free, Gemma 4 31B/26B ও Nemotron VL",
+            keySaved = state.hasOpenRouterKey,
+            keyHint = "OpenRouter Key (sk-or-…)",
+            models = openRouterPresets,
+            selectedPresetIdx = safeIdx,
+            keyInput = openRouterKey,
+            onKeyChange = { openRouterKey = it },
+            onSelectModel = { idx -> actions.onSelectPreset(idx) },
+            onSaveKey = {
+                actions.onSaveModels(baseUrl, model, "", "", "", openRouterKey.trim(), liveModel)
+                openRouterKey = ""
+            },
+            onTestModel = {
+                val targetIdx = if (openRouterPresets.any { it.second == safeIdx }) safeIdx
+                else openRouterPresets.firstOrNull()?.second ?: safeIdx
+                val preset = Presets.all[targetIdx]
+                actions.onTestSelectedModel(preset.baseUrl, preset.model, openRouterKey.trim())
+                openRouterKey = ""
+            },
+            accent = PilotEmerald,
+            fieldColors = fieldColors,
+            tagPrefix = "openrouter"
+        )
+
         SectionLabel("প্রাইমারি মডেল ও Failover")
 
         // Preset selector card
@@ -399,7 +468,7 @@ fun ModelsTab(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            "প্রতি লাইনে একটি key: AIza=Gemini (Live-সহ), gsk_=Groq, sk-or=OpenRouter, nvapi-=NVIDIA অথবা sambanova:KEY / zai:KEY",
+                            "প্রতি লাইনে একটি key: AIza বা AQ.=Gemini (Live-সহ), gsk_=Groq Cloud, sk-or=OpenRouter, nvapi-=NVIDIA অথবা sambanova:KEY / zai:KEY",
                             style = MaterialTheme.typography.bodySmall,
                             color = PilotMuted
                         )

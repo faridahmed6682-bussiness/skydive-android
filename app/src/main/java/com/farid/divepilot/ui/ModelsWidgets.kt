@@ -376,3 +376,152 @@ internal fun SecretField(
         modifier = fieldModifier
     )
 }
+
+@Composable
+internal fun CloudProviderQuickCard(
+    providerTitle: String,
+    subtitle: String,
+    keySaved: Boolean,
+    keyHint: String,
+    models: List<Pair<String, Int>>,
+    selectedPresetIdx: Int,
+    keyInput: String,
+    onKeyChange: (String) -> Unit,
+    onSelectModel: (Int) -> Unit,
+    onSaveKey: () -> Unit,
+    onTestModel: () -> Unit,
+    accent: Color,
+    fieldColors: TextFieldColors,
+    tagPrefix: String
+) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+        border = BorderStroke(
+            1.dp,
+            if (keySaved) PilotEmerald.copy(alpha = 0.45f) else CockpitBorder
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = providerTitle,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = PilotInk
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PilotMuted
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = (if (keySaved) PilotEmerald else PilotMuted).copy(alpha = 0.14f),
+                    border = BorderStroke(
+                        1.dp,
+                        (if (keySaved) PilotEmerald else PilotMuted).copy(alpha = 0.35f)
+                    )
+                ) {
+                    Text(
+                        text = if (keySaved) "সেভ আছে" else "ঐচ্ছিক",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (keySaved) PilotEmerald else PilotMuted,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            // Clickable model selector pills (auto-selects preset & fills Base URL + Model)
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                models.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        pair.forEach { (shortName, presetIdx) ->
+                            val active = selectedPresetIdx == presetIdx
+                            Surface(
+                                onClick = { onSelectModel(presetIdx) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (active) accent.copy(alpha = 0.18f) else CockpitSurfaceHigh,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (active) accent else CockpitBorder
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("${tagPrefix}_model_$presetIdx")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                ) {
+                                    Text(
+                                        text = shortName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (active) accent else PilotInk,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+
+            SecretField(
+                value = keyInput,
+                onValueChange = onKeyChange,
+                label = if (keySaved) "নতুন Key (বদলাতে লিখুন)" else keyHint,
+                colors = fieldColors,
+                testTag = "${tagPrefix}_key_input"
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onSaveKey,
+                    enabled = keyInput.isNotBlank(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .height(48.dp)
+                        .testTag("${tagPrefix}_save_btn")
+                ) {
+                    Text("Key সেভ করুন")
+                }
+                OutlinedButton(
+                    onClick = onTestModel,
+                    enabled = keySaved || keyInput.isNotBlank(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("${tagPrefix}_test_btn")
+                ) {
+                    Text("Test করুন")
+                }
+            }
+        }
+    }
+}
+

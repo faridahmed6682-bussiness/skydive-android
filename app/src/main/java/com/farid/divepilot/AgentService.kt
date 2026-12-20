@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import androidx.core.content.ContextCompat
 
 /**
  * Long-running work keeper: foreground service (specialUse — user-started
@@ -50,11 +51,12 @@ class AgentService : Service() {
             override fun onReceive(c: Context?, i: Intent?) { onStopAll?.invoke() }
         }
         stopReceiver = receiver
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(receiver, IntentFilter(MainActivity.ACTION_STOP_ALL), RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(receiver, IntentFilter(MainActivity.ACTION_STOP_ALL))
-        }
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(MainActivity.ACTION_STOP_ALL),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

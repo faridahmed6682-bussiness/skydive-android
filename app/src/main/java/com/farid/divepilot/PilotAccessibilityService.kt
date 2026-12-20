@@ -3,11 +3,15 @@ package com.farid.divepilot
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 class PilotAccessibilityService : AccessibilityService() {
+
+    private fun nodeHint(node: AccessibilityNodeInfo): String? =
+        if (Build.VERSION.SDK_INT >= 26) node.hintText?.toString() else null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -21,7 +25,7 @@ class PilotAccessibilityService : AccessibilityService() {
         val node = event.source ?: return
         if (node.isPassword || isSensitiveField(node)) return
         val label = listOfNotNull(
-            node.text?.toString(), node.contentDescription?.toString(), node.hintText?.toString()
+            node.text?.toString(), node.contentDescription?.toString(), nodeHint(node)
         ).firstOrNull { !it.isNullOrBlank() }?.trim() ?: return
         val bounds = android.graphics.Rect()
         node.getBoundsInScreen(bounds)
@@ -139,7 +143,7 @@ class PilotAccessibilityService : AccessibilityService() {
     fun isSensitiveField(node: AccessibilityNodeInfo): Boolean {
         if (node.isPassword) return true
         val label = listOfNotNull(
-            node.hintText?.toString(), node.contentDescription?.toString(),
+            nodeHint(node), node.contentDescription?.toString(),
             node.viewIdResourceName
         ).joinToString(" ").lowercase()
         return listOf("password", "passcode", "otp", "pin", "cvv", "secret",
@@ -159,7 +163,7 @@ class PilotAccessibilityService : AccessibilityService() {
             val label = listOfNotNull(
                 n.text?.toString()?.trim(),
                 n.contentDescription?.toString()?.trim(),
-                n.hintText?.toString()?.trim()
+                nodeHint(n)?.trim()
             ).filter { it.isNotEmpty() }.joinToString(" ")
             if (label.isNotEmpty() && label !in parts) parts.add(label)
             for (i in 0 until n.childCount) {
@@ -297,7 +301,7 @@ class PilotAccessibilityService : AccessibilityService() {
             val label = listOfNotNull(
                 node.text?.toString()?.trim(),
                 node.contentDescription?.toString()?.trim(),
-                node.hintText?.toString()?.trim()
+                nodeHint(node)?.trim()
             ).firstOrNull { !it.isNullOrEmpty() }.orEmpty()
             val resId = shortResId(node.viewIdResourceName)
             val state = nodeState(node)

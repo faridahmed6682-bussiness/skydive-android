@@ -104,6 +104,7 @@ class DivePilotImeService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        enterKey = null
         if (instance === this) instance = null
         super.onDestroy()
     }

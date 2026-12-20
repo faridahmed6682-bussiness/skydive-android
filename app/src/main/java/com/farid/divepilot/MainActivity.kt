@@ -19,6 +19,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableStateOf
+import androidx.core.content.ContextCompat
 import com.farid.divepilot.ui.DivePilotActions
 import com.farid.divepilot.ui.DivePilotApp
 import com.farid.divepilot.ui.DivePilotUiState
@@ -163,11 +164,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(stopReceiver, IntentFilter(ACTION_STOP_ALL), RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(stopReceiver, IntentFilter(ACTION_STOP_ALL))
-        }
+        ContextCompat.registerReceiver(
+            this,
+            stopReceiver,
+            IntentFilter(ACTION_STOP_ALL),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         val actions = buildActions()
         refreshAllState()
@@ -328,9 +330,7 @@ class MainActivity : ComponentActivity() {
             )
         },
         onRequestMic = {
-            if (Build.VERSION.SDK_INT >= 23) {
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
-            }
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
         },
         onStartCapture = { requestCapture() },
         onStopCapture = { CaptureService.stop(this); refreshAllState() },
@@ -355,7 +355,7 @@ class MainActivity : ComponentActivity() {
                 if (groqKey.isNotBlank()) settings.saveGroqKey(groqKey)
                 if (openRouterKey.isNotBlank()) settings.saveOpenRouterKey(openRouterKey)
                 val msg = if (geminiKey.isNotBlank() ||
-                    (mainKey.isNotBlank() && (baseUrl.contains("generativelanguage.googleapis.com", true) || mainKey.trim().startsWith("AIza")))
+                    (mainKey.isNotBlank() && (baseUrl.contains("generativelanguage.googleapis.com", true) || GeminiKeyResolver.isGeminiKey(mainKey)))
                 ) {
                     "সেভ হয়েছে — একই key-তে Vision ও Gemini Live চালু!"
                 } else {
@@ -394,17 +394,25 @@ class MainActivity : ComponentActivity() {
             settings.model = model
             if (mainKey.isNotBlank()) {
                 try {
-                    if (baseUrl.contains("generativelanguage.googleapis.com", true) || mainKey.trim().startsWith("AIza")) {
-                        settings.saveGeminiKey(mainKey)
-                    } else {
-                        settings.saveApiKey(mainKey)
+                    when {
+                        baseUrl.contains("generativelanguage.googleapis.com", true) || GeminiKeyResolver.isGeminiKey(mainKey) ->
+                            settings.saveGeminiKey(mainKey)
+                        baseUrl.contains("api.groq.com", true) || mainKey.trim().startsWith("gsk_") ->
+                            settings.saveGroqKey(mainKey)
+                        baseUrl.contains("openrouter.ai", true) || mainKey.trim().startsWith("sk-or") ->
+                            settings.saveOpenRouterKey(mainKey)
+                        else -> settings.saveApiKey(mainKey)
                     }
                 } catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@DivePilotActions }
             }
             val effectiveKey = mainKey.trim()
                 .ifBlank {
-                    if (baseUrl.contains("generativelanguage.googleapis.com", true)) settings.geminiKey()
-                    else settings.apiKey()
+                    when {
+                        baseUrl.contains("generativelanguage.googleapis.com", true) -> settings.geminiKey()
+                        baseUrl.contains("api.groq.com", true) -> settings.groqKey()
+                        baseUrl.contains("openrouter.ai", true) -> settings.openRouterKey()
+                        else -> settings.apiKey()
+                    }
                 }
                 .ifBlank { settings.apiKey() }
             appendLog("🧪 Test চলছে…")
@@ -483,7 +491,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshAllState() {
         val lanes = settings.lanes()
-        val micGranted = Build.VERSION.SDK_INT < 23 ||
+        val micGranted =
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val cp = try { CheckpointStore(this).load() } catch (_: Exception) { null }
         updateState {
@@ -539,7 +547,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun batteryExempt(): Boolean {
-        if (Build.VERSION.SDK_INT < 23) return true
         val pm = getSystemService(PowerManager::class.java) ?: return false
         return pm.isIgnoringBatteryOptimizations(packageName)
     }
@@ -629,9 +636,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startLive() {
-        if (Build.VERSION.SDK_INT >= 23 &&
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             toast("Mic অনুমতি দিন, তারপর আবার Live চালু করুন"); return
         }
@@ -803,9 +808,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startRecognizer() {
-        if (Build.VERSION.SDK_INT >= 23 &&
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             toast("Mic অনুমতি দিন, তারপর আবার চাপুন"); return
         }

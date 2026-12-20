@@ -69,6 +69,10 @@ class OverlayController(private val context: Context) {
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
+    private fun confirmHaptic(): Int =
+        if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM
+        else HapticFeedbackConstants.KEYBOARD_TAP
+
     fun showBubble() {
         if (bubble != null || !canDraw()) return
         val tv = TextView(context).apply {
@@ -367,6 +371,8 @@ class OverlayController(private val context: Context) {
         private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#22D3EE"); style = Paint.Style.STROKE; strokeWidth = 5f
         }
+        private val arrowPath = Path()
+        private var arrowPathDensity = 0f
         private var rippleT = 1f
         private var rippleAnimator: ValueAnimator? = null
 
@@ -387,18 +393,22 @@ class OverlayController(private val context: Context) {
                 canvas.drawCircle(6f * d, 4f * d, (6f + rippleT * 26f) * d, ripplePaint)
             }
             // Classic mouse arrow, tip at (6,4)dp.
-            val path = Path().apply {
-                moveTo(6f * d, 4f * d)
-                lineTo(6f * d, 34f * d)
-                lineTo(14.5f * d, 26.5f * d)
-                lineTo(19.5f * d, 40f * d)
-                lineTo(25f * d, 37.5f * d)
-                lineTo(20f * d, 24f * d)
-                lineTo(30f * d, 24f * d)
-                close()
+            if (d != arrowPathDensity) {
+                arrowPathDensity = d
+                arrowPath.apply {
+                    reset()
+                    moveTo(6f * d, 4f * d)
+                    lineTo(6f * d, 34f * d)
+                    lineTo(14.5f * d, 26.5f * d)
+                    lineTo(19.5f * d, 40f * d)
+                    lineTo(25f * d, 37.5f * d)
+                    lineTo(20f * d, 24f * d)
+                    lineTo(30f * d, 24f * d)
+                    close()
+                }
             }
-            canvas.drawPath(path, fill)
-            canvas.drawPath(path, stroke)
+            canvas.drawPath(arrowPath, fill)
+            canvas.drawPath(arrowPath, stroke)
         }
     }
 
@@ -490,7 +500,7 @@ class OverlayController(private val context: Context) {
                     marginStart = dp(8)
                 }
                 setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                    performHapticFeedback(confirmHaptic())
                     hideApprovalNow(); onResult(true)
                 }
             }
@@ -586,7 +596,7 @@ class OverlayController(private val context: Context) {
                     marginStart = dp(8)
                 }
                 setOnClickListener {
-                    performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                    performHapticFeedback(confirmHaptic())
                     hideTakeoverNow(); onResult(true)
                 }
             }

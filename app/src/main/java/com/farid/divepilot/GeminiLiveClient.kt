@@ -1,7 +1,8 @@
 package com.farid.divepilot
 
-import android.annotation.SuppressLint
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -10,7 +11,9 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.os.Build
 import android.util.Base64
+import androidx.core.content.ContextCompat
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -312,40 +315,58 @@ class GeminiLiveClient(
         }
     }
 
-    @SuppressLint("MissingPermission")
+    private fun assistantUsage(): Int =
+        if (Build.VERSION.SDK_INT >= 26) AudioAttributes.USAGE_ASSISTANT
+        else AudioAttributes.USAGE_MEDIA
+
     private fun requestAudioFocus() {
         try {
             val am = context.getSystemService(AudioManager::class.java) ?: return
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-                )
-                .setOnAudioFocusChangeListener { change ->
-                    when (change) {
-                        AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                            pausedByFocus = true
-                            log("🔇 অন্য app audio নিয়েছে — Live mic pause, ফিরলে আবার শুনবে")
-                        }
-                        AudioManager.AUDIOFOCUS_GAIN -> {
-                            if (pausedByFocus) {
-                                pausedByFocus = false
-                                log("🎙️ Audio focus ফিরেছে — Live mic আবার চালু")
-                            }
+            val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                        pausedByFocus = true
+                        log("🔇 অন্য app audio নিয়েছে — Live mic pause, ফিরলে আবার শুনবে")
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        if (pausedByFocus) {
+                            pausedByFocus = false
+                            log("🎙️ Audio focus ফিরেছে — Live mic আবার চালু")
                         }
                     }
                 }
-                .build()
-            audioFocus = req
-            am.requestAudioFocus(req)
+            }
+            if (Build.VERSION.SDK_INT >= 26) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(assistantUsage())
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+                    )
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build()
+                audioFocus = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    focusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
         } catch (_: Exception) {}
     }
 
     private fun abandonAudioFocus() {
         try {
             val am = context.getSystemService(AudioManager::class.java)
-            audioFocus?.let { am?.abandonAudioFocusRequest(it) }
+            if (Build.VERSION.SDK_INT >= 26) {
+                audioFocus?.let { am?.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am?.abandonAudioFocus(null)
+            }
         } catch (_: Exception) {}
         audioFocus = null
     }
@@ -360,7 +381,7 @@ class GeminiLiveClient(
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(assistantUsage())
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
                 )
                 .setAudioFormat(
@@ -386,6 +407,12 @@ class GeminiLiveClient(
             }
         }.apply { name = "divepilot-live-play"; isDaemon = true; start() }
 
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            log("❌ Mic অনুমতি নেই — Setup থেকে Mic চালু করুন, fallback voice ব্যবহার হবে")
+            stop(); return
+        }
         val minIn = AudioRecord.getMinBufferSize(
             16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
@@ -394,6 +421,8 @@ class GeminiLiveClient(
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minIn * 2
             )
+        } catch (_: SecurityException) {
+            null
         } catch (_: Exception) { null }
         if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
             try { rec?.release() } catch (_: Exception) {}
