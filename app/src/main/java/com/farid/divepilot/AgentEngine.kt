@@ -17,7 +17,8 @@ class AgentEngine(
     private val overlay: OverlayController,
     @Volatile var log: (String) -> Unit,
     @Volatile var speak: (String) -> Unit,
-    @Volatile var onFinished: () -> Unit = {}
+    @Volatile var onFinished: () -> Unit = {},
+    @Volatile var onStepUpdate: (step: Int, maxSteps: Int, detail: String, phase: String) -> Unit = { _, _, _, _ -> }
 ) {
     private val checkpoints = CheckpointStore(context)
     @Volatile private var outcome = "running" // running|done|paused|stopped
@@ -52,8 +53,9 @@ class AgentEngine(
         outcome = if (clearCheckpoint) "stopped" else "paused"
         if (clearCheckpoint) checkpoints.clear()
         ModelClient.cancelActive()
-        overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval()
-        overlay.showStatus("🛑 থামানো হয়েছে")
+        overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval(); overlay.hideTakeover(); overlay.hideDebugElements()
+        overlay.showStatus("🛑 থামানো হয়েছে", showStop = false)
+        onStepUpdate(0, settings.maxSteps, "থামানো হয়েছে", "idle")
         log("🛑 STOP — কাজ থামানো হয়েছে")
         speak("থামিয়ে দিলাম")
         main.postDelayed({ overlay.hideStatus() }, 1600)
@@ -133,12 +135,18 @@ class AgentEngine(
                 }
                 Thread.sleep(180)
             }
-            overlay.showStatus("🪂 ভাবছি…")
+            overlay.showStatus("🪂 ভাবছি…", showStop = true)
             val maxSteps = settings.maxSteps
+            var plan = HierarchicalPlanner.decompose(goal)
+            if (plan.isMultiStep) {
+                log("🧭 Plan (${plan.subgoals.size} ধাপ): ${plan.subgoals.joinToString(" → ")}")
+            }
+            onStepUpdate(resumeStep, maxSteps, goal, plan.activeSubgoal?.take(28) ?: "ভাবছি…")
             val endStep = resumeStep - 1 + maxSteps
             var lastSignature = ""
             var repeatCount = 0
             var forceScreenshot = false
+            var lastNoChange = false
             for (step in resumeStep..endStep) {
                 currentStep = step
                 if (stopRequested) return
@@ -151,28 +159,35 @@ class AgentEngine(
                 Thread.sleep(if (step == resumeStep) 180 else 80)
                 if (stopRequested) return
 
+                val beforePkg = PilotAccessibilityService.currentPackage
                 val screenElems = a11y.screenElements()
-                val elements = screenElems.joinToString("\n") { it.toPromptLine() }
+                val elementsText = screenElems.joinToString("\n") { it.toPromptLine() }
+                val richTree = isRichTextTree(elementsText)
                 val screenSig = TrainingContext.signature(screenElems)
-                val useTextOnly = !forceScreenshot && repeatCount < 2 && isRichTextTree(elements)
+                val useTextOnly = !forceScreenshot && repeatCount < 2 && richTree
                 forceScreenshot = false
 
                 var w: Int
                 var h: Int
                 var b64: String? = null
                 var blackFrame = false
+                var combinedElems: List<ScreenElement> = screenElems
 
                 if (useTextOnly) {
                     val size = a11y.realScreenSize()
                     w = size.first; h = size.second
-                    overlay.showStatus("⚡ ধাপ $step/$endStep — দ্রুত দেখছি…")
+                    if (settings.debugOverlay) overlay.showDebugElements(combinedElems)
+                    val phaseLabel = plan.activeSubgoal?.let { "⚡ ${it.take(24)}" } ?: "দ্রুত দেখছি…"
+                    overlay.showStatus("⚡ ধাপ $step/$endStep — দ্রুত দেখছি…", showStop = true)
+                    onStepUpdate(step, endStep, goal, phaseLabel)
                 } else {
                     val capture = CaptureService.instance
                     if (capture == null) {
                         fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
                     }
-                    // Hide our status pill/bubble out of the shot briefly.
+                    // Hide our status pill/bubble/debug overlay out of the shot briefly.
                     overlay.hideStatus()
+                    overlay.hideDebugElements()
                     overlay.setBubbleVisible(false)
                     var bitmap = capture.captureBitmap()
                     if (bitmap == null) { Thread.sleep(250); bitmap = capture.captureBitmap() }
@@ -184,22 +199,37 @@ class AgentEngine(
                     // Coordinate scaling must match the actual captured frame.
                     w = bitmap.width; h = bitmap.height
                     blackFrame = isNearBlack(bitmap)
-                    b64 = ModelClient.screenshotBase64(bitmap, if (blackFrame) emptyList() else screenElems)
+                    if (!blackFrame && !richTree && settings.omniParserUrl.isNotBlank()) {
+                        val rawJpeg = ModelClient.screenshotBase64(bitmap, emptyList())
+                        val visualElems = OmniParserClient.parseScreenshot(settings.omniParserUrl, rawJpeg)
+                        if (visualElems.isNotEmpty()) {
+                            combinedElems = screenElems + visualElems
+                            log("👁️ OmniParser: ${visualElems.size}টা visual element শনাক্ত")
+                        }
+                    }
+                    b64 = ModelClient.screenshotBase64(bitmap, if (blackFrame) emptyList() else combinedElems)
                     bitmap.recycle()
-                    if (blackFrame && elements.isBlank()) {
+                    if (blackFrame && elementsText.isBlank()) {
                         fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
                         return
                     }
-                    overlay.showStatus("🪂 ধাপ $step/$endStep — দেখছি…")
+                    if (settings.debugOverlay && !blackFrame) overlay.showDebugElements(combinedElems)
+                    val phaseLabel = plan.activeSubgoal?.let { "🪂 ${it.take(24)}" } ?: "স্ক্রিন দেখছি…"
+                    overlay.showStatus("🪂 ধাপ $step/$endStep — দেখছি…", showStop = true)
+                    onStepUpdate(step, endStep, goal, phaseLabel)
                 }
+                val combinedText = combinedElems.joinToString("\n") { it.toPromptLine() }
+                val skillBlock = AppSkillRegistry.promptFor(beforePkg, isStuck = repeatCount >= 2 || lastNoChange)
                 var usedLane = ""
                 var usedMs = 0L
                 val rawAction = try {
                     ModelClient.nextActionWithFailover(
                         settings.lanes(), goal, history,
-                        "Current app package: ${PilotAccessibilityService.currentPackage}\n" +
+                        "Current app package: $beforePkg\n" +
+                            plan.promptBlock() +
+                            skillBlock +
                             (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
-                            learnedText(screenSig) + elements, b64,
+                            learnedText(screenSig) + combinedText, b64,
                         log = { log(it) }, isStopped = { stopRequested },
                         onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms }
                     )
@@ -209,8 +239,11 @@ class AgentEngine(
                     fail("❌ Network/model error: ${e.message}"); return
                 }
                 if (stopRequested) return
-                val action = ActionParser.resolveTarget(rawAction, screenElems)
+                val action = ActionParser.resolveTarget(rawAction, combinedElems)
                 val timingTag = if (usedMs > 0) " [${usedMs}ms • $usedLane]" else ""
+                if (action.subgoal.isNotBlank()) {
+                    onStepUpdate(step, endStep, goal, action.subgoal.take(30))
+                }
                 if (action.action == "need_screenshot") {
                     if (b64 == null) {
                         forceScreenshot = true
@@ -260,8 +293,29 @@ class AgentEngine(
                         speak("আপনার সিদ্ধান্ত লাগবে, app-এ দেখুন")
                         return
                     }
+                    "takeover" -> {
+                        log("🖐️ Human Takeover: ${action.reason.ifBlank { "এই ধাপটি নিজে করুন" }}")
+                        onStepUpdate(step, endStep, goal, "Human Takeover অপেক্ষা করছে…")
+                        overlay.showStatus("🖐️ নিজে সম্পন্ন করুন…", showStop = true)
+                        speak("এই ধাপটা আপনি নিজে করে চালিয়ে যাও চাপুন")
+                        val resumed = awaitTakeover(action.reason)
+                        if (!resumed || stopRequested) {
+                            if (!stopRequested) {
+                                outcome = "paused"
+                                history.add("user cancelled human takeover")
+                                saveCheckpoint(goal, step + 1, history, "paused")
+                            }
+                            log("🛑 Takeover বাতিল — থামলাম")
+                            overlay.hideStatus()
+                            return
+                        }
+                        history.add("human takeover completed by user — re-observe the updated screen")
+                        forceScreenshot = true
+                        lastNoChange = false
+                        continue
+                    }
                     "wait" -> {
-                        overlay.showStatus("⏳ অপেক্ষা…")
+                        overlay.showStatus("⏳ অপেক্ষা…", showStop = true)
                         history.add("wait: ${action.reason}")
                         Thread.sleep(900)
                         continue
@@ -309,7 +363,7 @@ class AgentEngine(
                     Thread.sleep(140)
                     overlay.animatePointer(ex, ey)
                 }
-                val beforeText = elements
+                val beforeText = elementsText
                 val res = execute(action, a11y, w, h)
                 val ok = res.ok
                 overlay.hideMarker()
@@ -364,7 +418,22 @@ class AgentEngine(
                 } else if (ok && action.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
                     waitForScreenChange(a11y, beforeText, 450L)
                 }
+                // Mobile-Agent-E style zero-LLM self-reflection on before vs after screen delta.
+                val afterPkg = PilotAccessibilityService.currentPackage
+                val afterElems = a11y.screenElements()
+                val reflection = ActionReflector.reflect(action, beforePkg, afterPkg, screenElems, afterElems, ok)
+                lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
+                if (plan.isMultiStep && (reflection.verdict == ReflectionVerdict.APP_SWITCHED ||
+                        (reflection.verdict == ReflectionVerdict.PROGRESSED && action.action in setOf("tap", "enter")))
+                ) {
+                    plan = plan.advance()
+                }
                 history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
+                history.add(reflection.note)
+                if (reflection.verdict == ReflectionVerdict.NO_CHANGE) {
+                    log("🪞 ${reflection.note}")
+                    forceScreenshot = true
+                }
                 saveCheckpoint(goal, step + 1, history, "running")
                 if (!ok) {
                     log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
@@ -384,6 +453,9 @@ class AgentEngine(
             running.set(false)
             overlay.hideMarker()
             overlay.hidePointer()
+            overlay.hideTakeover()
+            overlay.hideDebugElements()
+            onStepUpdate(0, settings.maxSteps, "", "idle")
             try { onFinished() } catch (_: Exception) {}
         }
     }
@@ -557,6 +629,20 @@ class AgentEngine(
         main.post { block { result -> ok = result; latch.countDown() } }
         latch.await(4, TimeUnit.SECONDS)
         return ok
+    }
+
+    private fun awaitTakeover(reason: String): Boolean {
+        val latch = CountDownLatch(1)
+        var resumed = false
+        overlay.askTakeover(reason) { result ->
+            resumed = result
+            latch.countDown()
+        }
+        while (!stopRequested && !latch.await(400, TimeUnit.MILLISECONDS)) {
+            // Wait patiently while user completes login/OTP/CAPTCHA.
+        }
+        if (stopRequested) overlay.hideTakeover()
+        return resumed && !stopRequested
     }
 
     private fun fail(message: String) {

@@ -179,6 +179,19 @@ class TrainingStore(context: Context) {
 
     @Synchronized fun starterHintsFor(pkg: String): List<String> = StarterTrainingPack.hintsFor(pkg)
 
+    @Synchronized fun allSpots(): List<LearnedSpot> =
+        spots.values.sortedWith(
+            compareByDescending<LearnedSpot> { it.count }
+                .thenByDescending { it.lastUsedMs }
+        )
+
+    @Synchronized fun removeSpot(pkg: String, label: String, screenSig: String): Boolean {
+        val key = "$pkg|${label.lowercase()}|$screenSig"
+        val removed = spots.remove(key) != null
+        if (removed) save(force = true)
+        return removed
+    }
+
     @Synchronized fun summary(): String {
         val apps = spots.values.map { it.pkg }.distinct().size
         return "Training: ${spots.size}টা জায়গা, ${apps}টা app, ${screens.size}টা screen snapshot"

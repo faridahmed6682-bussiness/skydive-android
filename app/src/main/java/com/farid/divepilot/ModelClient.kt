@@ -21,6 +21,14 @@ class ModelException(message: String, val httpCode: Int = 0) : Exception(message
 
 data class ModelLane(val label: String, val baseUrl: String, val model: String, val apiKey: String)
 
+data class LaneHealth(
+    val label: String,
+    val model: String,
+    val baseUrl: String,
+    val latencyMs: Long?,
+    val cooldownSec: Long
+)
+
 object FailoverPolicy {
     /** Cooldown after a lane failure; 0 = do not retry other lanes for this error. */
     fun cooldownMs(httpCode: Int): Long = when (httpCode) {
@@ -61,6 +69,25 @@ object ModelClient {
     }
 
     private fun laneScore(id: String): Double = laneLatencyMs[id] ?: 1200.0
+
+    fun laneSnapshot(lanes: List<ModelLane>): List<LaneHealth> {
+        val now = System.currentTimeMillis()
+        return lanes.map { lane ->
+            val id = laneId(lane)
+            val measured = laneLatencyMs[id]?.toLong()
+            val coolRem = ((cooldownUntil[id] ?: 0L) - now).coerceAtLeast(0L) / 1000L
+            LaneHealth(
+                label = lane.label,
+                model = lane.model,
+                baseUrl = lane.baseUrl,
+                latencyMs = measured,
+                cooldownSec = coolRem
+            )
+        }.sortedWith(
+            compareBy<LaneHealth> { if (it.cooldownSec > 0L) 1 else 0 }
+                .thenBy { it.latencyMs ?: Long.MAX_VALUE }
+        )
+    }
 
     private fun keyFingerprint(apiKey: String): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -153,6 +180,9 @@ object ModelClient {
         val inpStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#CCF59E0B"); style = Paint.Style.STROKE; strokeWidth = 2f
         }
+        val visualStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CC34D399"); style = Paint.Style.STROKE; strokeWidth = 2f
+        }
         val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#DC0B1220"); style = Paint.Style.FILL
         }
@@ -165,8 +195,14 @@ object ModelClient {
             val r = el.right * w / 1000f
             val b = el.bottom * h / 1000f
             if (r - l < 4f || b - t < 4f) continue
-            canvas.drawRect(l, t, r, b, if (el.kind == "input") inpStroke else btnStroke)
-            val num = el.id.removePrefix("e")
+            val isVisual = el.id.startsWith("v")
+            val paint = when {
+                isVisual -> visualStroke
+                el.kind == "input" -> inpStroke
+                else -> btnStroke
+            }
+            canvas.drawRect(l, t, r, b, paint)
+            val num = if (isVisual) el.id else el.id.removePrefix("e")
             val tw = badgeText.measureText(num)
             val bw = tw + 10f
             val bh = 22f
@@ -180,17 +216,19 @@ object ModelClient {
 
     private fun systemPrompt(): String = """
 You are DivePilot, an Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:
-{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","sensitive":false,"confidence":0.9}
+{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","subgoal":"optional active sub-goal","sensitive":false,"confidence":0.9}
 Rules:
-- Screen elements look like [e1 button @ x,y] Label #resourceId (state). When acting on a listed element, PREFER returning "id":"e1" (exact ID, no need to guess coordinates); fallback to x,y only for unmarked targets on a screenshot.
-- When a screenshot is attached, cyan/amber numbered boxes match element IDs (badge "3" = "e3").
+- Screen elements look like [e1 button @ x,y] Label #resourceId (state). Visual fallback elements (from OmniParser when accessibility is sparse) look like [v1 button @ x,y] label. PREFER returning "id":"e1" or "id":"v1"; fallback to x,y only for unmarked targets.
+- When a screenshot is attached, cyan/amber numbered boxes match e# IDs (badge "3" = "e3") and green boxes match v# visual IDs.
+- Pay attention to [Reflection] notes in history — if NO_CHANGE happened, try a DIFFERENT control, scroll, or back instead of repeating the same tap.
 - type: first tap the field in an earlier step; when focused, use type with text. Include id or x,y of the field if listed.
 - swipe: x,y start, x2,y2 end. scroll_down/scroll_up need no coordinates.
 - done: goal achieved; reason says what was achieved in Bengali.
-- ask: you are stuck or need the user's decision; reason is the question in Bengali.
+- ask: you need the user's decision; reason is the question in Bengali.
+- takeover: pause cleanly and hand control to the user for login, CAPTCHA, OTP, PIN, 2FA, or payment confirmation; reason tells the user in Bengali what to finish before tapping Resume.
 - need_screenshot: only when no screenshot was attached and Screen elements are insufficient.
 - sensitive=true for money, sending/posting, deleting, login, password/OTP, installing, granting permission.
-- Never type passwords or OTPs yourself; use ask.
+- Never type passwords, PINs, or OTPs yourself; use takeover.
 - enter: submit/search from keyboard (IME action). Use after type when needed; sensitive sends still gate.
 - Never say done unless the goal is visibly achieved.
 """.trimIndent()

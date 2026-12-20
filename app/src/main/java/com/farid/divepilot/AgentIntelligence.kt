@@ -1,0 +1,263 @@
+package com.farid.divepilot
+
+/**
+ * Pure agent intelligence inspired by:
+ * - Mobile-Agent-v3 / Mobile-Agent-E (hierarchical sub-goal planning + self-reflection)
+ * - droidrun / mobile-harness (per-app skill & recovery cards)
+ */
+
+enum class ReflectionVerdict {
+    APP_SWITCHED,
+    PROGRESSED,
+    SMALL_CHANGE,
+    NO_CHANGE
+}
+
+data class ScreenReflection(
+    val verdict: ReflectionVerdict,
+    val note: String,
+    val addedCount: Int,
+    val removedCount: Int,
+    val packageChanged: Boolean
+)
+
+object ActionReflector {
+    private fun tokens(elements: List<ScreenElement>): Set<String> =
+        elements.mapNotNull { el ->
+            val key = el.label.ifBlank { el.resId }.trim().lowercase()
+            if (key.length >= 2) key else null
+        }.toSet()
+
+    /**
+     * Compare screen state before & after an action with zero extra LLM calls.
+     * Feeds a crisp self-reflection signal back into history so the model knows
+     * whether the previous tap actually progressed the task.
+     */
+    fun reflect(
+        action: AgentAction,
+        beforePkg: String,
+        afterPkg: String,
+        beforeElems: List<ScreenElement>,
+        afterElems: List<ScreenElement>,
+        executedOk: Boolean
+    ): ScreenReflection {
+        if (!executedOk) {
+            return ScreenReflection(
+                verdict = ReflectionVerdict.NO_CHANGE,
+                note = "[Reflection] ${action.action} FAILED to dispatch — try a different element/coordinate or scroll.",
+                addedCount = 0,
+                removedCount = 0,
+                packageChanged = false
+            )
+        }
+        val pkgChanged = beforePkg.isNotBlank() && afterPkg.isNotBlank() && beforePkg != afterPkg
+        val beforeSet = tokens(beforeElems)
+        val afterSet = tokens(afterElems)
+        val added = (afterSet - beforeSet).size
+        val removed = (beforeSet - afterSet).size
+        val total = maxOf(beforeSet.size, afterSet.size, 1)
+        val changeRatio = (added + removed).toDouble() / total.toDouble()
+
+        if (pkgChanged) {
+            val shortPkg = afterPkg.substringAfterLast('.')
+            return ScreenReflection(
+                verdict = ReflectionVerdict.APP_SWITCHED,
+                note = "[Reflection] APP_SWITCHED -> $shortPkg (+$added/-$removed labels). Re-orient on the new screen.",
+                addedCount = added,
+                removedCount = removed,
+                packageChanged = true
+            )
+        }
+        if (added + removed == 0) {
+            return ScreenReflection(
+                verdict = ReflectionVerdict.NO_CHANGE,
+                note = "[Reflection] NO_CHANGE after ${action.action} (${action.targetId.ifBlank { "${action.x},${action.y}" }}). Do NOT repeat the exact same tap; try another control, scroll, or back.",
+                addedCount = 0,
+                removedCount = 0,
+                packageChanged = false
+            )
+        }
+        return if (changeRatio >= 0.35 || added >= 5 || removed >= 5) {
+            ScreenReflection(
+                verdict = ReflectionVerdict.PROGRESSED,
+                note = "[Reflection] PROGRESSED (+$added/-$removed labels). Continue toward the next sub-goal.",
+                addedCount = added,
+                removedCount = removed,
+                packageChanged = false
+            )
+        } else {
+            ScreenReflection(
+                verdict = ReflectionVerdict.SMALL_CHANGE,
+                note = "[Reflection] SMALL_CHANGE (+$added/-$removed labels, possibly popup/keyboard/toggle).",
+                addedCount = added,
+                removedCount = removed,
+                packageChanged = false
+            )
+        }
+    }
+}
+
+/** Lightweight hierarchical sub-goal decomposition for multi-step commands. */
+data class TaskPlan(
+    val subgoals: List<String>,
+    val currentIndex: Int = 0
+) {
+    val activeSubgoal: String? get() = subgoals.getOrNull(currentIndex)
+    val isMultiStep: Boolean get() = subgoals.size > 1
+
+    fun promptBlock(): String {
+        if (!isMultiStep) return ""
+        return buildString {
+            append("Sub-goal plan:\n")
+            subgoals.forEachIndexed { idx, s ->
+                val mark = when {
+                    idx < currentIndex -> "[done]"
+                    idx == currentIndex -> "[active]"
+                    else -> "[todo]"
+                }
+                append("  ").append(idx + 1).append(". ").append(mark).append(' ').append(s).append('\n')
+            }
+        }
+    }
+
+    fun advance(): TaskPlan =
+        if (currentIndex + 1 < subgoals.size) copy(currentIndex = currentIndex + 1) else this
+}
+
+object HierarchicalPlanner {
+    private val splitRegex = Regex(
+        "(?i)\\s*(?:,|;|→|->|\\band\\s+then\\b|\\bthen\\b|\\bafter\\s+that\\b|তারপর|এরপর|এবং\\s*তারপর|খুলে|ওপেন\\s*করে|open\\s*করে|সার্চ\\s*করে|search\\s*করে|ক্লিক\\s*করে|click\\s*করে|ট্যাপ\\s*করে|tap\\s*করে)\\s*"
+    )
+
+    fun decompose(goal: String): TaskPlan {
+        val cleaned = goal.trim()
+        if (cleaned.isBlank()) return TaskPlan(emptyList())
+        val rawParts = cleaned.split(splitRegex)
+            .map { it.trim(' ', '-', '—', '.', '।') }
+            .filter { it.length >= 2 }
+        val parts = if (rawParts.size >= 2) rawParts.take(5) else listOf(cleaned)
+        return TaskPlan(subgoals = parts, currentIndex = 0)
+    }
+}
+
+/** Per-app skill & recovery playbooks inspired by droidrun/mobile-harness. */
+data class AppSkill(
+    val pkgPrefix: String,
+    val name: String,
+    val playbook: List<String>,
+    val recoveryTips: List<String>
+)
+
+object AppSkillRegistry {
+    private val skills: List<AppSkill> = listOf(
+        AppSkill(
+            pkgPrefix = "com.google.android.youtube",
+            name = "YouTube",
+            playbook = listOf(
+                "Use top-right search icon (#menu_item_view) -> type into #search_edit_text -> enter.",
+                "Avoid ad cards labeled 'Sponsored' when asked to play the first result."
+            ),
+            recoveryTips = listOf(
+                "If playback controls are hidden, tap the video center once.",
+                "Dismiss 'Try Premium' / 'Not now' / 'Skip' overlays before continuing."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.whatsapp",
+            name = "WhatsApp",
+            playbook = listOf(
+                "Use search (#menuitem_search) to find chats instead of scrolling long lists.",
+                "Sending messages requires user approval — never bypass confirmation."
+            ),
+            recoveryTips = listOf(
+                "If keyboard covers the chat button, press enter or back once to hide keyboard."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.facebook.katana",
+            name = "Facebook",
+            playbook = listOf(
+                "Prefer top search magnifying glass; feed layouts shift dynamically."
+            ),
+            recoveryTips = listOf(
+                "If feed stops responding, scroll down slightly or use Back to exit Reels/overlays."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.android.chrome",
+            name = "Chrome",
+            playbook = listOf(
+                "Tap #url_bar to enter a URL or query, then press enter.",
+                "Wait briefly after enter for pages to finish rendering."
+            ),
+            recoveryTips = listOf(
+                "If a cookie banner or consent popup blocks content, scroll or dismiss 'Close'/'Reject'."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.google.android.apps.maps",
+            name = "Google Maps",
+            playbook = listOf(
+                "Tap search omnibox (#search_omnibox_text_box), enter query, press enter."
+            ),
+            recoveryTips = listOf(
+                "If map pins are unlabeled, request need_screenshot or use bottom-sheet Directions."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.android.settings",
+            name = "Settings",
+            playbook = listOf(
+                "Use #search_action_bar to jump straight to buried toggles."
+            ),
+            recoveryTips = listOf(
+                "Scroll down gently inside Settings; OEM layouts vary by brand."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.bKash.customerapp",
+            name = "bKash",
+            playbook = listOf(
+                "SAFETY: Never enter PIN/OTP or confirm money transfers. Use action=takeover immediately on PIN/OTP/payment confirmation screens."
+            ),
+            recoveryTips = listOf(
+                "Use takeover whenever login/PIN/verification appears."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.konasl.nagad",
+            name = "Nagad",
+            playbook = listOf(
+                "SAFETY: Never enter PIN/OTP or confirm money transfers. Use action=takeover immediately on PIN/OTP/payment confirmation screens."
+            ),
+            recoveryTips = listOf(
+                "Use takeover whenever login/PIN/verification appears."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.android.vending",
+            name = "Play Store",
+            playbook = listOf(
+                "Use top search bar to find apps; installing requires user approval."
+            ),
+            recoveryTips = listOf(
+                "If stuck on a promo modal, tap 'No thanks' or Back."
+            )
+        )
+    )
+
+    fun find(pkg: String): AppSkill? =
+        if (pkg.isBlank()) null else skills.firstOrNull { pkg.startsWith(it.pkgPrefix) }
+
+    fun promptFor(pkg: String, isStuck: Boolean): String {
+        val skill = find(pkg) ?: return ""
+        return buildString {
+            append("App skill card (${skill.name}):\n")
+            skill.playbook.forEach { append("- ").append(it).append('\n') }
+            if (isStuck && skill.recoveryTips.isNotEmpty()) {
+                append("RECOVERY (previous step stalled):\n")
+                skill.recoveryTips.forEach { append("- ").append(it).append('\n') }
+            }
+        }
+    }
+}

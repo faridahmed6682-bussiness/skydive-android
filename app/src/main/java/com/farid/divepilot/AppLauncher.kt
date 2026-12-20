@@ -3,9 +3,14 @@ package com.farid.divepilot
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.Settings as AndroidSettings
+import android.view.KeyEvent
 
 /** Parsed direct Android Intent commands (pure + unit-testable). */
 sealed class DirectCommand {
@@ -14,7 +19,11 @@ sealed class DirectCommand {
     data class WebSearch(val query: String) : DirectCommand()
     data class SettingsPage(val section: String) : DirectCommand()
     data class SetAlarm(val hour: Int, val minute: Int, val label: String = "") : DirectCommand()
+    data class SetTimer(val seconds: Int, val label: String = "") : DirectCommand()
     data class DialNumber(val digits: String) : DirectCommand()
+    data class Flashlight(val on: Boolean) : DirectCommand()
+    data class VolumeAdjust(val mode: String) : DirectCommand()
+    data class MediaControl(val action: String) : DirectCommand()
 }
 
 object IntentCommandParser {
@@ -33,6 +42,57 @@ object IntentCommandParser {
         val g = goal.trim()
         val low = g.lowercase()
 
+        // 0) Flashlight / torch toggle (zero LLM)
+        if (listOf("torch", "flashlight", "টর্চ", "ফ্ল্যাশলাইট", "ফ্ল্যাশ লাইট").any { it in low }) {
+            val turnOff = listOf("off", "বন্ধ", "অফ", "নেভা", "নিভা").any { it in low }
+            val turnOn = listOf("on", "চালু", "জ্বালা", "অন", "খোল", "open").any { it in low }
+            if (turnOff && !turnOn) return DirectCommand.Flashlight(false)
+            if (turnOn && !turnOff) return DirectCommand.Flashlight(true)
+        }
+
+        // 0b) Volume control
+        if (listOf("volume", "sound", "ভলিউম", "সাউন্ড", "আওয়াজ", "আওয়াজ").any { it in low } &&
+            "setting" !in low && "সেটিং" !in low
+        ) {
+            when {
+                listOf("mute", "silent", "মিউট", "সাইলেন্ট", "বন্ধ").any { it in low } ->
+                    return DirectCommand.VolumeAdjust("mute")
+                listOf("max", "full", "সর্বোচ্চ", "ফুল").any { it in low } ->
+                    return DirectCommand.VolumeAdjust("max")
+                listOf("up", "increase", "বাড়া", "বাড়া", "বেশি").any { it in low } ->
+                    return DirectCommand.VolumeAdjust("up")
+                listOf("down", "decrease", "lower", "কমা", "কম").any { it in low } ->
+                    return DirectCommand.VolumeAdjust("down")
+            }
+        }
+
+        // 0c) Media playback control
+        if (low.split(Regex("\\s+")).size <= 5) {
+            when {
+                listOf("next song", "next track", "পরের গান", "next music").any { it in low } ->
+                    return DirectCommand.MediaControl("next")
+                listOf("previous song", "prev track", "আগের গান", "previous music").any { it in low } ->
+                    return DirectCommand.MediaControl("previous")
+                listOf("pause music", "pause song", "গান থামাও", "মিউজিক পজ", "play music", "resume music").any { it in low } ->
+                    return DirectCommand.MediaControl("play_pause")
+            }
+        }
+
+        // 0d) Timer (e.g. "5 মিনিট timer", "set timer 10 min", "30 seconds timer")
+        if ("timer" in low || "টাইমার" in low) {
+            val m = Regex("(\\d+)\\s*(hour|hr|ঘণ্টা|ঘন্টা|min|minute|মিনিট|sec|second|সেকেন্ড)", RegexOption.IGNORE_CASE).find(low)
+            if (m != null) {
+                val n = m.groupValues[1].toIntOrNull() ?: 0
+                val unit = m.groupValues[2].lowercase()
+                val seconds = when {
+                    unit.startsWith("hour") || unit == "hr" || "ঘ" in unit -> n * 3600
+                    unit.startsWith("min") || "মি" in unit -> n * 60
+                    else -> n
+                }
+                if (seconds in 1..86_400) return DirectCommand.SetTimer(seconds, "DivePilot timer")
+            }
+        }
+
         // 1) Settings sub-pages (only short unambiguous commands)
         if ("setting" in low || "সেটিং" in low) {
             if (low.split(Regex("\\s+")).size <= 5) {
@@ -47,6 +107,14 @@ object IntentCommandParser {
                         return DirectCommand.SettingsPage("display")
                     "sound" in low || "volume" in low || "সাউন্ড" in low ->
                         return DirectCommand.SettingsPage("sound")
+                    "airplane" in low || "flight" in low || "এয়ারপ্লেন" in low ->
+                        return DirectCommand.SettingsPage("airplane")
+                    "location" in low || "gps" in low || "লোকেশন" in low ->
+                        return DirectCommand.SettingsPage("location")
+                    "notification" in low || "নোটিফিকেশন" in low ->
+                        return DirectCommand.SettingsPage("notifications")
+                    "apps" in low || "application" in low || "অ্যাপস" in low ->
+                        return DirectCommand.SettingsPage("apps")
                 }
             }
         }
@@ -137,11 +205,76 @@ object AppLauncher {
         "খুল", "open", "launch", "চালু কর", "যাও", "ঢুক", "start"
     )
 
+    fun isShizukuInstalled(context: Context): Boolean = try {
+        context.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
     /** Executes a direct Android Intent shortcut when unambiguous. Returns human description or null. */
     fun tryDirectIntent(context: Context, goal: String): String? {
         val cmd = IntentCommandParser.parse(goal) ?: return null
         return try {
             when (cmd) {
+                is DirectCommand.Flashlight -> {
+                    val cm = context.getSystemService(CameraManager::class.java) ?: return null
+                    val id = cm.cameraIdList.firstOrNull { cid ->
+                        cm.getCameraCharacteristics(cid)
+                            .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                    } ?: return null
+                    cm.setTorchMode(id, cmd.on)
+                    if (cmd.on) "টর্চ চালু করেছি" else "টর্চ বন্ধ করেছি"
+                }
+                is DirectCommand.VolumeAdjust -> {
+                    val am = context.getSystemService(AudioManager::class.java) ?: return null
+                    when (cmd.mode) {
+                        "up" -> {
+                            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                            "ভলিউম বাড়িয়েছি"
+                        }
+                        "down" -> {
+                            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                            "ভলিউম কমিয়েছি"
+                        }
+                        "mute" -> {
+                            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                            "সাউন্ড মিউট করেছি"
+                        }
+                        "max" -> {
+                            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, max, AudioManager.FLAG_SHOW_UI)
+                            "ভলিউম সর্বোচ্চ করেছি"
+                        }
+                        else -> null
+                    }
+                }
+                is DirectCommand.MediaControl -> {
+                    val am = context.getSystemService(AudioManager::class.java) ?: return null
+                    val keyCode = when (cmd.action) {
+                        "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+                        "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                        else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                    }
+                    val now = SystemClock.uptimeMillis()
+                    am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+                    am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+                    when (cmd.action) {
+                        "next" -> "পরের গান"
+                        "previous" -> "আগের গান"
+                        else -> "মিউজিক প্লে/পজ"
+                    }
+                }
+                is DirectCommand.SetTimer -> {
+                    val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                        putExtra(AlarmClock.EXTRA_LENGTH, cmd.seconds)
+                        putExtra(AlarmClock.EXTRA_MESSAGE, cmd.label)
+                        putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    "Timer সেট: ${cmd.seconds}s"
+                }
                 is DirectCommand.YouTubeSearch -> {
                     val intent = Intent(Intent.ACTION_SEARCH).apply {
                         setPackage("com.google.android.youtube")
@@ -184,6 +317,10 @@ object AppLauncher {
                         "battery" -> AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
                         "display" -> AndroidSettings.ACTION_DISPLAY_SETTINGS
                         "sound" -> AndroidSettings.ACTION_SOUND_SETTINGS
+                        "airplane" -> AndroidSettings.ACTION_AIRPLANE_MODE_SETTINGS
+                        "location" -> AndroidSettings.ACTION_LOCATION_SOURCE_SETTINGS
+                        "notifications" -> AndroidSettings.ACTION_ALL_APPS_NOTIFICATION_SETTINGS
+                        "apps" -> AndroidSettings.ACTION_APPLICATION_SETTINGS
                         else -> AndroidSettings.ACTION_SETTINGS
                     }
                     context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

@@ -64,6 +64,8 @@ object Presets {
             "nvidia/nemotron-3.5-super-vl-120b-a12b", "build.nvidia.com free catalog।"),
         ModelPreset("Z.ai GLM Vision (free)", "https://api.z.ai/api/paas/v4",
             "glm-4.6v-flash", "GLM Flash free (Dec 2026)।"),
+        ModelPreset("Open-AutoGLM (AutoGLM-Phone-9B)", "",
+            "autoglm-phone-9b", "নিজের Open-AutoGLM / vLLM endpoint URL বসান।"),
         ModelPreset("Custom (OpenAI-compatible)", "", "", "নিজের base URL + model বসান।")
     )
 }
@@ -102,6 +104,15 @@ class Settings(context: Context) {
     var approveEveryTap: Boolean
         get() = prefs.getBoolean("approveEveryTap", false)
         set(v) = prefs.edit().putBoolean("approveEveryTap", v).apply()
+    var onboardingDone: Boolean
+        get() = prefs.getBoolean("onboardingDone", false)
+        set(v) = prefs.edit().putBoolean("onboardingDone", v).apply()
+    var omniParserUrl: String
+        get() = prefs.getString("omniParserUrl", "") ?: ""
+        set(v) = prefs.edit().putString("omniParserUrl", v.trim()).apply()
+    var debugOverlay: Boolean
+        get() = prefs.getBoolean("debugOverlay", false)
+        set(v) = prefs.edit().putBoolean("debugOverlay", v).apply()
 
     fun saveApiKey(key: String) = saveEncrypted("apiKeyEnc", key)
     fun saveGeminiKey(key: String) = saveEncrypted("geminiKeyEnc", key)

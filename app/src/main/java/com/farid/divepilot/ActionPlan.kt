@@ -2,7 +2,7 @@ package com.farid.divepilot
 
 /** One step the vision model wants the phone to take. Coordinates are 0..1000 normalized. */
 data class AgentAction(
-    val action: String,          // tap | long_press | type | swipe | scroll_down | scroll_up | back | home | wait | done | ask
+    val action: String,          // tap | long_press | type | swipe | scroll_down | scroll_up | back | home | wait | done | ask | takeover | need_screenshot
     val x: Int = -1,
     val y: Int = -1,
     val x2: Int = -1,
@@ -11,7 +11,8 @@ data class AgentAction(
     val reason: String = "",
     val sensitive: Boolean = false,
     val confidence: Double = 0.0,
-    val targetId: String = ""
+    val targetId: String = "",
+    val subgoal: String = ""
 )
 
 /** Grounded visible UI element with normalized 0..1000 bounds and short ID (e.g. e1). */
@@ -39,7 +40,7 @@ data class ScreenElement(
 object ActionParser {
     private val known = setOf(
         "tap", "long_press", "type", "enter", "swipe", "scroll_down", "scroll_up",
-        "back", "home", "recents", "wait", "done", "ask", "need_screenshot"
+        "back", "home", "recents", "wait", "done", "ask", "takeover", "need_screenshot"
     )
 
     /** Extract the first {...} object from model text (fences/prose tolerated) and parse fields. */
@@ -53,6 +54,7 @@ object ActionParser {
             "click", "press", "touch" -> "tap"
             "input", "write" -> "type"
             "enter", "submit_search" -> "enter"
+            "take_over", "human_takeover" -> "takeover"
             else -> action
         }
         if (action !in known) return null
@@ -69,14 +71,15 @@ object ActionParser {
             targetId = (stringField(json, "id")
                 ?: stringField(json, "target_id")
                 ?: stringField(json, "element_id")
-                ?: "").trim().lowercase()
+                ?: "").trim().lowercase(),
+            subgoal = (stringField(json, "subgoal") ?: "").trim()
         )
     }
 
-    /** Resolve an element ID (e.g. "e3" or "3") into exact normalized (x,y) coordinates. */
+    /** Resolve an element ID (e.g. "e3", "v2", or "3") into exact normalized (x,y) coordinates. */
     fun resolveTarget(action: AgentAction, elements: List<ScreenElement>): AgentAction {
         if (action.targetId.isBlank()) return action
-        val normalized = if (action.targetId.startsWith("e")) action.targetId
+        val normalized = if (action.targetId.startsWith("e") || action.targetId.startsWith("v")) action.targetId
             else if (action.targetId.all { it.isDigit() }) "e${action.targetId}"
             else action.targetId
         val match = elements.firstOrNull { it.id.equals(normalized, ignoreCase = true) }

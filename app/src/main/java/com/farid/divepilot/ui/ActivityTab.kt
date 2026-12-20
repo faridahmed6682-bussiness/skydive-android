@@ -1,0 +1,394 @@
+package com.farid.divepilot.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.School
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.farid.divepilot.ui.theme.CockpitBorder
+import com.farid.divepilot.ui.theme.CockpitSurface
+import com.farid.divepilot.ui.theme.CockpitSurfaceHigh
+import com.farid.divepilot.ui.theme.MonoFont
+import com.farid.divepilot.ui.theme.PilotCoral
+import com.farid.divepilot.ui.theme.PilotCyan
+import com.farid.divepilot.ui.theme.PilotEmerald
+import com.farid.divepilot.ui.theme.PilotMuted
+
+@Composable
+fun ActivityTab(
+    state: DivePilotUiState,
+    actions: DivePilotActions,
+    modifier: Modifier = Modifier
+) {
+    var search by remember { mutableStateOf("") }
+    var githubExpanded by remember { mutableStateOf(false) }
+    var repo by remember(state.githubRepo) { mutableStateOf(state.githubRepo) }
+    var token by remember { mutableStateOf("") }
+
+    val filteredSpots = remember(state.learnedSpots, search) {
+        val q = search.trim().lowercase()
+        if (q.isBlank()) state.learnedSpots.take(50)
+        else state.learnedSpots.filter {
+            it.label.lowercase().contains(q) ||
+                it.pkg.lowercase().contains(q) ||
+                it.resId.lowercase().contains(q)
+        }.take(50)
+    }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = PilotCyan,
+        unfocusedBorderColor = CockpitBorder,
+        focusedContainerColor = CockpitSurfaceHigh,
+        unfocusedContainerColor = CockpitSurfaceHigh
+    )
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("ট্রেনিং ও লগ", style = MaterialTheme.typography.headlineSmall)
+        }
+
+        // Training Scan Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.trainingActive) PilotEmerald.copy(alpha = 0.5f) else CockpitBorder
+                ),
+                shape = MaterialTheme.shapes.large
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.School,
+                            contentDescription = null,
+                            tint = if (state.trainingActive) PilotEmerald else PilotCyan,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (state.trainingActive) "Training Scan চলছে…" else "Auto-Learn ও Training",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (state.trainingActive) PilotEmerald else MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = state.trainingSummary.ifBlank { "Password/OTP ও screenshot কখনো save হয় না।" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PilotMuted
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = actions.onToggleTraining,
+                            colors = if (state.trainingActive) ButtonDefaults.buttonColors(
+                                containerColor = PilotCoral.copy(alpha = 0.2f),
+                                contentColor = PilotCoral
+                            ) else ButtonDefaults.buttonColors(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("toggle_training_button")
+                        ) {
+                            Text(if (state.trainingActive) "Scan বন্ধ করুন" else "Scan শুরু করুন")
+                        }
+                        OutlinedButton(
+                            onClick = actions.onClearTraining,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("clear_training_button")
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "সব মুছুন", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("রিসেট")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Expandable GitHub Backup Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                border = BorderStroke(1.dp, CockpitBorder),
+                shape = MaterialTheme.shapes.large
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { githubExpanded = !githubExpanded }
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, tint = PilotCyan, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("GitHub ব্যাকআপ (ঐচ্ছিক)", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                if (state.githubRepo.isNotBlank()) state.githubRepo else "Training JSON নিজের repo-তে রাখুন",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PilotMuted
+                            )
+                        }
+                        Icon(
+                            imageVector = if (githubExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = PilotMuted
+                        )
+                    }
+                    AnimatedVisibility(visible = githubExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = repo,
+                                onValueChange = { repo = it },
+                                label = { Text("owner/repo") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = token,
+                                onValueChange = { token = it },
+                                label = { Text(if (state.hasGithubToken) "Token সেভ আছে (বদলাতে লিখুন)" else "GitHub Token") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                colors = fieldColors,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    actions.onUploadGithub(repo, token)
+                                    token = ""
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("github_upload_button")
+                            ) {
+                                Text("GitHub-এ আপলোড করুন")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Learned Spots Search
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "শেখা বাটন ও স্পট (${state.learnedSpots.size})",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("অ্যাপ বা বাটনের নাম খুঁজুন…") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("training_search_input")
+                )
+            }
+        }
+
+        if (filteredSpots.isEmpty()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                    border = BorderStroke(1.dp, CockpitBorder),
+                    shape = MaterialTheme.shapes.large
+                ) {
+                    Text(
+                        text = if (search.isBlank())
+                            "এখনও কোনো স্পট শেখা হয়নি। কাজ চালালে বা Training scan চালু করলে এখানে নিরাপদ UI স্পটগুলো দেখাবে।"
+                        else "‘$search’ খুঁজে পাওয়া যায়নি।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PilotMuted,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+        } else {
+            items(
+                items = filteredSpots,
+                key = { "${it.pkg}|${it.label}|${it.screenSig}" }
+            ) { spot ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                    border = BorderStroke(1.dp, CockpitBorder),
+                    shape = MaterialTheme.shapes.medium
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = spot.label,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = spot.pkg.substringAfterLast('.') +
+                                    (if (spot.resId.isNotBlank()) " • #${spot.resId}" else "") +
+                                    " • @${spot.x},${spot.y}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PilotMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = PilotCyan.copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = "×${spot.count}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PilotCyan,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        IconButton(onClick = { actions.onDeleteSpot(spot) }) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "স্পট মুছুন",
+                                tint = PilotMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Activity Log Timeline
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Terminal, contentDescription = null, tint = PilotCyan, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("অ্যাক্টিভিটি লগ", style = MaterialTheme.typography.titleMedium)
+                }
+                if (state.logs.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = actions.onClearLogs,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("clear_logs_button")
+                    ) { Text("মুছুন") }
+                }
+            }
+        }
+
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CockpitSurfaceHigh),
+                border = BorderStroke(1.dp, CockpitBorder),
+                shape = MaterialTheme.shapes.large
+            ) {
+                if (state.logs.isEmpty()) {
+                    Text(
+                        "এখনও কোনো লগ নেই।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PilotMuted,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.logs.take(40).forEach { line ->
+                            Text(
+                                text = line,
+                                fontFamily = MonoFont,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item { Spacer(Modifier.height(10.dp)) }
+    }
+}

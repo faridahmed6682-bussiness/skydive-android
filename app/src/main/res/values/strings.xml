@@ -2,4 +2,8 @@
 <resources>
     <string name="app_name">DivePilot</string>
     <string name="accessibility_desc">DivePilot: আপনার অনুমতিতে screen দেখে tap, type ও scroll করে। Sensitive কাজে আগে অনুমতি চায়, যেকোনো সময় STOP করা যায়।</string>
+    <string name="quick_tile_label">DivePilot</string>
+    <string name="quick_tile_ready">ভয়েস শুরু</string>
+    <string name="quick_tile_running">চলছে…</string>
+    <string name="quick_tile_setup">Setup বাকি</string>
 </resources>

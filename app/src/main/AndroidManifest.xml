@@ -19,6 +19,7 @@
         <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
         <intent><action android:name="android.intent.action.SEARCH"/></intent>
         <intent><action android:name="android.intent.action.WEB_SEARCH"/></intent>
+        <package android:name="moe.shizuku.privileged.api"/>
     </queries>
     <application android:label="DivePilot" android:theme="@style/Theme.DivePilot"
         android:icon="@drawable/ic_launcher" android:allowBackup="false"
@@ -48,6 +49,15 @@
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-started voice/screen agent task that must keep running over other apps until the user stops it"/>
+        </service>
+        <service android:name=".DivePilotTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher"
+            android:label="@string/quick_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE"/>
+            </intent-filter>
         </service>
     </application>
 </manifest>

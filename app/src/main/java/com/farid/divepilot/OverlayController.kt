@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings as AndroidSettings
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -22,14 +23,16 @@ import android.widget.TextView
 import kotlin.math.abs
 
 /**
- * Floating bubble (drag, tap = talk, long-press = STOP), status pill,
- * target annotation ring, and the approval card. All main-thread.
+ * Floating bubble (drag, tap = talk, long-press = STOP), slim interactive
+ * status pill with inline STOP, target annotation ring, and styled approval card.
  */
 class OverlayController(private val context: Context) {
     private val wm = context.getSystemService(WindowManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private var bubble: TextView? = null
-    private var status: TextView? = null
+    private var statusPill: LinearLayout? = null
+    private var statusText: TextView? = null
+    private var statusStopBtn: TextView? = null
     private var marker: View? = null
     private var pointer: PointerView? = null
     private var pointerParams: WindowManager.LayoutParams? = null
@@ -37,6 +40,8 @@ class OverlayController(private val context: Context) {
     private var pointerX = -1
     private var pointerY = -1
     private var approvalCard: LinearLayout? = null
+    private var takeoverCard: LinearLayout? = null
+    private var debugOverlayView: DebugElementsView? = null
 
     var onBubbleTap: (() -> Unit)? = null
     var onStop: (() -> Unit)? = null
@@ -62,16 +67,19 @@ class OverlayController(private val context: Context) {
         if (bubble != null || !canDraw()) return
         val tv = TextView(context).apply {
             text = "🪂"
-            textSize = 22f
+            textSize = 21f
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#0891B2"), Color.parseColor("#0D9488"))
+            ).apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#0EA5E9"))
-                setStroke(dp(2), Color.WHITE)
+                setStroke(dp(2), Color.parseColor("#A5F3FC"))
             }
+            elevation = dp(6).toFloat()
             contentDescription = "DivePilot bubble: tap to talk, long press to stop"
         }
-        val p = params(dp(58), dp(58)).apply {
+        val p = params(dp(56), dp(56)).apply {
             gravity = Gravity.TOP or Gravity.START
             x = dp(12); y = dp(160)
         }
@@ -79,6 +87,7 @@ class OverlayController(private val context: Context) {
         var longPressed = false
         val longPressRunnable = Runnable {
             longPressed = true
+            tv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             onStop?.invoke()
         }
         tv.setOnTouchListener { v, e ->
@@ -96,14 +105,15 @@ class OverlayController(private val context: Context) {
                         main.removeCallbacks(longPressRunnable)
                     }
                     val dm = context.resources.displayMetrics
-                    p.x = (startX + dx).coerceIn(0, dm.widthPixels - dp(58))
-                    p.y = (startY + dy).coerceIn(0, dm.heightPixels - dp(58))
-                    try { wm.updateViewLayout(v, p) } catch (ex: Exception) {}
+                    p.x = (startX + dx).coerceIn(0, dm.widthPixels - dp(56))
+                    p.y = (startY + dy).coerceIn(0, dm.heightPixels - dp(56))
+                    try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     main.removeCallbacks(longPressRunnable)
                     if (!moved && !longPressed && e.action == MotionEvent.ACTION_UP) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         onBubbleTap?.invoke()
                     }
                     true
@@ -111,47 +121,88 @@ class OverlayController(private val context: Context) {
                 else -> false
             }
         }
-        try { wm.addView(tv, p); bubble = tv } catch (e: Exception) {}
+        try { wm.addView(tv, p); bubble = tv } catch (_: Exception) {}
     }
 
     fun setBubbleVisible(visible: Boolean) {
-        main.post { bubble?.visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE }
+        main.post { bubble?.visibility = if (visible) View.VISIBLE else View.INVISIBLE }
     }
 
     fun hideBubble() {
-        bubble?.let { try { wm.removeView(it) } catch (e: Exception) {} }
+        bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         bubble = null
-        hideStatus(); hideMarker(); hidePointer(); hideApproval()
+        hideStatus(); hideMarker(); hidePointer(); hideApproval(); hideTakeover(); hideDebugElements()
     }
 
-    fun showStatus(text: String) {
+    fun showStatus(text: String, showStop: Boolean = false) {
         main.post {
             if (!canDraw()) return@post
-            if (status == null) {
-                val tv = TextView(context).apply {
-                    setTextColor(Color.WHITE); textSize = 13f
-                    setPadding(dp(14), dp(8), dp(14), dp(8))
+            if (statusPill == null) {
+                val pill = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(7), dp(8), dp(7))
+                    elevation = dp(8).toFloat()
                     background = GradientDrawable().apply {
-                        cornerRadius = dp(18).toFloat()
-                        setColor(Color.parseColor("#E60B1220"))
-                        setStroke(dp(1), Color.parseColor("#22D3EE"))
+                        cornerRadius = dp(24).toFloat()
+                        setColor(Color.parseColor("#EB070D18"))
+                        setStroke(dp(1), Color.parseColor("#3322D3EE"))
                     }
                 }
+                val label = TextView(context).apply {
+                    setTextColor(Color.WHITE)
+                    textSize = 12.5f
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    maxWidth = dp(220)
+                }
+                val stop = TextView(context).apply {
+                    this.text = "STOP"
+                    setTextColor(Color.parseColor("#FB7185"))
+                    textSize = 11f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(14).toFloat()
+                        setColor(Color.parseColor("#2AFB7185"))
+                        setStroke(dp(1), Color.parseColor("#66FB7185"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = dp(10) }
+                    contentDescription = "কাজ থামাও"
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        onStop?.invoke()
+                    }
+                }
+                pill.addView(label)
+                pill.addView(stop)
                 val p = params(
                     WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT
-                ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(36) }
-                p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                try { wm.addView(tv, p); status = tv } catch (e: Exception) {}
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    focusable = false
+                ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(38) }
+                try {
+                    wm.addView(pill, p)
+                    statusPill = pill
+                    statusText = label
+                    statusStopBtn = stop
+                } catch (_: Exception) {}
             }
-            status?.text = text
+            statusText?.text = text
+            statusStopBtn?.visibility = if (showStop) View.VISIBLE else View.GONE
+            statusPill?.setPadding(dp(14), dp(7), dp(if (showStop) 8 else 14), dp(7))
         }
     }
 
     fun hideStatus() {
         main.post {
-            status?.let { try { wm.removeView(it) } catch (e: Exception) {} }
-            status = null
+            statusPill?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+            statusPill = null
+            statusText = null
+            statusStopBtn = null
         }
     }
 
@@ -309,41 +360,98 @@ class OverlayController(private val context: Context) {
             if (!canDraw()) { onResult(false); return@post }
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(18), dp(16), dp(18), dp(16))
+                setPadding(dp(20), dp(18), dp(20), dp(18))
+                elevation = dp(12).toFloat()
                 background = GradientDrawable().apply {
-                    cornerRadius = dp(20).toFloat()
-                    setColor(Color.parseColor("#111827"))
-                    setStroke(dp(2), Color.parseColor("#F59E0B"))
+                    cornerRadius = dp(24).toFloat()
+                    setColor(Color.parseColor("#F50E1729"))
+                    setStroke(dp(1) + 1, Color.parseColor("#F59E0B"))
                 }
             }
             card.addView(TextView(context).apply {
-                text = "⚠️ অনুমতি লাগবে"; setTextColor(Color.parseColor("#F59E0B")); textSize = 17f
+                text = "⚠️ অনুমতি লাগবে"
+                setTextColor(Color.parseColor("#FBBF24"))
+                textSize = 15f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
             })
             card.addView(TextView(context).apply {
-                text = title.take(200); setTextColor(Color.WHITE); textSize = 16f; maxLines = 4
+                text = title.take(200)
+                setTextColor(Color.WHITE)
+                textSize = 16f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                maxLines = 4
                 setPadding(0, dp(8), 0, 0)
             })
             if (detail.isNotBlank()) card.addView(TextView(context).apply {
-                text = detail.take(300); setTextColor(Color.parseColor("#CBD5E1")); textSize = 14f; maxLines = 5
-                setPadding(0, dp(6), 0, 0)
+                text = detail.take(300)
+                setTextColor(Color.parseColor("#CBD5E1"))
+                textSize = 13.5f
+                maxLines = 5
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(Color.parseColor("#1E293B"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
             })
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(14), 0, 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(16) }
             }
-            row.addView(Button(context).apply {
-                text = "✅ হ্যাঁ, করো"
-                setOnClickListener { hideApprovalNow(); onResult(true) }
-            })
-            row.addView(Button(context).apply {
-                text = "🛑 না, থামো"
-                setOnClickListener { hideApprovalNow(); onResult(false) }
-            })
+            val denyBtn = TextView(context).apply {
+                text = "না, থামো"
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#FB7185"))
+                textSize = 14f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                minHeight = dp(48)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor("#1AFB7185"))
+                    setStroke(dp(1), Color.parseColor("#66FB7185"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    hideApprovalNow(); onResult(false)
+                }
+            }
+            val approveBtn = TextView(context).apply {
+                text = "হ্যাঁ, করো"
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#042F2E"))
+                textSize = 14f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                minHeight = dp(48)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor("#34D399"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(8)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                    hideApprovalNow(); onResult(true)
+                }
+            }
+            row.addView(denyBtn)
+            row.addView(approveBtn)
             card.addView(row)
-            val cardW = minOf(dp(320), context.resources.displayMetrics.widthPixels - dp(32))
+            val cardW = minOf(dp(332), context.resources.displayMetrics.widthPixels - dp(32))
             val p = params(cardW, WindowManager.LayoutParams.WRAP_CONTENT, focusable = true)
                 .apply { gravity = Gravity.CENTER }
-            try { wm.addView(card, p); approvalCard = card } catch (e: Exception) { onResult(false) }
+            try { wm.addView(card, p); approvalCard = card } catch (_: Exception) { onResult(false) }
         }
     }
 
@@ -353,4 +461,182 @@ class OverlayController(private val context: Context) {
     }
 
     fun hideApproval() = main.post { hideApprovalNow() }
+
+    /**
+     * Open-AutoGLM style Human Takeover card docked at the bottom so the user
+     * can freely interact with login/CAPTCHA/OTP screens behind it, then resume.
+     */
+    fun askTakeover(reason: String, onResult: (resume: Boolean) -> Unit) {
+        main.post {
+            hideTakeoverNow()
+            if (!canDraw()) { onResult(false); return@post }
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(18), dp(14), dp(18), dp(14))
+                elevation = dp(12).toFloat()
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(22).toFloat()
+                    setColor(Color.parseColor("#F50B1628"))
+                    setStroke(dp(1) + 1, Color.parseColor("#22D3EE"))
+                }
+            }
+            card.addView(TextView(context).apply {
+                text = "🖐️ আপনার পালা (Human Takeover)"
+                setTextColor(Color.parseColor("#22D3EE"))
+                textSize = 14.5f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            card.addView(TextView(context).apply {
+                text = reason.ifBlank { "এই ধাপটি নিজে সম্পন্ন করে 'চালিয়ে যাও' চাপুন।" }.take(220)
+                setTextColor(Color.WHITE)
+                textSize = 13.5f
+                maxLines = 4
+                setPadding(0, dp(6), 0, 0)
+            })
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12) }
+            }
+            val cancelBtn = TextView(context).apply {
+                text = "বাতিল"
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#FB7185"))
+                textSize = 13.5f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                minHeight = dp(48)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor("#1AFB7185"))
+                    setStroke(dp(1), Color.parseColor("#66FB7185"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    hideTakeoverNow(); onResult(false)
+                }
+            }
+            val resumeBtn = TextView(context).apply {
+                text = "সম্পন্ন — চালিয়ে যাও"
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#042F2E"))
+                textSize = 13.5f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                minHeight = dp(48)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor("#22D3EE"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.6f).apply {
+                    marginStart = dp(8)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                    hideTakeoverNow(); onResult(true)
+                }
+            }
+            row.addView(cancelBtn)
+            row.addView(resumeBtn)
+            card.addView(row)
+            val cardW = minOf(dp(352), context.resources.displayMetrics.widthPixels - dp(24))
+            // Keep non-focusable so user can type/tap freely inside the underlying app!
+            val p = params(cardW, WindowManager.LayoutParams.WRAP_CONTENT, focusable = false).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = dp(42)
+            }
+            try { wm.addView(card, p); takeoverCard = card } catch (_: Exception) { onResult(false) }
+        }
+    }
+
+    private fun hideTakeoverNow() {
+        takeoverCard?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        takeoverCard = null
+    }
+
+    fun hideTakeover() = main.post { hideTakeoverNow() }
+
+    /**
+     * droidrun/mobilerun-portal style real-time Accessibility / OmniParser
+     * bounding box overlay (FLAG_NOT_TOUCHABLE so taps always pass through).
+     */
+    fun showDebugElements(elements: List<ScreenElement>) {
+        main.post {
+            if (!canDraw() || elements.isEmpty()) { hideDebugElementsNow(); return@post }
+            val existing = debugOverlayView
+            if (existing != null) {
+                existing.update(elements)
+                return@post
+            }
+            val view = DebugElementsView(context).apply { update(elements) }
+            val p = params(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                focusable = false
+            )
+            p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            try { wm.addView(view, p); debugOverlayView = view } catch (_: Exception) {}
+        }
+    }
+
+    private fun hideDebugElementsNow() {
+        debugOverlayView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        debugOverlayView = null
+    }
+
+    fun hideDebugElements() = main.post { hideDebugElementsNow() }
+
+    private class DebugElementsView(context: Context) : View(context) {
+        private var elements: List<ScreenElement> = emptyList()
+        private val btnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#AA22D3EE"); style = Paint.Style.STROKE; strokeWidth = 2.5f
+        }
+        private val inputPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#AAFBBF24"); style = Paint.Style.STROKE; strokeWidth = 2.5f
+        }
+        private val visualPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#AA34D399"); style = Paint.Style.STROKE; strokeWidth = 2.5f
+        }
+        private val tagBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CC070D18"); style = Paint.Style.FILL
+        }
+        private val tagText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textSize = 24f; isFakeBoldText = true
+        }
+
+        fun update(list: List<ScreenElement>) {
+            elements = list.filter { it.kind == "button" || it.kind == "input" }.take(35)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            for (el in elements) {
+                val l = el.left * w / 1000f
+                val t = el.top * h / 1000f
+                val r = el.right * w / 1000f
+                val b = el.bottom * h / 1000f
+                if (r - l < 8f || b - t < 8f) continue
+                val paint = when {
+                    el.id.startsWith("v") -> visualPaint
+                    el.kind == "input" -> inputPaint
+                    else -> btnPaint
+                }
+                canvas.drawRect(l, t, r, b, paint)
+                val tw = tagText.measureText(el.id)
+                val bx = l.coerceIn(0f, (w - tw - 12f).coerceAtLeast(0f))
+                val by = t.coerceIn(0f, (h - 30f).coerceAtLeast(0f))
+                canvas.drawRoundRect(bx, by, bx + tw + 12f, by + 30f, 6f, 6f, tagBg)
+                canvas.drawText(el.id, bx + 6f, by + 22f, tagText)
+            }
+        }
+    }
 }

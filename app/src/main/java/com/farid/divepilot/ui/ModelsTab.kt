@@ -1,0 +1,562 @@
+package com.farid.divepilot.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.farid.divepilot.Presets
+import com.farid.divepilot.ui.theme.CockpitBorder
+import com.farid.divepilot.ui.theme.CockpitSurface
+import com.farid.divepilot.ui.theme.CockpitSurfaceHigh
+import com.farid.divepilot.ui.theme.PilotAmber
+import com.farid.divepilot.ui.theme.PilotCoral
+import com.farid.divepilot.ui.theme.PilotCyan
+import com.farid.divepilot.ui.theme.PilotEmerald
+import com.farid.divepilot.ui.theme.PilotMuted
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ModelsTab(
+    state: DivePilotUiState,
+    actions: DivePilotActions,
+    modifier: Modifier = Modifier
+) {
+    var presetExpanded by remember { mutableStateOf(false) }
+    var keysExpanded by remember { mutableStateOf(!state.hasApiKey && state.lanes.isEmpty()) }
+    var bulkExpanded by remember { mutableStateOf(false) }
+    var omniExpanded by remember { mutableStateOf(false) }
+
+    var baseUrl by remember(state.baseUrl) { mutableStateOf(state.baseUrl) }
+    var model by remember(state.model) { mutableStateOf(state.model) }
+    var liveModel by remember(state.liveModel) { mutableStateOf(state.liveModel) }
+    var omniUrl by remember(state.omniParserUrl) { mutableStateOf(state.omniParserUrl) }
+    var mainKey by remember { mutableStateOf("") }
+    var geminiKey by remember { mutableStateOf("") }
+    var groqKey by remember { mutableStateOf("") }
+    var openRouterKey by remember { mutableStateOf("") }
+    var bulkText by remember { mutableStateOf("") }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = PilotCyan,
+        unfocusedBorderColor = CockpitBorder,
+        focusedContainerColor = CockpitSurfaceHigh,
+        unfocusedContainerColor = CockpitSurfaceHigh
+    )
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("মডেল ও API Failover", style = MaterialTheme.typography.headlineSmall)
+
+        // Preset selector card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, CockpitBorder),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("প্রাইমারি মডেল প্রিসেট", style = MaterialTheme.typography.titleMedium)
+                val safeIdx = state.presetIndex.coerceIn(0, Presets.all.lastIndex)
+                ExposedDropdownMenuBox(
+                    expanded = presetExpanded,
+                    onExpandedChange = { presetExpanded = !presetExpanded }
+                ) {
+                    OutlinedTextField(
+                        value = Presets.all[safeIdx].name,
+                        onValueChange = {},
+                        readOnly = true,
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = presetExpanded) },
+                        colors = fieldColors,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier
+                            .menuAnchor()
+                            .fillMaxWidth()
+                            .testTag("preset_dropdown")
+                    )
+                    ExposedDropdownMenu(
+                        expanded = presetExpanded,
+                        onDismissRequest = { presetExpanded = false }
+                    ) {
+                        Presets.all.forEachIndexed { idx, preset ->
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(preset.name, style = MaterialTheme.typography.bodyMedium)
+                                        Text(preset.note, style = MaterialTheme.typography.bodySmall, color = PilotMuted)
+                                    }
+                                },
+                                onClick = {
+                                    presetExpanded = false
+                                    actions.onSelectPreset(idx)
+                                }
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = Presets.all[safeIdx].note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+            }
+        }
+
+        // Expandable API Keys Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, CockpitBorder),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { keysExpanded = !keysExpanded }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.Key, contentDescription = null, tint = PilotCyan, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("API Keys ও কনফিগারেশন", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (state.lanes.isNotEmpty()) "${state.lanes.size}টি lane সক্রিয় (encrypted)"
+                            else "শুরু করতে অন্তত একটি API key বসান",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (state.lanes.isNotEmpty()) PilotEmerald else PilotAmber
+                        )
+                    }
+                    Icon(
+                        imageVector = if (keysExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = PilotMuted
+                    )
+                }
+                AnimatedVisibility(visible = keysExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = baseUrl,
+                            onValueChange = { baseUrl = it },
+                            label = { Text("Base URL") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = model,
+                            onValueChange = { model = it },
+                            label = { Text("Vision / Action Model") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = liveModel,
+                            onValueChange = { liveModel = it },
+                            label = { Text("Gemini Live Voice Model") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        SecretField(
+                            value = mainKey,
+                            onValueChange = { mainKey = it },
+                            label = if (state.hasApiKey) "Primary Key (সেভ আছে — বদলাতে লিখুন)" else "Primary API Key",
+                            colors = fieldColors
+                        )
+                        SecretField(
+                            value = geminiKey,
+                            onValueChange = { geminiKey = it },
+                            label = if (state.hasGeminiKey) "Gemini Key (সেভ আছে)" else "Gemini Key (Live voice)",
+                            colors = fieldColors
+                        )
+                        SecretField(
+                            value = groqKey,
+                            onValueChange = { groqKey = it },
+                            label = if (state.hasGroqKey) "Groq Key (সেভ আছে)" else "Groq Key (optional)",
+                            colors = fieldColors
+                        )
+                        SecretField(
+                            value = openRouterKey,
+                            onValueChange = { openRouterKey = it },
+                            label = if (state.hasOpenRouterKey) "OpenRouter Key (সেভ আছে)" else "OpenRouter Key (optional)",
+                            colors = fieldColors
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    actions.onSaveModels(baseUrl, model, mainKey, geminiKey, groqKey, openRouterKey, liveModel)
+                                    mainKey = ""; geminiKey = ""; groqKey = ""; openRouterKey = ""
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("save_models_button")
+                            ) { Text("সেভ করুন") }
+                            OutlinedButton(
+                                onClick = {
+                                    actions.onTestSelectedModel(baseUrl, model, mainKey)
+                                    mainKey = ""
+                                },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("test_selected_model_button")
+                            ) { Text("Test") }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Expandable Bulk Key Import Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, CockpitBorder),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { bulkExpanded = !bulkExpanded }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = PilotEmerald, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Bulk Key Pool Import", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (state.poolCounts.isEmpty()) "একাধিক key একসাথে paste করে failover বানান"
+                            else state.poolCounts.entries.joinToString(" • ") { "${it.key}: ${it.value}" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                    Icon(
+                        imageVector = if (bulkExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = PilotMuted
+                    )
+                }
+                AnimatedVisibility(visible = bulkExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "প্রতি লাইনে একটি key: AIza=Gemini, gsk_=Groq, sk-or=OpenRouter, nvapi-=NVIDIA অথবা sambanova:KEY / zai:KEY",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                        if (state.poolCounts.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                state.poolCounts.forEach { (provider, count) ->
+                                    AssistChip(onClick = {}, label = { Text("$provider ($count)") })
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = bulkText,
+                            onValueChange = { bulkText = it },
+                            placeholder = { Text("এখানে keys paste করুন…") },
+                            minLines = 3,
+                            maxLines = 6,
+                            colors = fieldColors,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("bulk_keys_input")
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    actions.onImportBulkKeys(bulkText)
+                                    bulkText = ""
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("bulk_import_button")
+                            ) { Text("Import করুন") }
+                            OutlinedButton(
+                                onClick = actions.onClearKeyPools,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("clear_pool_button")
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Pool মুছুন", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional OmniParser v2 Server Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(
+                1.dp,
+                if (state.omniParserUrl.isNotBlank()) PilotEmerald.copy(alpha = 0.45f) else CockpitBorder
+            ),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { omniExpanded = !omniExpanded }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.Visibility,
+                        contentDescription = null,
+                        tint = if (state.omniParserUrl.isNotBlank()) PilotEmerald else PilotCyan,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("OmniParser Server (ঐচ্ছিক)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (state.omniParserUrl.isNotBlank()) "সংযুক্ত — গেম/Flutter স্ক্রিনে v# fallback চালু"
+                            else "Accessibility খালি থাকলে visual আইকন শনাক্তের জন্য",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                    Icon(
+                        imageVector = if (omniExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = PilotMuted
+                    )
+                }
+                AnimatedVisibility(visible = omniExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "নিজের microsoft/OmniParser v2 সার্ভার URL দিন (POST /parse/)। খালি রাখলে সাধারণ Set-of-Marks screenshot ব্যবহার হবে।",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                        OutlinedTextField(
+                            value = omniUrl,
+                            onValueChange = { omniUrl = it },
+                            label = { Text("https://your-omniparser-host") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("omniparser_url_input")
+                        )
+                        Button(
+                            onClick = { actions.onSaveOmniParserUrl(omniUrl) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("save_omniparser_button")
+                        ) { Text("URL সেভ করুন") }
+                    }
+                }
+            }
+        }
+
+        // Live Lane Health Section
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Speed, contentDescription = null, tint = PilotCyan, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Failover Lanes (${state.lanes.size})", style = MaterialTheme.typography.titleMedium)
+            }
+            OutlinedButton(
+                onClick = actions.onTestAllLanes,
+                enabled = !state.testingLanes && state.lanes.isNotEmpty(),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("test_all_lanes_button")
+            ) {
+                Icon(Icons.Rounded.Science, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (state.testingLanes) "Test চলছে…" else "সব Test")
+            }
+        }
+
+        if (state.lanes.isEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                border = BorderStroke(1.dp, CockpitBorder),
+                shape = MaterialTheme.shapes.large
+            ) {
+                Text(
+                    "এখনও কোনো API lane নেই। উপরে Gemini/Groq/OpenRouter key যোগ করলে এখানে স্বয়ংক্রিয় latency ও cooldown দেখাবে।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted,
+                    modifier = Modifier.padding(16.dp)
+                )
+            }
+        } else {
+            state.lanes.take(15).forEach { lane ->
+                val cooling = lane.cooldownSec > 0
+                val badgeColor = when {
+                    cooling -> PilotCoral
+                    lane.latencyMs != null && lane.latencyMs < 1100 -> PilotEmerald
+                    lane.latencyMs != null -> PilotAmber
+                    else -> PilotMuted
+                }
+                val badgeText = when {
+                    cooling -> "Cooldown ${lane.cooldownSec}s"
+                    lane.latencyMs != null -> "${lane.latencyMs}ms"
+                    else -> "Untested"
+                }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                    border = BorderStroke(1.dp, if (cooling) PilotCoral.copy(alpha = 0.35f) else CockpitBorder),
+                    shape = MaterialTheme.shapes.medium
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = lane.label,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = lane.model,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PilotMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = badgeColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = badgeColor,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Text(
+            "⚠️ Screenshot আপনার বেছে নেওয়া provider-এ পাঠানো হয়। Password/OTP/banking স্ক্রিনে চালাবেন না।",
+            style = MaterialTheme.typography.bodySmall,
+            color = PilotAmber,
+            modifier = Modifier.padding(vertical = 4.dp)
+        )
+        Spacer(Modifier.height(6.dp))
+    }
+}
+
+@Composable
+private fun SecretField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    colors: androidx.compose.material3.TextFieldColors
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        colors = colors,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier.fillMaxWidth()
+    )
+}
