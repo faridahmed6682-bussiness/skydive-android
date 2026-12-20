@@ -73,6 +73,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        engine.stop()
+        overlay.hideBubble()
         recognizer?.destroy()
         tts?.shutdown()
         super.onDestroy()
@@ -118,7 +120,7 @@ class MainActivity : Activity() {
         root.addView(label("🪂 DivePilot", 26f, accent, true))
         root.addView(label(
             "কথা বলুন বা লিখুন — screen দেখে tap, type, scroll করবে। " +
-                "টাকা/পাঠানো/মোছার মতো কাজে আগে আপনার অনুমতি চাইবে। Bubble long-press = STOP।",
+                "টাকা/পাঠানো/মোছার মতো কাজে আগে আপনার অনুমতি চাইবে। Bubble long-press বা কাজ চলার সময় bubble tap = STOP।",
             14f, dim
         ))
         statusView = label("", 14f, Color.parseColor("#F59E0B"))
@@ -164,6 +166,7 @@ class MainActivity : Activity() {
                     val preset = Presets.all[pos]
                     if (preset.baseUrl.isNotBlank()) {
                         baseInput.setText(preset.baseUrl); modelInput.setText(preset.model)
+                        settings.baseUrl = preset.baseUrl; settings.model = preset.model
                     }
                     appendLog("ℹ️ ${preset.note}")
                 }
@@ -182,7 +185,10 @@ class MainActivity : Activity() {
             settings.baseUrl = baseInput.text.toString()
             settings.model = modelInput.text.toString()
             val key = keyInput.text.toString()
-            if (key.isNotBlank()) { settings.saveApiKey(key); keyInput.setText("") }
+            if (key.isNotBlank()) {
+                try { settings.saveApiKey(key); keyInput.setText("") }
+                catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@button }
+            }
             toast("সেভ হয়েছে (key encrypted থাকে)")
             refreshStatus()
         })
@@ -250,6 +256,14 @@ class MainActivity : Activity() {
         val g = goal.trim()
         if (g.isBlank()) { toast("আগে কাজটা লিখুন বা বলুন"); return }
         if (g.lowercase() in setOf("stop", "থামো", "বন্ধ করো", "থামাও")) { engine.stop(); return }
+        // Save whatever is currently typed so an unsaved key/model is never ignored.
+        settings.baseUrl = baseInput.text.toString()
+        settings.model = modelInput.text.toString()
+        val typedKey = keyInput.text.toString()
+        if (typedKey.isNotBlank()) {
+            try { settings.saveApiKey(typedKey); keyInput.setText("") }
+            catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return }
+        }
         if (!settings.hasApiKey()) { toast("আগে API key সেভ করুন"); return }
         if (PilotAccessibilityService.instance == null) {
             toast("Accessibility চালু করুন"); return

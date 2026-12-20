@@ -47,7 +47,9 @@ class OverlayController(private val context: Context) {
         val type = if (Build.VERSION.SDK_INT >= 26)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
         if (!focusable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         return WindowManager.LayoutParams(
             w, h, type, flags, PixelFormat.TRANSLUCENT
@@ -74,26 +76,41 @@ class OverlayController(private val context: Context) {
             x = dp(12); y = dp(160)
         }
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
+        var longPressed = false
+        val longPressRunnable = Runnable {
+            longPressed = true
+            onStop?.invoke()
+        }
         tv.setOnTouchListener { v, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX; downY = e.rawY; startX = p.x; startY = p.y; moved = false; true
+                    downX = e.rawX; downY = e.rawY; startX = p.x; startY = p.y
+                    moved = false; longPressed = false
+                    main.postDelayed(longPressRunnable, 550)
+                    true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (e.rawX - downX).toInt(); val dy = (e.rawY - downY).toInt()
-                    if (abs(dx) + abs(dy) > dp(8)) moved = true
-                    p.x = startX + dx; p.y = startY + dy
+                    if (abs(dx) + abs(dy) > dp(8)) {
+                        moved = true
+                        main.removeCallbacks(longPressRunnable)
+                    }
+                    val dm = context.resources.displayMetrics
+                    p.x = (startX + dx).coerceIn(0, dm.widthPixels - dp(58))
+                    p.y = (startY + dy).coerceIn(0, dm.heightPixels - dp(58))
                     try { wm.updateViewLayout(v, p) } catch (ex: Exception) {}
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) onBubbleTap?.invoke()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    main.removeCallbacks(longPressRunnable)
+                    if (!moved && !longPressed && e.action == MotionEvent.ACTION_UP) {
+                        onBubbleTap?.invoke()
+                    }
                     true
                 }
                 else -> false
             }
         }
-        tv.setOnLongClickListener { onStop?.invoke(); true }
         try { wm.addView(tv, p); bubble = tv } catch (e: Exception) {}
     }
 
@@ -120,6 +137,7 @@ class OverlayController(private val context: Context) {
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.WRAP_CONTENT
                 ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(36) }
+                p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 try { wm.addView(tv, p); status = tv } catch (e: Exception) {}
             }
             status?.text = text
@@ -298,11 +316,11 @@ class OverlayController(private val context: Context) {
                 text = "⚠️ অনুমতি লাগবে"; setTextColor(Color.parseColor("#F59E0B")); textSize = 17f
             })
             card.addView(TextView(context).apply {
-                text = title; setTextColor(Color.WHITE); textSize = 16f
+                text = title.take(200); setTextColor(Color.WHITE); textSize = 16f; maxLines = 4
                 setPadding(0, dp(8), 0, 0)
             })
             if (detail.isNotBlank()) card.addView(TextView(context).apply {
-                text = detail; setTextColor(Color.parseColor("#CBD5E1")); textSize = 14f
+                text = detail.take(300); setTextColor(Color.parseColor("#CBD5E1")); textSize = 14f; maxLines = 5
                 setPadding(0, dp(6), 0, 0)
             })
             val row = LinearLayout(context).apply {
@@ -318,7 +336,8 @@ class OverlayController(private val context: Context) {
                 setOnClickListener { hideApprovalNow(); onResult(false) }
             })
             card.addView(row)
-            val p = params(dp(320), WindowManager.LayoutParams.WRAP_CONTENT, focusable = true)
+            val cardW = minOf(dp(320), context.resources.displayMetrics.widthPixels - dp(32))
+            val p = params(cardW, WindowManager.LayoutParams.WRAP_CONTENT, focusable = true)
                 .apply { gravity = Gravity.CENTER }
             try { wm.addView(card, p); approvalCard = card } catch (e: Exception) { onResult(false) }
         }

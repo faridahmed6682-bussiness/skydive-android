@@ -3,7 +3,7 @@
 Skydive-ধাঁচের Android voice/screen agent: কথা বলুন বা লিখুন, app screen দেখে
 tap, type, scroll করে — প্রতিটা tap-এর আগে জায়গাটা ring দিয়ে দেখায় (annotation),
 টাকা/পাঠানো/মোছা/login-এর মতো sensitive কাজে আগে অনুমতি চায়, আর যেকোনো সময়
-STOP করা যায় (bubble long-press / STOP বাটন / "থামো")।
+STOP করা যায় (bubble long-press, কাজ চলার সময় bubble tap, বা STOP বাটন)।
 
 ## কীভাবে চলে
 1. **Accessibility service** — tap/long-press/swipe gesture, focused field-এ type,
@@ -26,7 +26,8 @@ API key ফোনে Android Keystore দিয়ে AES-GCM encrypted থা�
 
 ## Safety
 - Sensitive action (pay/send/delete/login/password/OTP/install/permission) = approval gate
-- Password field-এ কখনো নিজে type করে না
+- Password/OTP/PIN field-এ কখনো নিজে type করে না; password text provider-এও যায় না
+- Approval gate আসল বাটনের লেখা (hit-test) দেখে সিদ্ধান্ত নেয়, শুধু model-এর কথায় নয়; 60s-এ অনুমতি না পেলে deny
 - "প্রতিটা tap-এর আগে অনুমতি" option
 - Max steps limit, interrupt সবসময়
 - Screenshot শুধু আপনার বেছে নেওয়া provider-এ যায়; banking/password screen-এ চালাবেন না

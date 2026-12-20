@@ -16,7 +16,7 @@ data class AgentAction(
 object ActionParser {
     private val known = setOf(
         "tap", "long_press", "type", "swipe", "scroll_down", "scroll_up",
-        "back", "home", "recents", "wait", "done", "ask", "open_app"
+        "back", "home", "recents", "wait", "done", "ask"
     )
 
     /** Extract the first {...} object from model text (fences/prose tolerated) and parse fields. */
@@ -102,7 +102,7 @@ object ActionParser {
         if (i < 0) return null
         i = json.indexOf(':', i + key.length)
         if (i < 0) return null
-        val rest = json.substring(i + 1).trimStart()
+        val rest = json.substring(i + 1).trimStart().trim('"')
         return when {
             rest.startsWith("true") -> true
             rest.startsWith("false") -> false
@@ -111,29 +111,42 @@ object ActionParser {
     }
 }
 
-/** Approval gate: sensitive actions always need the user's tap before running. */
+/** Approval gate: sensitive actions always need the user's tap before running.
+ *  Gated on the TARGET element's real label (hit-tested), not only model prose. */
 object SafetyGate {
     private val sensitiveWords = listOf(
-        // English
-        "pay", "payment", "buy", "purchase", "checkout", "order", "send money", "transfer",
-        "delete", "remove account", "password", "otp", "pin", "login", "sign in", "log in",
-        "install", "uninstall", "grant", "allow permission", "send message", "post", "publish",
-        "bkash", "nagad", "rocket", "bank", "card", "withdraw", "recharge",
-        // Bengali / Banglish
-        "টাকা পাঠা", "পেমেন্ট", "কিন", "অর্ডার", "মুছে", "ডিলিট", "পাসওয়ার্ড", "লগইন",
-        "বিকাশ", "নগদ", "ব্যাংক", "পাঠাও", "পাঠান", "সেন্ড"
+        "pay", "payment", "buy", "purchase", "checkout", "order", "send", "submit",
+        "confirm", "yes", "allow", "continue", "ok", "transfer", "delete", "remove",
+        "password", "otp", "pin", "login", "sign in", "log in", "install", "uninstall",
+        "grant", "post", "publish", "bkash", "nagad", "rocket", "bank", "card",
+        "withdraw", "recharge", "code", "verification", "verify",
+        "টাকা পাঠা", "পেমেন্ট", "কিনুন", "অর্ডার", "মুছে", "ডিলিট", "পাসওয়ার্ড", "লগইন",
+        "বিকাশ", "নগদ", "ব্যাংক", "পাঠাও", "পাঠান", "সেন্ড", "নিশ্চিত", "হ্যাঁ", "অনুমতি",
+        "কোড", "যাচাই", "চালিয়ে যান", "ঠিক আছে", "সম্মতি"
+    )
+    private val secretWords = listOf(
+        "password", "otp", "pin", "code", "verification", "পাসওয়ার্ড", "কোড", "যাচাই"
     )
 
-    fun needsApproval(action: AgentAction, goal: String): Boolean {
+    private fun containsWord(hay: String, word: String): Boolean {
+        if (word.all { it.code < 128 }) {
+            return Regex("(?<![a-z])" + Regex.escape(word) + "(?![a-z])").containsMatchIn(hay)
+        }
+        return word in hay
+    }
+
+    fun needsApproval(action: AgentAction, goal: String, targetText: String = ""): Boolean {
         if (action.sensitive) return true
-        val hay = (action.reason + " " + action.text + " " + goal).lowercase()
-        // Typing itself is fine; typing secrets or committing money/messages is not.
+        val hay = (action.reason + " " + action.text + " " + goal + " " + targetText).lowercase()
         if (action.action == "type") {
-            return sensitiveWords.any { it in listOf("password", "otp", "pin", "পাসওয়ার্ড") && it in hay }
+            return secretWords.any { containsWord(hay, it) }
         }
         if (action.action in setOf("wait", "done", "ask", "scroll_down", "scroll_up", "back", "home", "recents")) {
             return false
         }
-        return sensitiveWords.any { it in hay }
+        // The real element label is the strongest signal.
+        val target = targetText.lowercase()
+        if (target.isNotBlank() && sensitiveWords.any { containsWord(target, it) }) return true
+        return sensitiveWords.any { containsWord(hay, it) }
     }
 }

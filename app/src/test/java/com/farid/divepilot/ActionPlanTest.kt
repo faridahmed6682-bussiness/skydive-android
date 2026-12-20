@@ -54,6 +54,25 @@ class ActionPlanTest {
             AgentAction("type", text = "cricket", reason = "search box"), "search cricket"))
     }
 
+    @Test fun targetLabelGatesEvenWithVagueReason() {
+        // Model says "blue button" but the real element is Pay — must gate.
+        val a = AgentAction("tap", 500, 500, reason = "নীল বাটনে চাপ দিই")
+        assertTrue(SafetyGate.needsApproval(a, "recharge", "Pay now"))
+        assertTrue(SafetyGate.needsApproval(a, "delete photo", "Yes"))
+        assertTrue(SafetyGate.needsApproval(a, "send", "Send"))
+    }
+
+    @Test fun otpTypingGates() {
+        val a = AgentAction("type", text = "123456", reason = "কোডটা লিখি")
+        assertTrue(SafetyGate.needsApproval(a, "login code"))
+    }
+
+    @Test fun substringFalsePositivesDoNotGate() {
+        // "pin" inside "typing", "order" inside "border" must not gate.
+        val a = AgentAction("tap", 1, 1, reason = "typing area border")
+        assertFalse(SafetyGate.needsApproval(a, "open notes", "Notes"))
+    }
+
     @Test fun passwordTypingGates() {
         val a = AgentAction("type", text = "secret", reason = "password field")
         assertTrue(SafetyGate.needsApproval(a, "login"))

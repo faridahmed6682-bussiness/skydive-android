@@ -11,6 +11,12 @@ import java.net.URL
 class ModelException(message: String, val httpCode: Int = 0) : Exception(message)
 
 object ModelClient {
+    @Volatile private var activeConn: HttpURLConnection? = null
+
+    /** Interrupt a hung model call immediately (STOP). */
+    fun cancelActive() {
+        try { activeConn?.disconnect() } catch (e: Exception) {}
+    }
 
     fun screenshotBase64(bitmap: Bitmap): String {
         val maxW = 900
@@ -60,7 +66,7 @@ Rules:
         val body = JSONObject().apply {
             put("model", model)
             put("temperature", 0)
-            put("max_tokens", 400)
+            put("max_tokens", 900)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system"); put("content", systemPrompt())
@@ -88,6 +94,7 @@ Rules:
             if (apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("X-Title", "DivePilot")
         }
+        activeConn = conn
         try {
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
@@ -108,6 +115,7 @@ Rules:
             return ActionParser.parse(content)
                 ?: throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")
         } finally {
+            if (activeConn === conn) activeConn = null
             conn.disconnect()
         }
     }

@@ -26,14 +26,16 @@ class AgentEngine(
     fun isRunning(): Boolean = running.get()
 
     fun start(goal: String) {
-        if (running.get()) { log("আগের কাজ চলছে — আগে STOP করুন"); return }
+        if (!running.compareAndSet(false, true)) {
+            log("আগের কাজ চলছে — আগে STOP করুন"); return
+        }
         stopRequested = false
-        running.set(true)
         worker = Thread { runLoop(goal) }.apply { name = "divepilot-agent"; start() }
     }
 
     fun stop() {
         stopRequested = true
+        ModelClient.cancelActive()
         overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval()
         overlay.showStatus("🛑 থামানো হয়েছে")
         log("🛑 STOP — কাজ থামানো হয়েছে")
@@ -47,6 +49,8 @@ class AgentEngine(
             log("🎯 কাজ: $goal")
             overlay.showStatus("🪂 ভাবছি…")
             val maxSteps = settings.maxSteps
+            var lastSignature = ""
+            var repeatCount = 0
             for (step in 1..maxSteps) {
                 if (stopRequested) return
                 val capture = CaptureService.instance
@@ -78,6 +82,12 @@ class AgentEngine(
                     fail("❌ Network/model error: ${e.message}"); return
                 }
                 if (stopRequested) return
+                val signature = "${action.action}:${action.x},${action.y}:${action.text}"
+                repeatCount = if (signature == lastSignature) repeatCount + 1 else 1
+                lastSignature = signature
+                if (repeatCount >= 3 && action.action !in setOf("wait", "scroll_down", "scroll_up")) {
+                    fail("একই ধাপ বারবার হচ্ছে — থামলাম, নিজে দেখুন"); return
+                }
                 log("ধাপ $step: ${describe(action)}")
                 when (action.action) {
                     "done" -> {
@@ -100,9 +110,11 @@ class AgentEngine(
                         continue
                     }
                 }
-                // Approval gate
+                // Approval gate — hit-test the REAL element label under the target.
+                val targetText = if (action.x in 0..1000 && action.y in 0..1000)
+                    a11y.nodeTextAt(action.x * w / 1000, action.y * h / 1000) else ""
                 val needsGate = settings.approveEveryTap && action.action in setOf("tap", "long_press", "type") ||
-                    SafetyGate.needsApproval(action, goal) ||
+                    SafetyGate.needsApproval(action, goal, targetText) ||
                     (action.action == "type" && a11y.focusedIsPassword())
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
@@ -111,7 +123,7 @@ class AgentEngine(
                     Thread.sleep(700)
                 }
                 if (needsGate) {
-                    val approved = awaitApproval(action)
+                    val approved = awaitApproval(action, targetText)
                     overlay.hideMarker()
                     if (!approved || stopRequested) {
                         log("🛑 অনুমতি মেলেনি — থামলাম")
@@ -161,16 +173,23 @@ class AgentEngine(
         else -> "${a.action} ${a.reason}"
     }
 
-    private fun awaitApproval(action: AgentAction): Boolean {
+    private fun awaitApproval(action: AgentAction, targetText: String): Boolean {
         val latch = CountDownLatch(1)
         var result = false
         speak("অনুমতি লাগবে")
-        overlay.askApproval(describe(action), action.reason) { approved ->
+        val detail = buildString {
+            if (targetText.isNotBlank()) append("বাটন/জায়গা: \"$targetText\"\n")
+            append(action.reason)
+        }
+        overlay.askApproval(describe(action), detail) { approved ->
             result = approved; latch.countDown()
         }
-        // Poll so STOP also releases the gate.
+        // 60s timeout = deny; STOP also releases the gate.
+        val deadline = System.currentTimeMillis() + 60_000
         while (!latch.await(300, TimeUnit.MILLISECONDS)) {
-            if (stopRequested) { overlay.hideApproval(); return false }
+            if (stopRequested || System.currentTimeMillis() > deadline) {
+                overlay.hideApproval(); return false
+            }
         }
         return result
     }
@@ -185,7 +204,14 @@ class AgentEngine(
                 }
             }
             "type" -> {
-                if (action.x in 0..1000 && action.y in 0..1000) {
+                if (action.text.isBlank()) {
+                    log("⌨️ খালি লেখা — field মুছব না"); return false
+                }
+                // Only tap first when the target really is an editable field —
+                // never let a "type" action press a Send/Submit button.
+                if (action.x in 0..1000 && action.y in 0..1000 &&
+                    a11y.isEditableAt((action.x * w / 1000), (action.y * h / 1000))
+                ) {
                     awaitGesture { done -> a11y.tap(px(action.x, w), px(action.y, h), false, done) }
                     Thread.sleep(600)
                 }

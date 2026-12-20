@@ -46,7 +46,13 @@ class CaptureService : Service() {
         else @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
         startForegroundNotification()
         if (resultCode == Activity.RESULT_OK && data != null) {
-            startProjection(resultCode, data)
+            try {
+                startProjection(resultCode, data)
+            } catch (e: Exception) {
+                stopCapture(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+            }
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
         }
         return START_NOT_STICKY
     }
@@ -83,7 +89,11 @@ class CaptureService : Service() {
         handler = Handler(thread!!.looper)
         imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
         proj.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { stopCapture() }
+            override fun onStop() {
+                stopCapture()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }, handler)
         virtualDisplay = proj.createVirtualDisplay(
             "DivePilot", screenW, screenH, metrics.densityDpi,
@@ -93,7 +103,9 @@ class CaptureService : Service() {
         instance = this
     }
 
-    /** Latest frame as a Bitmap, or null if no frame yet. Call off the main thread. */
+    @Volatile private var lastBitmap: Bitmap? = null
+
+    /** Latest frame as a Bitmap; falls back to the last frame on a static screen. */
     fun captureBitmap(): Bitmap? {
         val reader = imageReader ?: return null
         // A fresh frame may need a moment after screen changes; poll briefly.
@@ -112,6 +124,8 @@ class CaptureService : Service() {
                     val cropped = if (rowPadding == 0) bmp
                         else Bitmap.createBitmap(bmp, 0, 0, screenW, screenH)
                     if (cropped !== bmp) bmp.recycle()
+                    lastBitmap?.recycle()
+                    lastBitmap = cropped.copy(Bitmap.Config.ARGB_8888, false)
                     return cropped
                 } catch (e: Exception) {
                     return null
@@ -121,7 +135,7 @@ class CaptureService : Service() {
             }
             Thread.sleep(120)
         }
-        return null
+        return lastBitmap?.copy(Bitmap.Config.ARGB_8888, false)
     }
 
     fun stopCapture() {
@@ -154,9 +168,15 @@ class CaptureService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(
-                Intent(context, CaptureService::class.java).setAction(ACTION_STOP)
-            )
+            // Only meaningful while running; avoids background-start crashes.
+            if (instance == null) return
+            try {
+                context.startService(
+                    Intent(context, CaptureService::class.java).setAction(ACTION_STOP)
+                )
+            } catch (e: Exception) {
+                instance?.stopCapture()
+            }
         }
     }
 }
