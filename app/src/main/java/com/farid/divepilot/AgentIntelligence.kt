@@ -443,3 +443,30 @@ object LiveRegrounder {
         return null
     }
 }
+
+/**
+ * Decides when the accessibility tree alone is rich enough vs when MediaProjection
+ * is genuinely required (sparse/unlabeled UI, explicit need_screenshot, or 2+ stalled turns).
+ */
+object TreePolicy {
+    fun isRichTree(elements: List<ScreenElement>): Boolean {
+        if (elements.size < 2) return false
+        val labeledOrId = elements.count { it.label.isNotBlank() || it.resId.isNotBlank() }
+        if (labeledOrId >= 3) return true
+        val interactiveLabeled = elements.count {
+            (it.kind == "button" || it.kind == "input") && it.label.isNotBlank()
+        }
+        return interactiveLabeled >= 2
+    }
+
+    fun shouldCaptureScreenshot(
+        richTree: Boolean,
+        explicitRequested: Boolean,
+        consecutiveNoChange: Int,
+        isStuck: Boolean
+    ): Boolean {
+        if (!richTree) return true
+        if (explicitRequested) return true
+        return consecutiveNoChange >= 2 || isStuck
+    }
+}

@@ -109,6 +109,12 @@ class CaptureService : Service() {
         val ht = HandlerThread("divepilot-capture").apply { start() }
         val h = Handler(ht.looper)
         val ir = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
+        ir.setOnImageAvailableListener({
+            synchronized(frameLock) {
+                frameSeq++
+                frameLock.notifyAll()
+            }
+        }, h)
         synchronized(bitmapLock) {
             thread = ht
             handler = h
@@ -133,15 +139,24 @@ class CaptureService : Service() {
     }
 
     private val bitmapLock = Any()
+    private val frameLock = Object()
+    @Volatile private var frameSeq = 0L
     @Volatile private var lastBitmap: Bitmap? = null
     @Volatile var lastFrameAtMs: Long = 0
 
-    /** Latest frame as a Bitmap; falls back to the last frame on a static screen. */
+    /** Latest frame as a Bitmap; wakes immediately on new frame and quickly reuses recent static frame. */
     fun captureBitmap(): Bitmap? {
-        // A fresh frame may need a moment after screen changes; poll briefly.
-        repeat(12) {
+        val haveRecentFallback = synchronized(bitmapLock) {
+            val lb = lastBitmap
+            lb != null && !lb.isRecycled && projection != null &&
+                System.currentTimeMillis() - lastFrameAtMs <= 15_000L
+        }
+        val maxWaitMs = if (haveRecentFallback) 110L else 650L
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (true) {
             val reader = synchronized(bitmapLock) { imageReader } ?: return null
-            val image = try { reader.acquireLatestImage() } catch (e: Exception) { null }
+            val seqBefore = frameSeq
+            val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
             if (image != null) {
                 try {
                     val imgW = image.width.coerceAtLeast(1)
@@ -177,7 +192,13 @@ class CaptureService : Service() {
                     image.close()
                 }
             }
-            Thread.sleep(60)
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) break
+            synchronized(frameLock) {
+                if (frameSeq == seqBefore) {
+                    try { frameLock.wait(minOf(remaining, 55L)) } catch (_: InterruptedException) { break }
+                }
+            }
         }
         return synchronized(bitmapLock) {
             // Static screens don't push new frames; keep reusing the last frame up to 15s while projection is live.

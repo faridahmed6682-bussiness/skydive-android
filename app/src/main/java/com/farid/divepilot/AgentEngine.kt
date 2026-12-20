@@ -190,6 +190,7 @@ class AgentEngine(
             val loopGuard = ActionLoopGuard()
             var forceScreenshot = false
             var lastNoChange = false
+            var consecutiveNoChange = 0
             for (step in resumeStep..endStep) {
                 currentStep = step
                 if (stopRequested) return
@@ -205,9 +206,19 @@ class AgentEngine(
                 val beforePkg = PilotAccessibilityService.currentPackage
                 val screenElems = a11y.screenElements()
                 val elementsText = screenElems.joinToString("\n") { it.toPromptLine() }
-                val richTree = isRichTextTree(elementsText)
+                val richTree = TreePolicy.isRichTree(screenElems)
                 val screenSig = TrainingContext.signature(screenElems)
-                val useTextOnly = !forceScreenshot && !loopGuard.isStuck && richTree
+                val wantScreenshot = TreePolicy.shouldCaptureScreenshot(
+                    richTree = richTree,
+                    explicitRequested = forceScreenshot,
+                    consecutiveNoChange = consecutiveNoChange,
+                    isStuck = loopGuard.isStuck
+                )
+                val capture = CaptureService.instance
+                val useTextOnly = !wantScreenshot || (capture == null && screenElems.isNotEmpty())
+                if (wantScreenshot && capture == null && screenElems.isNotEmpty()) {
+                    log("ℹ️ Screen capture বন্ধ — Accessibility Tree দিয়েই চেষ্টা করছি")
+                }
                 forceScreenshot = false
 
                 var w: Int
@@ -225,7 +236,6 @@ class AgentEngine(
                     overlay.showStatus("ধাপ $step/$endStep", showStop = true)
                     onStepUpdate(step, endStep, goal, phaseLabel)
                 } else {
-                    val capture = CaptureService.instance
                     if (capture == null) {
                         fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
                     }
@@ -238,8 +248,9 @@ class AgentEngine(
                         fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
                         return
                     }
-                    // Coordinate scaling must match the actual captured frame.
-                    w = bitmap.width; h = bitmap.height
+                    // Coordinate scaling must match physical screen dimensions for accurate gestures.
+                    val realSize = a11y.realScreenSize()
+                    w = realSize.first; h = realSize.second
                     blackFrame = isNearBlack(bitmap)
                     val needCleanShot = !blackFrame && (
                         (!richTree && settings.omniParserUrl.isNotBlank()) ||
@@ -306,7 +317,12 @@ class AgentEngine(
                             plan.promptBlock() +
                             skillBlock +
                             (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
-                            learnedText(screenSig, tokenSaver) + uiPayload, b64,
+                            learnedText(
+                                goalQuery = plan.activeSubgoal ?: goal,
+                                liveElems = screenElems,
+                                screenSig = screenSig,
+                                compact = tokenSaver
+                            ) + uiPayload, b64,
                         log = { log(it) }, isStopped = { stopRequested },
                         onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms },
                         tokenSaver = tokenSaver
@@ -368,8 +384,8 @@ class AgentEngine(
                     LoopVerdict.WARN_SWITCH_STRATEGY -> {
                         history.add("LOOP: same action repeated and screen did not change. " +
                             "Choose a DIFFERENT element from the list, or scroll, or back. Do not tap same coordinates.")
-                        forceScreenshot = true
-                        log("🔁 একই tap-এ স্ক্রিন বদলায়নি — SoM screenshot সহ অন্য element/scroll চেষ্টা করবে")
+                        forceScreenshot = CaptureService.instance != null
+                        log("🔁 একই tap-এ স্ক্রিন বদলায়নি — বিকল্প বাটন/স্ক্রল চেষ্টা করবে")
                     }
                     LoopVerdict.STOP_STUCK -> {
                         fail("একই ধাপে স্ক্রিন বদলাচ্ছে না — থামলাম, নিজে দেখুন"); return
@@ -574,8 +590,13 @@ class AgentEngine(
                 history.add("${execAction.action} ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
                 history.add(reflection.note)
                 if (reflection.verdict == ReflectionVerdict.NO_CHANGE) {
+                    consecutiveNoChange++
                     log("🪞 ${reflection.note}")
-                    forceScreenshot = true
+                    if (consecutiveNoChange >= 2 && CaptureService.instance != null) {
+                        forceScreenshot = true
+                    }
+                } else {
+                    consecutiveNoChange = 0
                 }
                 saveCheckpoint(goal, step + 1, history, "running")
                 if (!ok) {
@@ -601,13 +622,6 @@ class AgentEngine(
             onStepUpdate(0, settings.maxSteps, "", "idle")
             try { onFinished() } catch (_: Exception) {}
         }
-    }
-
-    private fun isRichTextTree(elements: String): Boolean {
-        val lines = elements.lineSequence().filter { it.isNotBlank() }.toList()
-        if (lines.size < 4) return false
-        val labeled = lines.count { it.substringAfter("] ", "").isNotBlank() }
-        return labeled >= 3
     }
 
     private fun waitForScreenChange(a11y: PilotAccessibilityService, before: String, maxWaitMs: Long): Boolean {
@@ -720,11 +734,16 @@ class AgentEngine(
         main.postDelayed({ overlay.hideStatus() }, 1800)
         return true
     }
-    private fun learnedText(screenSig: String, compact: Boolean): String {
+    private fun learnedText(
+        goalQuery: String,
+        liveElems: List<ScreenElement>,
+        screenSig: String,
+        compact: Boolean
+    ): String {
         val pkg = PilotAccessibilityService.currentPackage
-        val cap = if (compact) 8 else 30
+        val cap = if (compact) 8 else 24
         val spots = try {
-            trainingStore.spotsFor(pkg, screenSig).take(cap)
+            trainingStore.spotsFor(pkg, screenSig, goalQuery).take(cap)
         } catch (_: Exception) { emptyList() }
         val starter = try {
             trainingStore.starterHintsFor(pkg)
@@ -736,13 +755,23 @@ class AgentEngine(
                 else starter.forEach { append("- ").append(it).append('\n') }
             }
             if (spots.isNotEmpty()) {
-                append(if (compact) "Learned:\n" else "Learned locations in this app (context-ranked, use exact centres):\n")
-                spots.forEach {
+                append(if (compact) "Learned:\n" else "Learned locations in this app (live-synced):\n")
+                spots.forEach { s ->
+                    // Cross-check against live screen elements so saved spots never supply stale coordinates.
+                    val live = liveElems.firstOrNull {
+                        s.resId.isNotBlank() && it.resId.equals(s.resId, ignoreCase = true)
+                    } ?: liveElems.singleOrNull {
+                        s.label.isNotBlank() && it.label.equals(s.label, ignoreCase = true)
+                    }
+                    val cx = live?.cx ?: s.x
+                    val cy = live?.cy ?: s.y
+                    val idTag = if (live != null) "★ ${live.id} " else ""
                     if (compact) {
-                        append("L ").append(it.x).append(',').append(it.y).append(' ').append(it.label.take(28)).append('\n')
+                        append("L ").append(idTag).append(cx).append(',').append(cy).append(' ').append(s.label.take(28)).append('\n')
                     } else {
-                        val res = if (it.resId.isNotBlank()) " #${it.resId}" else ""
-                        append("[learned @ ${it.x},${it.y}] ${it.label}$res (x${it.count})\n")
+                        val res = if (s.resId.isNotBlank()) " #${s.resId}" else ""
+                        val ref = if (live != null) " [${live.id}]" else ""
+                        append("[learned$ref @ $cx,$cy] ${s.label}$res (x${s.count})\n")
                     }
                 }
             }

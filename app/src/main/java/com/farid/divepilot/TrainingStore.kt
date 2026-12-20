@@ -42,7 +42,15 @@ object TrainingPrivacy {
 /** Pure screen-context signature & matching so learned spots don't misfire on other screens. */
 object TrainingContext {
     fun signature(elements: List<ScreenElement>): String {
-        val tokens = elements
+        // Prioritize stable chrome/anchors (resIds, buttons/inputs, top/bottom bars) so scrolling feed text doesn't break screen recognition.
+        val prioritized = elements.sortedBy { el ->
+            when {
+                el.resId.isNotBlank() -> 0
+                el.kind == "button" || el.kind == "input" || el.cy <= 180 || el.cy >= 850 -> 1
+                else -> 2
+            }
+        }
+        val tokens = prioritized
             .mapNotNull { el ->
                 val raw = el.resId.ifBlank { el.label }.trim().lowercase()
                 if (raw.length in 2..28 && !Regex("\\d{3,}").containsMatchIn(raw) &&
@@ -62,6 +70,23 @@ object TrainingContext {
         val overlap = a.intersect(b).size
         return overlap >= 2 || (a.size == 1 && overlap == 1)
     }
+
+    fun overlapScore(spotSig: String, currentSig: String): Int {
+        if (spotSig.isBlank() || currentSig.isBlank()) return 1
+        return if (matchesScreen(spotSig, currentSig)) 3 else 0
+    }
+
+    fun goalRelevance(spot: LearnedSpot, goalQuery: String): Int {
+        val q = goalQuery.trim().lowercase()
+        if (q.isBlank()) return 0
+        val hay = "${spot.label} ${spot.resId}".lowercase()
+        val tokens = Regex("[\\p{L}\\p{N}_]{2,}").findAll(q).map { it.value }.toList()
+        var score = 0
+        for (tok in tokens) {
+            if (tok in hay) score += if (spot.label.equals(tok, ignoreCase = true)) 3 else 1
+        }
+        return score
+    }
 }
 
 /** Built-in Day-1 safe UI hints (labels/resource IDs only — no guessed coordinates or private data). */
@@ -74,8 +99,19 @@ object StarterTrainingPack {
         ),
         "com.whatsapp" to listOf(
             "Search chats (#menuitem_search)",
-            "Message input (#entry) — send button requires user approval",
+            "Message input (#entry) — send button works directly",
             "Tabs: Chats, Updates, Calls"
+        ),
+        "com.facebook.orca" to listOf(
+            "Message input (Hint 'Message') -> type -> Send/Send like",
+            "Search bar at top; Back closes soft keyboard"
+        ),
+        "com.facebook.katana" to listOf(
+            "Top search icon to find profiles/pages quickly",
+            "Back closes Reels/popups if feed stalls"
+        ),
+        "com.instagram.android" to listOf(
+            "Bottom Search tab -> tap #action_bar_search_edit_text -> enter"
         ),
         "com.android.chrome" to listOf(
             "Address/search bar (#url_bar) -> type query/URL -> enter",
@@ -88,6 +124,12 @@ object StarterTrainingPack {
         "com.android.settings" to listOf(
             "Settings search bar (#search_action_bar)",
             "Categories: Network & internet, Connected devices, Apps, Battery, Display, Sound"
+        ),
+        "com.bKash.customerapp" to listOf(
+            "Sensitive finance app: use takeover on PIN/OTP/Confirm screens"
+        ),
+        "com.android.vending" to listOf(
+            "Top Search box to find apps; dismiss 'No thanks' modals"
         )
     )
 
@@ -166,15 +208,22 @@ class TrainingStore(context: Context) {
         save()
     }
 
-    @Synchronized fun spotsFor(pkg: String, currentScreenSig: String = ""): List<LearnedSpot> =
+    @Synchronized fun spotsFor(
+        pkg: String,
+        currentScreenSig: String = "",
+        goalQuery: String = ""
+    ): List<LearnedSpot> =
         spots.values
-            .filter { it.pkg == pkg && it.failCount < 3 }
+            .filter { spot ->
+                spot.pkg == pkg && spot.failCount < 3 &&
+                    (currentScreenSig.isBlank() || spot.screenSig.isBlank() ||
+                        TrainingContext.matchesScreen(spot.screenSig, currentScreenSig))
+            }
             .sortedWith(
-                compareByDescending<LearnedSpot> {
-                    if (currentScreenSig.isNotBlank() && it.screenSig.isNotBlank() &&
-                        TrainingContext.matchesScreen(it.screenSig, currentScreenSig)
-                    ) 1 else 0
-                }.thenByDescending { it.count }
+                compareByDescending<LearnedSpot> { TrainingContext.goalRelevance(it, goalQuery) }
+                    .thenByDescending { TrainingContext.overlapScore(it.screenSig, currentScreenSig) }
+                    .thenByDescending { it.count * 2 - it.failCount * 3 }
+                    .thenByDescending { it.lastUsedMs }
             )
 
     @Synchronized fun starterHintsFor(pkg: String): List<String> = StarterTrainingPack.hintsFor(pkg)

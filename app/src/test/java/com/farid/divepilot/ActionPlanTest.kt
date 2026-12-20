@@ -307,6 +307,55 @@ class DirectIntentAndTrainingTest {
         assertEquals(DirectCommand.SetTimer(90, "DivePilot timer"), IntentCommandParser.parse("90 sec timer"))
         assertEquals(DirectCommand.SettingsPage("airplane"), IntentCommandParser.parse("airplane settings খোলো"))
     }
+
+    @Test fun treePolicyKeepsTreeFirstUntilGenuineStallOrSparseUi() {
+        val rich = listOf(
+            ScreenElement("e1", "input", "Search", 500, 100, 100, 70, 900, 130, "search_box"),
+            ScreenElement("e2", "button", "Go", 900, 100, 850, 70, 950, 130, "btn_go"),
+            ScreenElement("e3", "text", "Results", 500, 220, 100, 200, 900, 250)
+        )
+        val dialog = listOf(
+            ScreenElement("e1", "button", "Cancel", 300, 600, 100, 560, 480, 640),
+            ScreenElement("e2", "button", "Allow", 700, 600, 520, 560, 900, 640)
+        )
+        val sparse = listOf(
+            ScreenElement("e1", "button", "", 500, 500, 100, 200, 900, 800)
+        )
+        assertTrue(TreePolicy.isRichTree(rich))
+        assertTrue(TreePolicy.isRichTree(dialog))
+        assertFalse(TreePolicy.isRichTree(sparse))
+
+        // Normal step & 1st isolated NO_CHANGE must stay Tree-only
+        assertFalse(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false))
+        assertFalse(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 1, isStuck = false))
+        // 2+ consecutive NO_CHANGE, stuck, explicit need_screenshot, or sparse UI capture screenshot
+        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 2, isStuck = false))
+        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = true))
+        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = true, consecutiveNoChange = 0, isStuck = false))
+        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = false, explicitRequested = false, consecutiveNoChange = 0, isStuck = false))
+    }
+
+    @Test fun trainingContextAnchorsStableChromeAndScoresGoalRelevance() {
+        val elems = listOf(
+            ScreenElement("e1", "text", "Random scrolling post 1", 500, 320, 50, 280, 950, 360),
+            ScreenElement("e2", "text", "Random scrolling post 2", 500, 480, 50, 440, 950, 520),
+            ScreenElement("e3", "button", "Home", 100, 930, 0, 890, 200, 970, "tab_home"),
+            ScreenElement("e4", "input", "Search", 500, 90, 100, 60, 820, 120, "search_bar"),
+            ScreenElement("e5", "button", "Profile", 900, 930, 800, 890, 990, 970)
+        )
+        val sig = TrainingContext.signature(elems)
+        assertTrue(sig.startsWith("tab_home|search_bar|"))
+        assertEquals(3, TrainingContext.overlapScore(sig, "tab_home|search_bar|other"))
+        assertEquals(0, TrainingContext.overlapScore(sig, "checkout|confirm_pay"))
+
+        val searchSpot = LearnedSpot("com.test", "Search", 500, 90, count = 4, resId = "search_bar")
+        val homeSpot = LearnedSpot("com.test", "Home", 100, 930, count = 10, resId = "tab_home")
+        assertTrue(
+            TrainingContext.goalRelevance(searchSpot, "YouTube এ search করো") >
+                TrainingContext.goalRelevance(homeSpot, "YouTube এ search করো")
+        )
+        assertTrue(StarterTrainingPack.hintsFor("com.facebook.orca").isNotEmpty())
+    }
 }
 
 class AgentIntelligenceTest {
