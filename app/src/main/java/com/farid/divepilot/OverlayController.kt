@@ -35,7 +35,6 @@ class OverlayController(private val context: Context) {
     private var statusStopBtn: TextView? = null
     private var marker: View? = null
     private var pointer: PointerView? = null
-    private var pointerParams: WindowManager.LayoutParams? = null
     private var pointerAnimator: ValueAnimator? = null
     private var pointerX = -1
     private var pointerY = -1
@@ -166,6 +165,7 @@ class OverlayController(private val context: Context) {
             debugOverlayView?.visibility = View.INVISIBLE
             bubble?.visibility = View.INVISIBLE
             cursorBar?.visibility = View.INVISIBLE
+            pointer?.visibility = View.INVISIBLE
             return
         }
         val latch = java.util.concurrent.CountDownLatch(1)
@@ -174,6 +174,7 @@ class OverlayController(private val context: Context) {
             debugOverlayView?.visibility = View.INVISIBLE
             bubble?.visibility = View.INVISIBLE
             cursorBar?.visibility = View.INVISIBLE
+            pointer?.visibility = View.INVISIBLE
             latch.countDown()
         }
         try { latch.await(80, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
@@ -187,6 +188,7 @@ class OverlayController(private val context: Context) {
             cursorBar?.visibility = View.VISIBLE
             debugOverlayView?.visibility = View.VISIBLE
             statusPill?.visibility = View.VISIBLE
+            pointer?.visibility = View.VISIBLE
         }
     }
 
@@ -297,7 +299,7 @@ class OverlayController(private val context: Context) {
     fun hideMarker() = main.post { hideMarkerNow() }
 
 
-    /** Animated mouse-pointer cursor: glides to the target, then click-ripples. */
+    /** Smooth full-screen mouse-pointer cursor: glides via canvas invalidation with zero IPC lag. */
     fun animatePointer(px: Int, py: Int, label: String = "") {
         main.post {
             if (!canDraw()) return@post
@@ -305,16 +307,23 @@ class OverlayController(private val context: Context) {
             if (label.isNotBlank()) showMarker(px, py, label)
             val startX = if (pointerX >= 0) pointerX else px
             val startY = if (pointerY >= 0) pointerY else py
+            val movedDistSq = (px - startX) * (px - startX) + (py - startY) * (py - startY)
             pointerAnimator?.cancel()
+            if (movedDistSq <= 4) {
+                view.setCursor(px.toFloat(), py.toFloat())
+                pointerX = px; pointerY = py
+                return@post
+            }
+            view.startTrail(startX.toFloat(), startY.toFloat())
             pointerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 220
+                duration = 140
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
-                    // ease-out cubic for a natural mouse glide
+                    // ease-out cubic for a snappy, natural mouse glide
                     val e = 1f - (1f - t) * (1f - t) * (1f - t)
-                    val cx = (startX + (px - startX) * e).toInt()
-                    val cy = (startY + (py - startY) * e).toInt()
-                    movePointerWindow(view, cx, cy)
+                    val cx = startX + (px - startX) * e
+                    val cy = startY + (py - startY) * e
+                    view.setCursor(cx, cy, trailAlpha = (1f - t * 0.35f))
                 }
                 start()
             }
@@ -322,99 +331,203 @@ class OverlayController(private val context: Context) {
         }
     }
 
-    /** Click ripple at the pointer tip. */
+    /** Double concentric click ripple anchored at the exact screen pixel tip. */
     fun pointerClick(px: Int, py: Int) {
         main.post {
             val view = ensurePointer() ?: return@post
-            movePointerWindow(view, px, py)
             pointerX = px; pointerY = py
-            view.ripple()
+            view.setCursor(px.toFloat(), py.toFloat())
+            view.ripple(px.toFloat(), py.toFloat())
         }
     }
 
     private fun ensurePointer(): PointerView? {
         pointer?.let { return it }
         val view = PointerView(context)
-        val p = params(dp(64), dp(64)).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = if (pointerX >= 0) pointerX else dp(120)
-            y = if (pointerY >= 0) pointerY else dp(240)
+        val p = params(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            focusable = false
+        ).apply {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
-        p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         return try {
             wm.addView(view, p)
-            pointer = view; pointerParams = p
+            pointer = view
             view
-        } catch (e: Exception) { null }
-    }
-
-    private fun movePointerWindow(view: PointerView, px: Int, py: Int) {
-        val p = pointerParams ?: return
-        // Window top-left = tip position; the arrow tip is drawn at (6,4) inside.
-        p.x = (px - dp(6)).coerceAtLeast(0)
-        p.y = (py - dp(4)).coerceAtLeast(0)
-        try { wm.updateViewLayout(view, p) } catch (e: Exception) {}
+        } catch (_: Exception) { null }
     }
 
     fun hidePointer() {
         main.post {
             pointerAnimator?.cancel(); pointerAnimator = null
-            pointer?.let { try { wm.removeView(it) } catch (e: Exception) {} }
-            pointer = null; pointerParams = null
+            pointer?.cancelAnimations()
+            pointer?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+            pointer = null
         }
     }
 
-    /** Arrow cursor with click ripple, drawn in a 64dp overlay window. */
+    /**
+     * Full-screen non-touchable canvas cursor overlay.
+     * Subtracts real window origin (getLocationOnScreen) so the arrow tip and ripples
+     * land pixel-exact on punch-hole/notch cutout displays without per-frame IPC.
+     */
     private class PointerView(context: Context) : View(context) {
+        private val winLoc = IntArray(2)
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE; style = Paint.Style.FILL
-            setShadowLayer(6f, 2f, 3f, Color.argb(160, 0, 0, 0))
+            color = Color.WHITE
+            style = Paint.Style.FILL
+            setShadowLayer(7f, 1.5f, 2.5f, Color.argb(170, 0, 0, 0))
         }
-        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 3.5f
+        private val rimGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(110, 34, 211, 238)
+            style = Paint.Style.STROKE
+            strokeWidth = 6f
             strokeJoin = Paint.Join.ROUND
         }
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val hotspotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#22D3EE")
+            style = Paint.Style.FILL
+        }
+        private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#22D3EE")
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
         private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#22D3EE"); style = Paint.Style.STROKE; strokeWidth = 5f
+            color = Color.parseColor("#22D3EE")
+            style = Paint.Style.STROKE
         }
         private val arrowPath = Path()
         private var arrowPathDensity = 0f
+
+        private var tipX = -100f
+        private var tipY = -100f
+        private var trailStartX = -100f
+        private var trailStartY = -100f
+        private var trailAlpha = 0f
+        private var trailFadeAnimator: ValueAnimator? = null
+
+        private var rippleX = -100f
+        private var rippleY = -100f
         private var rippleT = 1f
         private var rippleAnimator: ValueAnimator? = null
 
-        fun ripple() {
-            rippleAnimator?.cancel()
-            rippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 420
-                addUpdateListener { rippleT = it.animatedValue as Float; invalidate() }
+        fun startTrail(sx: Float, sy: Float) {
+            trailFadeAnimator?.cancel()
+            trailStartX = sx
+            trailStartY = sy
+            trailAlpha = 1f
+            trailFadeAnimator = ValueAnimator.ofFloat(1f, 0f).apply {
+                duration = 280
+                addUpdateListener {
+                    trailAlpha = it.animatedValue as Float
+                    invalidate()
+                }
                 start()
             }
         }
 
+        fun setCursor(x: Float, y: Float, trailAlpha: Float? = null) {
+            tipX = x
+            tipY = y
+            if (trailAlpha != null) this.trailAlpha = trailAlpha
+            invalidate()
+        }
+
+        fun ripple(x: Float, y: Float) {
+            rippleX = x
+            rippleY = y
+            rippleAnimator?.cancel()
+            rippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 300
+                addUpdateListener {
+                    rippleT = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        fun cancelAnimations() {
+            trailFadeAnimator?.cancel()
+            trailFadeAnimator = null
+            rippleAnimator?.cancel()
+            rippleAnimator = null
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if (tipX < 0f && tipY < 0f && rippleT >= 1f) return
             val d = resources.displayMetrics.density
-            if (rippleT < 1f) {
-                ripplePaint.alpha = ((1f - rippleT) * 220).toInt()
-                canvas.drawCircle(6f * d, 4f * d, (6f + rippleT * 26f) * d, ripplePaint)
-            }
-            // Classic mouse arrow, tip at (6,4)dp.
-            if (d != arrowPathDensity) {
-                arrowPathDensity = d
-                arrowPath.apply {
-                    reset()
-                    moveTo(6f * d, 4f * d)
-                    lineTo(6f * d, 34f * d)
-                    lineTo(14.5f * d, 26.5f * d)
-                    lineTo(19.5f * d, 40f * d)
-                    lineTo(25f * d, 37.5f * d)
-                    lineTo(20f * d, 24f * d)
-                    lineTo(30f * d, 24f * d)
-                    close()
+            getLocationOnScreen(winLoc)
+            val ox = winLoc[0].toFloat()
+            val oy = winLoc[1].toFloat()
+
+            // Subtle fading cyan motion/drag trail
+            if (trailAlpha > 0.02f && trailStartX >= 0f && tipX >= 0f) {
+                val sx = trailStartX - ox
+                val sy = trailStartY - oy
+                val ex = tipX - ox
+                val ey = tipY - oy
+                if ((ex - sx) * (ex - sx) + (ey - sy) * (ey - sy) > 16f) {
+                    trailPaint.strokeWidth = 3.5f * d
+                    trailPaint.alpha = (trailAlpha * 115f).toInt().coerceIn(0, 255)
+                    canvas.drawLine(sx, sy, ex, ey, trailPaint)
                 }
             }
-            canvas.drawPath(arrowPath, fill)
-            canvas.drawPath(arrowPath, stroke)
+
+            // Double concentric click ripple
+            if (rippleT < 1f && rippleX >= 0f) {
+                val rx = rippleX - ox
+                val ry = rippleY - oy
+                val outerR = (5f + rippleT * 26f) * d
+                ripplePaint.strokeWidth = 3.5f * d
+                ripplePaint.alpha = ((1f - rippleT) * 210f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(rx, ry, outerR, ripplePaint)
+
+                val innerT = (rippleT - 0.18f).coerceAtLeast(0f) / 0.82f
+                if (rippleT > 0.18f && innerT < 1f) {
+                    val innerR = (3f + innerT * 18f) * d
+                    ripplePaint.strokeWidth = 2.2f * d
+                    ripplePaint.alpha = ((1f - innerT) * 180f).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(rx, ry, innerR, ripplePaint)
+                }
+            }
+
+            // Classic mouse arrow anchored with its exact tip at (0, 0)
+            if (tipX >= 0f && tipY >= 0f) {
+                if (d != arrowPathDensity) {
+                    arrowPathDensity = d
+                    arrowPath.apply {
+                        reset()
+                        moveTo(0f, 0f)
+                        lineTo(0f, 26f * d)
+                        lineTo(7.2f * d, 19.6f * d)
+                        lineTo(11.6f * d, 30.5f * d)
+                        lineTo(16.2f * d, 28.4f * d)
+                        lineTo(12f * d, 17.6f * d)
+                        lineTo(20.5f * d, 17.6f * d)
+                        close()
+                    }
+                }
+                val dx = tipX - ox
+                val dy = tipY - oy
+                canvas.save()
+                canvas.translate(dx, dy)
+                canvas.drawPath(arrowPath, rimGlow)
+                canvas.drawPath(arrowPath, fill)
+                canvas.drawPath(arrowPath, stroke)
+                // Pinpoint cyan hotspot dot right at the arrow tip
+                canvas.drawCircle(0f, 0f, 2.2f * d, hotspotPaint)
+                canvas.restore()
+            }
         }
     }
 

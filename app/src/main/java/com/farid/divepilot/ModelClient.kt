@@ -17,7 +17,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
-class ModelException(message: String, val httpCode: Int = 0) : Exception(message)
+class ModelException(message: String, val httpCode: Int = 0, val retryAfterMs: Long? = null) : Exception(message)
 
 data class ModelLane(val label: String, val baseUrl: String, val model: String, val apiKey: String,
                      val priority: Int = 0, val vision: Boolean = true, val pairingId: String = "")
@@ -27,8 +27,67 @@ data class LaneHealth(
     val model: String,
     val baseUrl: String,
     val latencyMs: Long?,
-    val cooldownSec: Long
+    val cooldownSec: Long,
+    val verified: Boolean = false,
+    val quotaNote: String = ""
 )
+
+data class QuotaInfo(
+    val remainingRequests: Int? = null,
+    val remainingTokens: Int? = null,
+    val resetAfterMs: Long? = null,
+    val retryAfterMs: Long? = null,
+    val updatedAtMs: Long = 0L
+)
+
+/** Parses real OpenAI-compatible rate-limit headers (Groq, OpenRouter, Gemini 429 Retry-After). */
+object RateLimitParser {
+    private val goDurationRe = Regex("""(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?""")
+
+    fun parseDurationMs(raw: String?): Long? {
+        val s = raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        s.toDoubleOrNull()?.let { sec ->
+            return if (sec >= 0.0) (sec * 1000.0).toLong() else null
+        }
+        val m = goDurationRe.matchEntire(s) ?: return null
+        val h = m.groupValues[1].toDoubleOrNull() ?: 0.0
+        val min = m.groupValues[2].toDoubleOrNull() ?: 0.0
+        val sec = m.groupValues[3].toDoubleOrNull() ?: 0.0
+        val ms = m.groupValues[4].toDoubleOrNull() ?: 0.0
+        val total = (h * 3_600_000.0 + min * 60_000.0 + sec * 1000.0 + ms).toLong()
+        return total.takeIf { it > 0L }
+    }
+
+    fun parse(
+        remainingRequests: String?,
+        remainingTokens: String?,
+        resetRequests: String?,
+        resetTokens: String?,
+        retryAfter: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): QuotaInfo? {
+        val remReq = remainingRequests?.trim()?.toIntOrNull()
+        val remTok = remainingTokens?.trim()?.toIntOrNull()
+        val resetReqMs = parseDurationMs(resetRequests)
+        val resetTokMs = parseDurationMs(resetTokens)
+        val retryMs = parseDurationMs(retryAfter)
+        if (remReq == null && remTok == null && resetReqMs == null && resetTokMs == null && retryMs == null) {
+            return null
+        }
+        val resetMs = maxOf(resetReqMs ?: 0L, resetTokMs ?: 0L).takeIf { it > 0L }
+        return QuotaInfo(remReq, remTok, resetMs, retryMs, nowMs)
+    }
+
+    fun formatCompact(q: QuotaInfo?): String {
+        if (q == null) return ""
+        val parts = ArrayList<String>(2)
+        q.remainingTokens?.let { tok ->
+            parts.add(if (tok >= 1000) "${tok / 1000}k tok" else "$tok tok")
+        }
+        q.remainingRequests?.let { req -> parts.add("$req req") }
+        return parts.joinToString(" · ")
+    }
+}
 
 object FailoverPolicy {
     const val MAX_ATTEMPTS_PER_STEP = 18
@@ -45,6 +104,23 @@ object FailoverPolicy {
 
     /** Soft key cooldown after HTTP 429 so we jump to a fresh key before reusing the throttled key on another model. */
     fun softKeyCooldownMs(httpCode: Int): Long = if (httpCode == 429) 45_000L else 0L
+
+    /** Prefer real server Retry-After (clamped 5s..30m) when provided on 429/503. */
+    fun effectiveCooldownMs(httpCode: Int, retryAfterMs: Long?): Long =
+        if (retryAfterMs != null && retryAfterMs > 0L && (httpCode == 429 || httpCode in 500..599)) {
+            retryAfterMs.coerceIn(5_000L, 30 * 60_000L)
+        } else cooldownMs(httpCode)
+
+    /** 0 = verified working by Test/live call, 1 = untested (fallback behind verified keys). */
+    fun verifiedRank(isVerified: Boolean): Int = if (isVerified) 0 else 1
+
+    /** 0 = healthy or unknown remaining quota, 1 = low remaining quota (save for fallback). */
+    fun quotaRank(q: QuotaInfo?, nowMs: Long = System.currentTimeMillis()): Int {
+        if (q == null || (nowMs - q.updatedAtMs) > 10 * 60_000L) return 0
+        val lowReq = q.remainingRequests != null && q.remainingRequests <= 1
+        val lowTok = q.remainingTokens != null && q.remainingTokens < 600
+        return if (lowReq || lowTok) 1 else 0
+    }
 
     fun isKeyAuthError(httpCode: Int): Boolean = httpCode == 401 || httpCode == 403
     fun isModelMissingError(httpCode: Int): Boolean = httpCode == 404
@@ -157,12 +233,16 @@ object ModelClient {
     private val keyLastUsedSeq = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val roundRobinSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private val laneLatencyMs = java.util.concurrent.ConcurrentHashMap<String, Double>()
+    private val verifiedLanes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val keyQuotaMap = java.util.concurrent.ConcurrentHashMap<String, QuotaInfo>()
 
     fun resetCooldowns() {
         cooldownUntil.clear()
         keyCooldownUntil.clear()
         keySoftCooldownUntil.clear()
         modelCooldownUntil.clear()
+        verifiedLanes.clear()
+        keyQuotaMap.clear()
     }
 
     private fun recordLatency(id: String, ms: Long) {
@@ -173,6 +253,27 @@ object ModelClient {
     }
 
     private fun laneScore(id: String): Double = laneLatencyMs[id] ?: 1200.0
+
+    private fun recordQuota(lane: ModelLane, headers: okhttp3.Headers): QuotaInfo? {
+        val parsed = RateLimitParser.parse(
+            remainingRequests = headers["x-ratelimit-remaining-requests"] ?: headers["x-ratelimit-remaining"],
+            remainingTokens = headers["x-ratelimit-remaining-tokens"],
+            resetRequests = headers["x-ratelimit-reset-requests"] ?: headers["x-ratelimit-reset"],
+            resetTokens = headers["x-ratelimit-reset-tokens"],
+            retryAfter = headers["retry-after"]
+        ) ?: return null
+        val kid = keyId(lane)
+        if (parsed.remainingRequests != null || parsed.remainingTokens != null || parsed.resetAfterMs != null) {
+            keyQuotaMap[kid] = parsed
+            val exhausted = (parsed.remainingRequests != null && parsed.remainingRequests <= 0) ||
+                (parsed.remainingTokens != null && parsed.remainingTokens < 250)
+            if (exhausted) {
+                val waitMs = (parsed.resetAfterMs ?: parsed.retryAfterMs ?: 60_000L).coerceIn(5_000L, 30 * 60_000L)
+                keySoftCooldownUntil[kid] = System.currentTimeMillis() + waitMs
+            }
+        }
+        return parsed
+    }
 
     private fun effectiveCooldownUntil(lane: ModelLane): Long {
         val lid = laneId(lane)
@@ -189,17 +290,22 @@ object ModelClient {
         val now = System.currentTimeMillis()
         return lanes.map { lane ->
             val id = laneId(lane)
+            val kid = keyId(lane)
             val measured = laneLatencyMs[id]?.toLong()
             val coolRem = (effectiveCooldownUntil(lane) - now).coerceAtLeast(0L) / 1000L
+            val q = keyQuotaMap[kid]?.takeIf { now - it.updatedAtMs <= 10 * 60_000L }
             LaneHealth(
                 label = lane.label,
                 model = lane.model,
                 baseUrl = lane.baseUrl,
                 latencyMs = measured,
-                cooldownSec = coolRem
+                cooldownSec = coolRem,
+                verified = id in verifiedLanes && coolRem == 0L,
+                quotaNote = RateLimitParser.formatCompact(q)
             )
         }.sortedWith(
             compareBy<LaneHealth> { if (it.cooldownSec > 0L) 1 else 0 }
+                .thenBy { FailoverPolicy.verifiedRank(it.verified) }
                 .thenBy { it.latencyMs ?: Long.MAX_VALUE }
         )
     }
@@ -231,11 +337,12 @@ object ModelClient {
     private fun modelId(lane: ModelLane) =
         "${FailoverPolicy.providerKeyOf(lane.baseUrl)}|${lane.model}"
 
-    private fun recordFailure(lane: ModelLane, httpCode: Int) {
+    private fun recordFailure(lane: ModelLane, httpCode: Int, retryAfterMs: Long? = null) {
         val now = System.currentTimeMillis()
         val lid = laneId(lane)
         val kid = keyId(lane)
         val mid = modelId(lane)
+        verifiedLanes.remove(lid)
         when {
             FailoverPolicy.isKeyAuthError(httpCode) -> {
                 keyCooldownUntil[kid] = now + FailoverPolicy.cooldownMs(httpCode)
@@ -244,11 +351,13 @@ object ModelClient {
                 modelCooldownUntil[mid] = now + FailoverPolicy.cooldownMs(httpCode)
             }
             FailoverPolicy.isRateLimitError(httpCode) -> {
-                cooldownUntil[lid] = now + FailoverPolicy.cooldownMs(httpCode)
-                keySoftCooldownUntil[kid] = now + FailoverPolicy.softKeyCooldownMs(httpCode)
+                cooldownUntil[lid] = now + FailoverPolicy.effectiveCooldownMs(httpCode, retryAfterMs)
+                val softMs = retryAfterMs?.coerceIn(5_000L, 10 * 60_000L)
+                    ?: FailoverPolicy.softKeyCooldownMs(httpCode)
+                keySoftCooldownUntil[kid] = now + softMs
             }
             else -> {
-                cooldownUntil[lid] = now + FailoverPolicy.cooldownMs(httpCode)
+                cooldownUntil[lid] = now + FailoverPolicy.effectiveCooldownMs(httpCode, retryAfterMs)
             }
         }
     }
@@ -261,6 +370,7 @@ object ModelClient {
         keyCooldownUntil.remove(kid)
         keySoftCooldownUntil.remove(kid)
         modelCooldownUntil.remove(mid)
+        verifiedLanes.add(lid)
     }
 
     /**
@@ -278,12 +388,14 @@ object ModelClient {
     ): AgentAction {
         if (lanes.isEmpty()) throw ModelException("কোনো lane নেই — key বসান বা keyless lane চালু করুন")
         val now = System.currentTimeMillis()
-        // Clean lanes first, caution (train-on-prompts) last: priority group
-        // dominates latency so a fast caution lane never jumps the queue.
+        // Clean lanes first, caution (train-on-prompts) last; within each tier,
+        // verified-working keys & keys with remaining quota lead, evenly round-robined.
         val ordered = lanes.sortedWith(
             compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
                 .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
                 .thenBy { it.priority }
+                .thenBy { FailoverPolicy.verifiedRank(laneId(it) in verifiedLanes) }
+                .thenBy { FailoverPolicy.quotaRank(keyQuotaMap[keyId(it)], now) }
                 .thenBy { keyLastUsedSeq[keyId(it)] ?: 0L }
                 .thenBy { laneScore(laneId(it)) }
         )
@@ -311,7 +423,8 @@ object ModelClient {
                 val action = nextAction(
                     lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText,
                     if (lane.vision) jpegBase64 else null,
-                    tokenSaver = tokenSaver, pairingId = lane.pairingId
+                    tokenSaver = tokenSaver, pairingId = lane.pairingId,
+                    onHeaders = { headers -> recordQuota(lane, headers) }
                 )
                 if (action.action == "need_screenshot" && !lane.vision && jpegBase64 != null) {
                     throw ModelException("text lane screenshot চেয়েছে — vision lane-এ যাচ্ছি")
@@ -326,7 +439,7 @@ object ModelClient {
                 if (isStopped()) throw e
                 lastError = e
                 if (!FailoverPolicy.shouldFailover(e.httpCode)) throw e
-                recordFailure(lane, e.httpCode)
+                recordFailure(lane, e.httpCode, e.retryAfterMs)
                 when {
                     FailoverPolicy.isKeyAuthError(e.httpCode) -> {
                         skippedKeysThisStep.add(kid)
@@ -488,7 +601,8 @@ Rules:
     fun nextAction(
         baseUrl: String, apiKey: String, model: String,
         goal: String, history: List<String>, screenText: String, jpegBase64: String?,
-        tokenSaver: Boolean = true, pairingId: String = ""
+        tokenSaver: Boolean = true, pairingId: String = "",
+        onHeaders: (okhttp3.Headers) -> Unit = {}
     ): AgentAction {
         val url = FailoverPolicy.chatCompletionsUrl(baseUrl)
         val sys = systemPrompt(tokenSaver)
@@ -555,6 +669,7 @@ Rules:
             call.execute().use { resp ->
                 val code = resp.code
                 val text = resp.body?.string() ?: ""
+                onHeaders(resp.headers)
                 if (code !in 200..299) {
                     val hint = when (code) {
                         401, 403 -> "API key ঠিক নেই বা অনুমতি নেই"
@@ -562,7 +677,9 @@ Rules:
                         429 -> "free limit শেষ/ব্যস্ত — একটু পরে বা অন্য preset"
                         else -> "provider error"
                     }
-                    throw ModelException("$hint (HTTP $code)", code)
+                    val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
+                        ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
+                    throw ModelException("$hint (HTTP $code)", code, retryMs)
                 }
                 val root = JSONObject(text)
                 root.optJSONObject("error")?.let { err ->
@@ -624,12 +741,17 @@ Rules:
             val text = resp.body?.string() ?: ""
             val elapsed = System.currentTimeMillis() - t0
             val lane = ModelLane("", baseUrl, model, apiKey, pairingId = pairingId)
+            val quota = recordQuota(lane, resp.headers)
             if (code in 200..299) {
                 clearFailureOnSuccess(lane)
                 recordLatency(laneId(lane), elapsed)
-                return "✅ Model কাজ করছে (${elapsed}ms)"
+                val qNote = RateLimitParser.formatCompact(quota)
+                return if (qNote.isNotBlank()) "✅ Model কাজ করছে (${elapsed}ms · $qNote)"
+                else "✅ Model কাজ করছে (${elapsed}ms)"
             }
-            recordFailure(lane, code)
+            val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
+                ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
+            recordFailure(lane, code, retryMs)
             return "❌ HTTP $code (${elapsed}ms) — ${text.take(160)}"
         }
     }

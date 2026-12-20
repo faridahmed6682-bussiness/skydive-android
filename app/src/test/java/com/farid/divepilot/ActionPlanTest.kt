@@ -459,6 +459,55 @@ class AgentIntelligenceTest {
         assertEquals("https://example.com/parse/", OmniParserClient.parseEndpoint("https://example.com/"))
         assertEquals("https://example.com/parse/", OmniParserClient.parseEndpoint("https://example.com/parse"))
     }
+
+    @Test fun liveRegrounderFollowsShiftedButtonAndIgnoresAmbiguousLabels() {
+        val snapshot = listOf(
+            ScreenElement("e1", "button", "Send like", 940, 515, 890, 480, 990, 550, ""),
+            ScreenElement("e2", "button", "Old text", 500, 300, 400, 260, 600, 340, "btn_primary"),
+            ScreenElement("e3", "button", "Add friend", 300, 400, 200, 360, 400, 440, "")
+        )
+        // 1) Keyboard closed: "Send like" moved down to y=945
+        val liveShifted = listOf(
+            ScreenElement("e9", "button", "Send like", 940, 945, 890, 910, 990, 980, "")
+        )
+        val r1 = LiveRegrounder.reground(AgentAction("tap", 940, 515, targetId = "e1"), snapshot, liveShifted)
+        assertTrue(r1.moved)
+        assertEquals(940, r1.action.x)
+        assertEquals(945, r1.action.y)
+        assertEquals("e9", r1.action.targetId)
+        assertEquals("Send like", r1.matchedLabel)
+
+        // 2) Unique resId match even when button label changes
+        val liveRes = listOf(
+            ScreenElement("e4", "button", "Updated label", 510, 680, 410, 640, 610, 720, "btn_primary")
+        )
+        val r2 = LiveRegrounder.reground(AgentAction("tap", 500, 300, targetId = "e2"), snapshot, liveRes)
+        assertTrue(r2.moved)
+        assertEquals(510, r2.action.x)
+        assertEquals(680, r2.action.y)
+        assertEquals("e4", r2.action.targetId)
+
+        // 3) Ambiguous duplicate labels must NOT hijack click coordinates
+        val liveAmbiguous = listOf(
+            ScreenElement("e5", "button", "Add friend", 300, 600, 200, 560, 400, 640, ""),
+            ScreenElement("e6", "button", "Add friend", 700, 600, 600, 560, 800, 640, "")
+        )
+        val r3 = LiveRegrounder.reground(AgentAction("tap", 300, 400, targetId = "e3"), snapshot, liveAmbiguous)
+        assertFalse(r3.moved)
+        assertEquals(300, r3.action.x)
+        assertEquals(400, r3.action.y)
+
+        // 4) Already aligned tap (within 12 units) stays unmoved
+        val liveAligned = listOf(
+            ScreenElement("e1", "button", "Send like", 942, 518, 892, 483, 992, 553, "")
+        )
+        val r4 = LiveRegrounder.reground(AgentAction("tap", 940, 515, targetId = "e1"), snapshot, liveAligned)
+        assertFalse(r4.moved)
+
+        // 5) Non-tap actions stay untouched
+        val r5 = LiveRegrounder.reground(AgentAction("scroll_down"), snapshot, liveShifted)
+        assertFalse(r5.moved)
+    }
 }
 
 class ProUpgradeTest {

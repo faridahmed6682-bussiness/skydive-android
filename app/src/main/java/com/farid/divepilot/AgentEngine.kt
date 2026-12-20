@@ -439,21 +439,33 @@ class AgentEngine(
                         continue
                     }
                 }
-                // Approval gate — hit-test the REAL element label under the target.
-                val targetText = if (action.x in 0..1000 && action.y in 0..1000)
-                    a11y.nodeTextAt(action.x * w / 1000, action.y * h / 1000) else ""
-                val needsGate = settings.approveEveryTap && action.action in setOf("tap", "long_press", "type") ||
-                    SafetyGate.needsApproval(action, goal, targetText) ||
-                    (action.action == "type" && a11y.focusedIsPassword())
+                // Live re-ground right before SafetyGate, pointer animation, and click so shifted
+                // buttons (keyboard closed / banner appeared) still get hit dead-center.
+                var execAction = action
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
-                    val label = if (needsGate || settings.debugOverlay) action.reason.take(40) else ""
-                    overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, label)
+                    val regrounded = LiveRegrounder.reground(action, screenElems, a11y.screenElements())
+                    if (regrounded.moved) {
+                        log("🎯 Live re-ground: ${regrounded.matchedLabel.ifBlank { "element" }} (${action.x},${action.y}) → (${regrounded.action.x},${regrounded.action.y})")
+                    }
+                    execAction = regrounded.action
+                }
+                // Approval gate — hit-test the REAL element label under the target.
+                val targetText = if (execAction.x in 0..1000 && execAction.y in 0..1000)
+                    a11y.nodeTextAt(execAction.x * w / 1000, execAction.y * h / 1000) else ""
+                val needsGate = settings.approveEveryTap && execAction.action in setOf("tap", "long_press", "type") ||
+                    SafetyGate.needsApproval(execAction, goal, targetText) ||
+                    (execAction.action == "type" && a11y.focusedIsPassword())
+                if (execAction.x in 0..1000 && execAction.y in 0..1000 &&
+                    execAction.action in setOf("tap", "long_press", "type")
+                ) {
+                    val label = if (needsGate || settings.debugOverlay) execAction.reason.take(40) else ""
+                    overlay.animatePointer(execAction.x * w / 1000, execAction.y * h / 1000, label)
                     if (needsGate) Thread.sleep(100)
                 }
                 if (needsGate) {
-                    val approved = awaitApproval(action, targetText)
+                    val approved = awaitApproval(execAction, targetText)
                     overlay.hideMarker()
                     if (!approved || stopRequested) {
                         if (!stopRequested) {
@@ -468,31 +480,31 @@ class AgentEngine(
                     }
                 }
                 if (stopRequested) return
-                if (action.action in setOf("tap", "long_press", "type") &&
-                    action.x in 0..1000 && action.y in 0..1000
-                ) overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
-                if (action.action == "swipe" || action.action.startsWith("scroll")) {
-                    val sx = if (action.action == "swipe") action.x * w / 1000 else w / 2
-                    val sy = if (action.action == "swipe") action.y * h / 1000
-                        else if (action.action == "scroll_down") (h * 0.72f).toInt() else (h * 0.30f).toInt()
-                    val ex = if (action.action == "swipe") action.x2 * w / 1000 else w / 2
-                    val ey = if (action.action == "swipe") action.y2 * h / 1000
-                        else if (action.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
+                if (execAction.action in setOf("tap", "long_press", "type") &&
+                    execAction.x in 0..1000 && execAction.y in 0..1000
+                ) overlay.pointerClick(execAction.x * w / 1000, execAction.y * h / 1000)
+                if (execAction.action == "swipe" || execAction.action.startsWith("scroll")) {
+                    val sx = if (execAction.action == "swipe") execAction.x * w / 1000 else w / 2
+                    val sy = if (execAction.action == "swipe") execAction.y * h / 1000
+                        else if (execAction.action == "scroll_down") (h * 0.72f).toInt() else (h * 0.30f).toInt()
+                    val ex = if (execAction.action == "swipe") execAction.x2 * w / 1000 else w / 2
+                    val ey = if (execAction.action == "swipe") execAction.y2 * h / 1000
+                        else if (execAction.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
                     overlay.animatePointer(sx, sy)
-                    Thread.sleep(70)
+                    Thread.sleep(60)
                     overlay.animatePointer(ex, ey)
                 }
                 val beforeText = elementsText
-                val res = execute(action, a11y, w, h)
+                val res = execute(execAction, a11y, w, h)
                 val ok = res.ok
                 overlay.hideMarker()
-                if (ok && action.action in setOf("tap", "long_press")) {
+                if (ok && execAction.action in setOf("tap", "long_press")) {
                     var finalChanged = waitForScreenChange(a11y, beforeText, 500L)
                     if (!finalChanged && beforeText.isNotBlank()) {
                         if (!res.viaNodeClick) {
                             // Gesture may have been swallowed (overlay/app quirk):
                             // retry via accessibility click on the real node.
-                            val clicked = a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
+                            val clicked = a11y.clickAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
                             if (clicked) finalChanged = waitForScreenChange(a11y, beforeText, 500L)
@@ -502,7 +514,7 @@ class AgentEngine(
                         }
                     }
                     // Passive auto-learn: record successful non-sensitive UI spots and prune repeated misses.
-                    if (!action.sensitive && action.x in 0..1000 && action.y in 0..1000 &&
+                    if (!execAction.sensitive && execAction.x in 0..1000 && execAction.y in 0..1000 &&
                         !a11y.focusedIsPassword()
                     ) {
                         val matched = screenElems.firstOrNull {
@@ -519,7 +531,7 @@ class AgentEngine(
                             dx * dx + dy * dy <= 60 * 60
                         }
                         if (matched == null || !matched.state.contains("password", ignoreCase = true)) {
-                            val nodeLabel = a11y.nodeTextAt(action.x * w / 1000, action.y * h / 1000)
+                            val nodeLabel = a11y.nodeTextAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             val learnedLabel = matched?.label?.takeIf { it.isNotBlank() } ?: nodeLabel
                             if (learnedLabel.isNotBlank()) {
                                 trainingStore.recordOutcome(
@@ -527,24 +539,24 @@ class AgentEngine(
                                     label = learnedLabel,
                                     resId = matched?.resId.orEmpty(),
                                     screenSig = screenSig,
-                                    x = action.x,
-                                    y = action.y,
+                                    x = execAction.x,
+                                    y = execAction.y,
                                     succeeded = finalChanged
                                 )
                             }
                         }
                     }
-                } else if (ok && action.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
+                } else if (ok && execAction.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
                     waitForScreenChange(a11y, beforeText, 450L)
                 }
                 // Mobile-Agent-E style zero-LLM self-reflection on before vs after screen delta.
                 val afterPkg = PilotAccessibilityService.currentPackage
                 val afterElems = a11y.screenElements()
-                val reflection = ActionReflector.reflect(action, beforePkg, afterPkg, screenElems, afterElems, ok)
+                val reflection = ActionReflector.reflect(execAction, beforePkg, afterPkg, screenElems, afterElems, ok)
                 lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
                 loopGuard.onStepResult(lastNoChange)
                 if (plan.isMultiStep && (reflection.verdict == ReflectionVerdict.APP_SWITCHED ||
-                        (reflection.verdict == ReflectionVerdict.PROGRESSED && action.action in setOf("tap", "enter")))
+                        (reflection.verdict == ReflectionVerdict.PROGRESSED && execAction.action in setOf("tap", "enter")))
                 ) {
                     plan = plan.advance()
                 }
@@ -552,14 +564,14 @@ class AgentEngine(
                     action.targetId.isNotBlank() && it.id.equals(action.targetId, ignoreCase = true)
                 }
                 macroRecorder?.record(
-                    action = action,
+                    action = execAction,
                     pkg = beforePkg,
                     targetLabel = matchedEl?.label?.ifBlank { targetText } ?: targetText,
                     resId = matchedEl?.resId.orEmpty(),
                     gatedOrSensitive = needsGate || a11y.focusedIsPassword(),
                     ok = ok
                 )
-                history.add("${action.action} ${action.reason} -> ${if (ok) "ok" else "failed"}")
+                history.add("${execAction.action} ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
                 history.add(reflection.note)
                 if (reflection.verdict == ReflectionVerdict.NO_CHANGE) {
                     log("🪞 ${reflection.note}")
@@ -794,7 +806,7 @@ class AgentEngine(
                     a11y.isEditableAt((action.x * w / 1000), (action.y * h / 1000))
                 ) {
                     awaitGesture { done -> a11y.tap(px(action.x, w), px(action.y, h), false, done) }
-                    Thread.sleep(600)
+                    Thread.sleep(250)
                 }
                 if (a11y.focusedIsPassword()) {
                     log("🔒 Password field — নিজে লিখুন"); ExecResult(false)

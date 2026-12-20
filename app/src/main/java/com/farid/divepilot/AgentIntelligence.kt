@@ -332,3 +332,114 @@ class ActionLoopGuard(
     }
 }
 
+data class RegroundResult(
+    val action: AgentAction,
+    val moved: Boolean,
+    val matchedLabel: String = ""
+)
+
+/**
+ * Re-grounds tap/long_press/type coordinates against the live accessibility tree
+ * right before SafetyGate, pointer animation, and click execution so elements
+ * that shifted during a slow cloud LLM call (e.g. keyboard closed or toast appeared)
+ * are still hit dead-center.
+ */
+object LiveRegrounder {
+    private const val SNAPSHOT_MATCH_RADIUS_SQ = 60 * 60
+    private const val MOVE_THRESHOLD_SQ = 12 * 12
+
+    fun reground(
+        action: AgentAction,
+        snapshotElems: List<ScreenElement>,
+        liveElems: List<ScreenElement>
+    ): RegroundResult {
+        if (action.action !in setOf("tap", "long_press", "type")) {
+            return RegroundResult(action, moved = false)
+        }
+        if (action.x !in 0..1000 || action.y !in 0..1000 || snapshotElems.isEmpty() || liveElems.isEmpty()) {
+            return RegroundResult(action, moved = false)
+        }
+        val orig = findSnapshotElement(action, snapshotElems)
+            ?: return RegroundResult(action, moved = false)
+
+        val live = findUniqueLiveMatch(orig, liveElems)
+            ?: return RegroundResult(action, moved = false)
+
+        val dx = live.cx - action.x
+        val dy = live.cy - action.y
+        val moved = (dx * dx + dy * dy) > MOVE_THRESHOLD_SQ
+        val updated = action.copy(x = live.cx, y = live.cy, targetId = live.id)
+        return RegroundResult(
+            action = updated,
+            moved = moved,
+            matchedLabel = live.label.ifBlank { live.resId }
+        )
+    }
+
+    private fun findSnapshotElement(
+        action: AgentAction,
+        snapshotElems: List<ScreenElement>
+    ): ScreenElement? {
+        if (action.targetId.isNotBlank()) {
+            val tid = action.targetId.trim()
+            val byId = snapshotElems.firstOrNull {
+                it.id.equals(tid, ignoreCase = true) ||
+                    (tid.all(Char::isDigit) && it.id.equals("e$tid", ignoreCase = true))
+            }
+            if (byId != null) return byId
+        }
+        return snapshotElems.minByOrNull { el ->
+            val dx = el.cx - action.x
+            val dy = el.cy - action.y
+            dx * dx + dy * dy
+        }?.takeIf { el ->
+            val dx = el.cx - action.x
+            val dy = el.cy - action.y
+            dx * dx + dy * dy <= SNAPSHOT_MATCH_RADIUS_SQ
+        }
+    }
+
+    private fun findUniqueLiveMatch(
+        orig: ScreenElement,
+        liveElems: List<ScreenElement>
+    ): ScreenElement? {
+        val origRes = orig.resId.trim()
+        val origLabel = orig.label.trim()
+
+        // (a) Exact non-blank resId + matching label (strongest identity).
+        if (origRes.isNotEmpty() && origLabel.isNotEmpty()) {
+            val matches = liveElems.filter {
+                it.resId.trim().equals(origRes, ignoreCase = true) &&
+                    it.label.trim().equals(origLabel, ignoreCase = true)
+            }
+            pickUnique(matches, orig.kind)?.let { return it }
+        }
+
+        // (b) Unique non-blank resId (handles dynamic labels like counters/toggles).
+        if (origRes.isNotEmpty()) {
+            val matches = liveElems.filter {
+                it.resId.trim().equals(origRes, ignoreCase = true)
+            }
+            pickUnique(matches, orig.kind)?.let { return it }
+        }
+
+        // (c) Unique non-blank label (length >= 2, avoids ambiguous duplicate buttons).
+        if (origLabel.length >= 2) {
+            val matches = liveElems.filter {
+                it.label.trim().equals(origLabel, ignoreCase = true)
+            }
+            pickUnique(matches, orig.kind)?.let { return it }
+        }
+
+        return null
+    }
+
+    private fun pickUnique(matches: List<ScreenElement>, preferredKind: String): ScreenElement? {
+        if (matches.size == 1) return matches[0]
+        if (matches.size > 1) {
+            val byKind = matches.filter { it.kind == preferredKind }
+            if (byKind.size == 1) return byKind[0]
+        }
+        return null
+    }
+}

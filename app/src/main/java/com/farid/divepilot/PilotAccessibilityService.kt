@@ -96,12 +96,39 @@ class PilotAccessibilityService : AccessibilityService() {
         if (!queued) onDone(false)
     }
 
-    /** Accessibility click on the real clickable node under a point (more reliable than gesture for buttons). */
+    private fun candidateRoots(): List<AccessibilityNodeInfo> {
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        rootInActiveWindow?.let { active ->
+            if (active.packageName?.toString() != packageName) roots.add(active)
+        }
+        val (_, h) = realScreenSize()
+        try {
+            windows?.forEach { win ->
+                val root = win.root ?: return@forEach
+                val pkg = root.packageName?.toString().orEmpty()
+                val bounds = android.graphics.Rect()
+                win.getBoundsInScreen(bounds)
+                val include = WindowFilter.shouldIncludeWindow(
+                    ownPackage = packageName,
+                    windowPkg = pkg,
+                    isAccessibilityOverlay = win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                    isSystemWindow = win.type == AccessibilityWindowInfo.TYPE_SYSTEM,
+                    windowHeightPx = bounds.height(),
+                    screenHeightPx = h
+                )
+                if (include && roots.none { it === root }) roots.add(root)
+            }
+        } catch (_: Exception) {}
+        return roots
+    }
+
+    /** Accessibility click on the real clickable node under a point across active and popup windows. */
     fun clickAt(px: Int, py: Int): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val node = deepestAt(root, px, py) ?: return false
-        if (!node.isClickable) return false
-        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        for (root in candidateRoots()) {
+            val node = deepestAt(root, px, py) ?: continue
+            if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+        }
+        return false
     }
 
     fun enter(): Boolean {
@@ -179,8 +206,7 @@ class PilotAccessibilityService : AccessibilityService() {
     /** Real label of the deepest clickable/editable element under a point,
      *  including non-password child labels inside clickable containers. */
     fun nodeTextAt(px: Int, py: Int): String {
-        val root = rootInActiveWindow ?: return ""
-        val node = deepestAt(root, px, py) ?: return ""
+        val node = candidateRoots().firstNotNullOfOrNull { deepestAt(it, px, py) } ?: return ""
         val parts = ArrayList<String>()
         var visited = 0
         fun collectLabels(n: AccessibilityNodeInfo) {
@@ -201,10 +227,8 @@ class PilotAccessibilityService : AccessibilityService() {
         return parts.joinToString(" ").trim().take(150)
     }
 
-    fun isEditableAt(px: Int, py: Int): Boolean {
-        val root = rootInActiveWindow ?: return false
-        return deepestAt(root, px, py)?.isEditable == true
-    }
+    fun isEditableAt(px: Int, py: Int): Boolean =
+        candidateRoots().firstNotNullOfOrNull { deepestAt(it, px, py) }?.isEditable == true
 
     private fun deepestAt(node: AccessibilityNodeInfo, px: Int, py: Int): AccessibilityNodeInfo? {
         val bounds = android.graphics.Rect()

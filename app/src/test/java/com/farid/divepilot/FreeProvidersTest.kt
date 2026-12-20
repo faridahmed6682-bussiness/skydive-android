@@ -61,6 +61,27 @@ class FreeProvidersTest {
         assertTrue(zaiScope != freeAiScope)
     }
 
+    @Test fun rateLimitAndQuotaAwareRouting() {
+        assertEquals(12_000L, RateLimitParser.parseDurationMs("12"))
+        assertEquals(90_000L, RateLimitParser.parseDurationMs("1m30s"))
+        assertEquals(250L, RateLimitParser.parseDurationMs("250ms"))
+        val groqQ = RateLimitParser.parse(
+            remainingRequests = "28",
+            remainingTokens = "5500",
+            resetRequests = "4s",
+            resetTokens = "12s",
+            retryAfter = null,
+            nowMs = 1_000L
+        )!!
+        assertEquals("5k tok · 28 req", RateLimitParser.formatCompact(groqQ))
+        assertEquals(0, FailoverPolicy.quotaRank(groqQ, nowMs = 2_000L))
+
+        val lowQ = QuotaInfo(remainingRequests = 0, remainingTokens = 200, updatedAtMs = 1_000L)
+        assertEquals(1, FailoverPolicy.quotaRank(lowQ, nowMs = 2_000L))
+        assertTrue(FailoverPolicy.verifiedRank(true) < FailoverPolicy.verifiedRank(false))
+        assertEquals(15_000L, FailoverPolicy.effectiveCooldownMs(429, 15_000L))
+    }
+
     @Test fun everyProviderHasHttpsBaseAndModel() {
         for (p in FreeProviders.all) {
             assertTrue(p.id, p.baseUrl.startsWith("https://"))
