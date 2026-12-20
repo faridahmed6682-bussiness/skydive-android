@@ -573,9 +573,13 @@ private fun VoiceOrbHero(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = if (liveActive) "Voice: $statusLabel" else "Default: Gemini Live • fallback প্রস্তুত",
+                    text = when {
+                        liveActive -> "Voice: $statusLabel"
+                        statusLabel.isNotBlank() && statusLabel != "fallback recognizer/TTS" -> statusLabel
+                        else -> "Default: Gemini Live • fallback প্রস্তুত"
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = PilotMuted
+                    color = if (!liveActive && statusLabel.contains("ব্যর্থ")) PilotCoral else PilotMuted
                 )
                 OutlinedButton(
                     onClick = onToggleLive,

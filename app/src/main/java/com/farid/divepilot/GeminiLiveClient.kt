@@ -19,6 +19,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.LinkedBlockingQueue
@@ -245,10 +246,22 @@ class GeminiLiveClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (gen == generation.get()) {
                     webSocket.send(LiveProtocol.setupJson(model, resumptionHandle, minimal = minimalSetup))
+                    Thread {
+                        try { Thread.sleep(10_000L) } catch (_: InterruptedException) { return@Thread }
+                        if (gen == generation.get() && active.get() && !userWantsStop && !setupDone &&
+                            closedHandled.compareAndSet(false, true)
+                        ) {
+                            try { webSocket.close(1006, "setup timeout") } catch (_: Exception) {}
+                            handleClose(1006, "setup timeout")
+                        }
+                    }.apply { name = "divepilot-live-setup-timeout"; isDaemon = true; start() }
                 }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (gen == generation.get()) handle(text, gen)
+            }
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (gen == generation.get()) handle(bytes.utf8(), gen)
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
@@ -382,6 +395,15 @@ class GeminiLiveClient(
 
     private fun handle(text: String, gen: Int) {
         val root = try { JSONObject(text) } catch (_: Exception) { return }
+        root.optJSONObject("error")?.let { err ->
+            val msg = LiveProtocol.sanitizeReason(err.optString("message", "Live API error"), apiKey)
+            val code = err.optInt("code", 0)
+            log("⚠️ Live server error ($code): $msg")
+            if (!setupDone) {
+                try { ws?.close(1007, msg) } catch (_: Exception) {}
+            }
+            return
+        }
         if (root.has("setupComplete")) {
             setupDone = true; everEstablished = true; reconnectAttempts = 0
             log("✅ Gemini Live চালু ($model) — বাংলায় কথা বলুন, মাঝখানে থামিয়েও বলতে পারবেন")

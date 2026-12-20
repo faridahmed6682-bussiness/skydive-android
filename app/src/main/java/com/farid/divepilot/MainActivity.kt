@@ -884,6 +884,11 @@ class MainActivity : ComponentActivity() {
 
     private fun startListening() {
         if (liveActive) { appendLog("🎙️ Live শুনছে — কথা বলুন"); return }
+        if (live?.isActive() == true) {
+            toast("Gemini Live connect হচ্ছে — একটু অপেক্ষা করুন")
+            appendLog("🎙️ Gemini Live connect হচ্ছে — একটু অপেক্ষা করুন")
+            return
+        }
         if (settings.hasGeminiKey() && !liveFailedOnce) { startLive(); return }
         if (liveFailedOnce) {
             liveFailedOnce = false
@@ -917,7 +922,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 override fun onError(error: Int) {
-                    appendLog("🎙️ শোনা যায়নি (error $error) — আবার বলুন বা লিখুন")
+                    val hint = when (error) {
+                        SpeechRecognizer.ERROR_AUDIO -> "মাইক/অডিও সমস্যা"
+                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ইন্টারনেট সমস্যা"
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "মাইক অনুমতি নেই"
+                        SpeechRecognizer.ERROR_NO_MATCH -> "কথা বোঝা যায়নি"
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "কোনো কথা শোনা যায়নি"
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ভয়েস সার্ভিস ব্যস্ত"
+                        SpeechRecognizer.ERROR_CLIENT -> "ভয়েস বন্ধ হয়েছে"
+                        else -> "error $error"
+                    }
+                    appendLog("🎙️ শোনা যায়নি ($hint) — আবার বলুন বা লিখুন")
+                    toast("শোনা যায়নি: $hint")
                 }
                 override fun onReadyForSpeech(params: Bundle?) { appendLog("🎙️ বলুন…") }
                 override fun onBeginningOfSpeech() {}
