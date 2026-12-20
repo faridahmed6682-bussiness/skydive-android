@@ -223,7 +223,8 @@ fun ModelsTab(
                             label = {
                                 Text(
                                     text = m.removePrefix("gemini-"),
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             },
                             modifier = Modifier

@@ -96,9 +96,9 @@ class PilotAccessibilityService : AccessibilityService() {
         if (!queued) onDone(false)
     }
 
-    private fun candidateRoots(): List<AccessibilityNodeInfo> {
+    private fun candidateRoots(screenH: Int = realScreenSize().second): List<AccessibilityNodeInfo> {
         val roots = ArrayList<AccessibilityNodeInfo>()
-        val (_, h) = realScreenSize()
+        val h = screenH
         try {
             windows?.sortedByDescending { it.layer }?.forEach { win ->
                 val root = win.root ?: return@forEach
@@ -317,30 +317,7 @@ class PilotAccessibilityService : AccessibilityService() {
         val (w, h) = realScreenSize()
         val out = ArrayList<ScreenElement>()
         val seen = HashSet<String>()
-        val roots = ArrayList<AccessibilityNodeInfo>()
-        try {
-            windows?.forEach { win ->
-                val root = win.root ?: return@forEach
-                val pkg = root.packageName?.toString().orEmpty()
-                val bounds = android.graphics.Rect()
-                win.getBoundsInScreen(bounds)
-                val include = WindowFilter.shouldIncludeWindow(
-                    ownPackage = packageName,
-                    windowPkg = pkg,
-                    isAccessibilityOverlay = win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
-                    isSystemWindow = win.type == AccessibilityWindowInfo.TYPE_SYSTEM,
-                    windowHeightPx = bounds.height(),
-                    screenHeightPx = h
-                )
-                if (include) roots.add(root)
-            }
-        } catch (_: Exception) {}
-        if (roots.isEmpty()) {
-            rootInActiveWindow?.let { root ->
-                if (root.packageName?.toString() != packageName) roots.add(root)
-            }
-        }
-        for (root in roots) collect(root, out, seen, limit, w, h)
+        for (root in candidateRoots(h)) collect(root, out, seen, limit, w, h)
         return out
     }
 
@@ -381,7 +358,8 @@ class PilotAccessibilityService : AccessibilityService() {
             val state = nodeState(node)
             val bounds = android.graphics.Rect()
             node.getBoundsInScreen(bounds)
-            val visible = bounds.width() > 0 && bounds.height() > 0 &&
+            val visible = node.isVisibleToUser &&
+                bounds.width() > 0 && bounds.height() > 0 &&
                 bounds.right > 0 && bounds.bottom > 0 &&
                 bounds.left < screenW && bounds.top < screenH
             if (visible && (label.isNotEmpty() || node.isClickable || node.isEditable)) {

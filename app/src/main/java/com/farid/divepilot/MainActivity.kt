@@ -150,7 +150,7 @@ class MainActivity : ComponentActivity() {
                 if (isDestroyed || isFinishing) return@runOnUiThread
                 val wasFailedFallback = !active && label.contains("fallback voice")
                 if (active) liveFailedOnce = false
-                else if (liveActive || label.contains("ব্যর্থ")) liveFailedOnce = true
+                else if (label.contains("ব্যর্থ")) liveFailedOnce = true
                 liveActive = active
                 updateState { it.copy(liveActive = active, liveStatusLabel = label) }
                 refreshAllState()
@@ -429,12 +429,12 @@ class MainActivity : ComponentActivity() {
             liveFailedOnce = false
             live?.resetKeyCooldowns()
             try {
-                if (mainKey.isNotBlank()) settings.saveApiKey(mainKey)
+                if (mainKey.isNotBlank()) settings.savePrimaryKeyForUrl(baseUrl, mainKey)
                 if (geminiKey.isNotBlank()) settings.saveGeminiKey(geminiKey)
                 if (groqKey.isNotBlank()) settings.saveGroqKey(groqKey)
                 if (openRouterKey.isNotBlank()) settings.saveOpenRouterKey(openRouterKey)
                 val msg = if (geminiKey.isNotBlank() ||
-                    (mainKey.isNotBlank() && (baseUrl.contains("generativelanguage.googleapis.com", true) || GeminiKeyResolver.isGeminiKey(mainKey)))
+                    (mainKey.isNotBlank() && ProviderKeyRouter.resolveProviderId(baseUrl, mainKey) == "gemini")
                 ) {
                     "সেভ হয়েছে — একই key-তে Vision ও Gemini Live চালু!"
                 } else {
@@ -478,29 +478,10 @@ class MainActivity : ComponentActivity() {
             settings.model = model
             if (mainKey.isNotBlank()) {
                 try {
-                    when {
-                        baseUrl.contains("generativelanguage.googleapis.com", true) || GeminiKeyResolver.isGeminiKey(mainKey) ->
-                            settings.saveGeminiKey(mainKey)
-                        baseUrl.contains("api.groq.com", true) || mainKey.trim().startsWith("gsk_") ->
-                            settings.saveGroqKey(mainKey)
-                        baseUrl.contains("openrouter.ai", true) || mainKey.trim().startsWith("sk-or") ->
-                            settings.saveOpenRouterKey(mainKey)
-                        else -> settings.saveApiKey(mainKey)
-                    }
+                    settings.savePrimaryKeyForUrl(baseUrl, mainKey)
                 } catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@DivePilotActions }
             }
-            val effectiveKey = mainKey.trim()
-                .ifBlank {
-                    when {
-                        baseUrl.contains("generativelanguage.googleapis.com", true) -> settings.geminiKey()
-                        baseUrl.contains("api.groq.com", true) -> settings.groqKey()
-                        baseUrl.contains("openrouter.ai", true) -> settings.openRouterKey()
-                        else -> FreeProviders.all.firstOrNull {
-                            val host = java.net.URI(it.baseUrl).host
-                            host != null && baseUrl.contains(host, true)
-                        }?.let { settings.keyPool(it.id).firstOrNull() }.orEmpty()
-                    }
-                }
+            val effectiveKey = mainKey.trim().ifBlank { settings.testKeyForUrl(baseUrl) }
             appendLog("🧪 Test চলছে…")
             Thread {
                 val result = try {

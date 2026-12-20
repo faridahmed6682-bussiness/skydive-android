@@ -55,7 +55,7 @@ object BulkKeyParser {
         val seen = LinkedHashMap<String, LinkedHashSet<String>>()
         var unrecognized = 0
         var duplicates = 0
-        for (raw in text.split("\n", ",", ";")) {
+        for (raw in text.split(Regex("\\r?\\n|[,;\\t]"))) {
             val trimmed = raw.trim().trim('"', '\'')
             if (trimmed.isBlank()) continue
             if (trimmed.length < 12) {
@@ -106,6 +106,37 @@ object BulkKeyParser {
         parse(text, defaultProvider).byProvider.entries.flatMap { (provider, keys) ->
             keys.map { "$provider:$it" }
         }.joinToString("\n")
+}
+
+/** Pure JVM-testable routing for single/primary API keys entered against a provider URL. */
+object ProviderKeyRouter {
+    fun matchProvider(baseUrl: String): FreeProvider? = FreeProviders.all.firstOrNull {
+        val host = try { java.net.URI(it.baseUrl).host } catch (_: Exception) { null }
+        host != null && baseUrl.contains(host, ignoreCase = true)
+    }
+
+    /** Returns the canonical FreeProviders id for saving a key, or null for custom/keyless endpoints. */
+    fun resolveProviderId(baseUrl: String, key: String): String? {
+        val trimmed = key.trim()
+        return when {
+            GeminiKeyResolver.isGeminiKey(trimmed) -> "gemini"
+            trimmed.startsWith("gsk_") -> "groq"
+            trimmed.startsWith("sk-or") -> "openrouter"
+            trimmed.startsWith("nvapi-") -> "nvidia"
+            else -> matchProvider(baseUrl)?.takeIf { !it.keyless }?.id
+        }
+    }
+
+    /** Resolves the effective bearer key when testing or running the selected model URL. */
+    fun resolveTestKey(
+        matched: FreeProvider?,
+        genericApiKey: String,
+        providerPool: List<String>
+    ): String = when {
+        matched == null -> genericApiKey.trim()
+        matched.keyless -> if (matched.id == "pollinations") "" else "divepilot-free"
+        else -> providerPool.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    }
 }
 
 /** One free provider lane family. vision=false lanes never receive screenshots. */
@@ -419,6 +450,32 @@ class Settings(context: Context) {
         return (stored + single).distinct()
     }
 
+    fun savePrimaryKeyForUrl(baseUrl: String, key: String): Boolean {
+        val trimmed = key.trim()
+        if (trimmed.isBlank()) return true
+        return when (val providerId = ProviderKeyRouter.resolveProviderId(baseUrl, trimmed)) {
+            "gemini" -> saveEncrypted("geminiKeyEnc", trimmed)
+            "groq" -> saveEncrypted("groqKeyEnc", trimmed)
+            "openrouter" -> saveEncrypted("openRouterKeyEnc", trimmed)
+            null -> saveEncrypted("apiKeyEnc", trimmed)
+            else -> {
+                val existing = readEncrypted("pool_${providerId}Enc")
+                    .split("\n").map { it.trim() }.filter { it.isNotBlank() }
+                val merged = (listOf(trimmed) + existing).distinct()
+                saveEncrypted("pool_${providerId}Enc", merged.joinToString("\n"))
+            }
+        }
+    }
+
+    fun testKeyForUrl(baseUrl: String): String {
+        val matched = ProviderKeyRouter.matchProvider(baseUrl)
+        return ProviderKeyRouter.resolveTestKey(
+            matched = matched,
+            genericApiKey = apiKey(),
+            providerPool = matched?.let { keyPool(it.id) }.orEmpty()
+        )
+    }
+
     fun poolCounts(): Map<String, Int> =
         FreeProviders.ids.associateWith { keyPool(it).size }.filterValues { it > 0 }
 
@@ -464,15 +521,12 @@ class Settings(context: Context) {
         }
         // Selected inherits its provider tier/vision; a stored generic key is
         // never sent to a known free-provider host (key-leak guard).
-        val matched = FreeProviders.all.firstOrNull {
-            val host = java.net.URI(it.baseUrl).host
-            host != null && baseUrl.contains(host, ignoreCase = true)
-        }
-        val selectedKey = when {
-            matched == null -> apiKey()
-            matched.keyless -> "divepilot-free"
-            else -> keyPool(matched.id).firstOrNull().orEmpty()
-        }
+        val matched = ProviderKeyRouter.matchProvider(baseUrl)
+        val selectedKey = ProviderKeyRouter.resolveTestKey(
+            matched = matched,
+            genericApiKey = apiKey(),
+            providerPool = matched?.let { keyPool(it.id) }.orEmpty()
+        )
         add("Selected ($model)", baseUrl, model, selectedKey,
             priority = matched?.priority ?: 30,
             vision = if (matched == null) true else model in matched.visionModels,

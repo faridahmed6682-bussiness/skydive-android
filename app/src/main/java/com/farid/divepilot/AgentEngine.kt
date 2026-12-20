@@ -337,6 +337,7 @@ class AgentEngine(
                 var action = ActionParser.resolveTarget(rawAction, combinedElems)
                 val timingTag = if (usedMs > 0) " [${usedMs}ms • $usedLane]" else ""
                 // Dual-Model Split: optional dedicated Grounding lane (UI-TARS / AutoGLM) refines uncertain taps.
+                var visuallyGrounded = false
                 if (settings.groundingEnabled && settings.groundingBaseUrl.isNotBlank() &&
                     GroundingClient.shouldGround(action, lastNoChange)
                 ) {
@@ -365,6 +366,7 @@ class AgentEngine(
                         if (grounded != null) {
                             log("🎯 Grounding: (${action.x},${action.y}) → (${grounded.x},${grounded.y}) [${grounded.elapsedMs}ms]")
                             action = action.copy(x = grounded.x, y = grounded.y, targetId = "")
+                            visuallyGrounded = true
                         }
                     }
                 }
@@ -472,7 +474,7 @@ class AgentEngine(
                 // Live re-ground right before SafetyGate, pointer animation, and click so shifted
                 // buttons (keyboard closed / banner appeared) still get hit dead-center.
                 var execAction = action
-                if (action.x in 0..1000 && action.y in 0..1000 &&
+                if (!visuallyGrounded && action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
                     val regrounded = LiveRegrounder.reground(action, screenElems, a11y.screenElements())

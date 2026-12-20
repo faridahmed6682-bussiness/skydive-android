@@ -88,4 +88,36 @@ class FreeProvidersTest {
             assertTrue(p.id, p.models.isNotEmpty() && p.models.all { it.second.isNotBlank() })
         }
     }
+
+    @Test fun primaryKeyRoutingAndTestFallback() {
+        assertEquals("gemini", ProviderKeyRouter.resolveProviderId("https://example.com/v1", "AIzaSyTest123456"))
+        assertEquals("groq", ProviderKeyRouter.resolveProviderId("https://example.com/v1", "gsk_test_123456"))
+        assertEquals("openrouter", ProviderKeyRouter.resolveProviderId("https://example.com/v1", "sk-or-v1-123456"))
+        assertEquals("nvidia", ProviderKeyRouter.resolveProviderId("https://example.com/v1", "nvapi-123456"))
+        assertEquals("sambanova", ProviderKeyRouter.resolveProviderId("https://api.sambanova.ai/v1", "custom-samba-token"))
+        assertEquals("zai", ProviderKeyRouter.resolveProviderId("https://api.z.ai/api/paas/v4", "zhipu-token-123"))
+        assertEquals(null, ProviderKeyRouter.resolveProviderId("https://ai-gateway.kilo.ai/api/v1", "random-token"))
+        assertEquals(null, ProviderKeyRouter.resolveProviderId("https://my-vllm.example.com/v1", "my-custom-key"))
+
+        val customResolved = ProviderKeyRouter.resolveTestKey(
+            matched = ProviderKeyRouter.matchProvider("https://my-vllm.example.com/v1"),
+            genericApiKey = "my-custom-key",
+            providerPool = emptyList()
+        )
+        assertEquals("my-custom-key", customResolved)
+
+        val keylessResolved = ProviderKeyRouter.resolveTestKey(
+            matched = ProviderKeyRouter.matchProvider("https://ai-gateway.kilo.ai/api/v1"),
+            genericApiKey = "should-not-leak",
+            providerPool = emptyList()
+        )
+        assertEquals("divepilot-free", keylessResolved)
+
+        val sambaResolved = ProviderKeyRouter.resolveTestKey(
+            matched = ProviderKeyRouter.matchProvider("https://api.sambanova.ai/v1"),
+            genericApiKey = "should-not-leak",
+            providerPool = listOf("samba-secret-key")
+        )
+        assertEquals("samba-secret-key", sambaResolved)
+    }
 }
