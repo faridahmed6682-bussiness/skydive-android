@@ -70,6 +70,20 @@ object ImeInputHelper {
         IME_ACTION_DONE -> "সম্পন্ন"
         else -> "⏎"
     }
+
+    /**
+     * Return the start index of the Unicode code point immediately before [cursor],
+     * so emojis / UTF-16 surrogate pairs are deleted whole instead of leaving broken chars.
+     */
+    fun previousCodePointStart(text: String, cursor: Int): Int {
+        val safeCursor = cursor.coerceIn(0, text.length)
+        if (safeCursor <= 0) return 0
+        val prev = text[safeCursor - 1]
+        if (prev.isLowSurrogate() && safeCursor >= 2 && text[safeCursor - 2].isHighSurrogate()) {
+            return safeCursor - 2
+        }
+        return safeCursor - 1
+    }
 }
 
 /**
@@ -118,13 +132,13 @@ class DivePilotImeService : InputMethodService() {
         val micBtn = keyCap("🎙️", "#0E7490", "#A5F3FC", weight = 1.1f, desc = "DivePilot ভয়েস") {
             launchVoice()
         }
-        val leftBtn = keyCap("←", "#111C31", "#E2E8F0", weight = 1.15f, desc = "কার্সর বামে") {
+        val leftBtn = keyCap("←", "#111C31", "#E2E8F0", weight = 1.15f, desc = "কার্সর বামে", repeatable = true) {
             moveCursor(-1)
         }
-        val rightBtn = keyCap("→", "#111C31", "#E2E8F0", weight = 1.15f, desc = "কার্সর ডানে") {
+        val rightBtn = keyCap("→", "#111C31", "#E2E8F0", weight = 1.15f, desc = "কার্সর ডানে", repeatable = true) {
             moveCursor(1)
         }
-        val delBtn = keyCap("⌫", "#1E293B", "#FB7185", weight = 1.15f, desc = "মুছুন") {
+        val delBtn = keyCap("⌫", "#1E293B", "#FB7185", weight = 1.15f, desc = "মুছুন", repeatable = true) {
             deleteBack()
         }
         val enter = keyCap(
@@ -151,7 +165,10 @@ class DivePilotImeService : InputMethodService() {
             currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
         }
         val copyBtn = smallChip("কপি") {
-            currentInputConnection?.performContextMenuAction(android.R.id.copy)
+            val info = currentInputEditorInfo
+            if (info == null || !ImeInputHelper.isPasswordInputType(info.inputType)) {
+                currentInputConnection?.performContextMenuAction(android.R.id.copy)
+            }
         }
         val pasteBtn = smallChip("পেস্ট") {
             currentInputConnection?.performContextMenuAction(android.R.id.paste)
@@ -178,6 +195,7 @@ class DivePilotImeService : InputMethodService() {
         fgHex: String,
         weight: Float,
         desc: String,
+        repeatable: Boolean = false,
         onClick: () -> Unit
     ): TextView = TextView(this).apply {
         text = label
@@ -195,9 +213,35 @@ class DivePilotImeService : InputMethodService() {
         layoutParams = LinearLayout.LayoutParams(0, dp(52), weight).apply {
             marginStart = dp(3); marginEnd = dp(3)
         }
-        setOnClickListener {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            onClick()
+        if (repeatable) {
+            val repeatRunnable = object : Runnable {
+                override fun run() {
+                    onClick()
+                    handler?.postDelayed(this, 85L)
+                }
+            }
+            setOnTouchListener { v, e ->
+                when (e.action) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        v.isPressed = true
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        onClick()
+                        handler?.postDelayed(repeatRunnable, 380L)
+                        true
+                    }
+                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        handler?.removeCallbacks(repeatRunnable)
+                        true
+                    }
+                    else -> false
+                }
+            }
+        } else {
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onClick()
+            }
         }
     }
 
@@ -268,7 +312,7 @@ class DivePilotImeService : InputMethodService() {
             if (!selected.isNullOrEmpty()) {
                 ic.commitText("", 1)
             } else {
-                ic.deleteSurroundingText(1, 0)
+                ic.deleteSurroundingTextInCodePoints(1, 0)
             }
         } catch (_: Exception) { false }
     }
@@ -300,7 +344,7 @@ class DivePilotImeService : InputMethodService() {
                 val current = AndroidSettings.Secure.getString(
                     context.contentResolver, AndroidSettings.Secure.DEFAULT_INPUT_METHOD
                 ).orEmpty()
-                current.startsWith(context.packageName)
+                current.startsWith("${context.packageName}/")
             } catch (_: Exception) { false }
         }
 

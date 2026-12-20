@@ -39,6 +39,8 @@ class MainActivity : ComponentActivity() {
     private var live: GeminiLiveClient? = null
     @Volatile private var liveActive = false
     @Volatile private var liveFailedOnce = false
+    @Volatile private var pendingCaptureAfterNotif = false
+    @Volatile private var lastCursorHintMs = 0L
 
     private val uiState = mutableStateOf(DivePilotUiState())
 
@@ -92,24 +94,24 @@ class MainActivity : ComponentActivity() {
             }
         }
         overlay.onCursorLeft = {
-            if (DivePilotImeService.instance?.moveCursor(-1) != true) {
-                PilotAccessibilityService.instance?.moveCursor(-1)
-            }
+            val ok = DivePilotImeService.instance?.moveCursor(-1) == true ||
+                PilotAccessibilityService.instance?.moveCursor(-1) == true
+            if (!ok) showCursorUnsupportedHint()
         }
         overlay.onCursorRight = {
-            if (DivePilotImeService.instance?.moveCursor(1) != true) {
-                PilotAccessibilityService.instance?.moveCursor(1)
-            }
+            val ok = DivePilotImeService.instance?.moveCursor(1) == true ||
+                PilotAccessibilityService.instance?.moveCursor(1) == true
+            if (!ok) showCursorUnsupportedHint()
         }
         overlay.onCursorBackspace = {
-            if (DivePilotImeService.instance?.deleteBack() != true) {
-                PilotAccessibilityService.instance?.deleteLastChar()
-            }
+            val ok = DivePilotImeService.instance?.deleteBack() == true ||
+                PilotAccessibilityService.instance?.deleteLastChar() == true
+            if (!ok) showCursorUnsupportedHint()
         }
         overlay.onCursorEnter = {
-            if (PilotAccessibilityService.instance?.enter() != true) {
-                DivePilotImeService.instance?.performEnterOrSearch()
-            }
+            val ok = PilotAccessibilityService.instance?.enter() == true ||
+                DivePilotImeService.instance?.performEnterOrSearch() == true
+            if (!ok) showCursorUnsupportedHint()
         }
         overlay.onCursorBarClose = {
             settings.showCursorBar = false
@@ -238,7 +240,7 @@ class MainActivity : ComponentActivity() {
         onShowBubbleChange = { checked ->
             settings.showBubble = checked
             updateState { it.copy(showBubble = checked) }
-            if (checked && overlay.canDraw()) overlay.showBubble() else overlay.hideBubble()
+            if (checked && overlay.canDraw()) overlay.showBubble() else overlay.hideBubbleOnly()
         },
         onShowCursorBarChange = { checked ->
             settings.showCursorBar = checked
@@ -288,7 +290,11 @@ class MainActivity : ComponentActivity() {
                     catch (e: Exception) { toast("Grounding key সেভ হয়নি: ${e.message}") }
                 }
                 refreshAllState()
-                toast(if (enabled && cleanUrl.isNotBlank()) "Dual-Model Grounding সেভ হয়েছে" else "Grounding সেটিংস সেভ হয়েছে")
+                if (isNonLoopbackHttp(cleanUrl)) {
+                    toast("নিরাপত্তার জন্য HTTPS ব্যবহার করুন (HTTP শুধু localhost/127.0.0.1-এ চালু)")
+                } else {
+                    toast(if (enabled && cleanUrl.isNotBlank()) "Dual-Model Grounding সেভ হয়েছে" else "Grounding সেটিংস সেভ হয়েছে")
+                }
             }
         },
         onSaveOmniParserUrl = { url ->
@@ -298,7 +304,11 @@ class MainActivity : ComponentActivity() {
             } else {
                 settings.omniParserUrl = clean
                 updateState { it.copy(omniParserUrl = clean) }
-                toast(if (clean.isBlank()) "OmniParser বন্ধ করা হয়েছে" else "OmniParser URL সেভ হয়েছে")
+                if (isNonLoopbackHttp(clean)) {
+                    toast("নিরাপত্তার জন্য HTTPS ব্যবহার করুন (HTTP শুধু localhost/127.0.0.1-এ চালু)")
+                } else {
+                    toast(if (clean.isBlank()) "OmniParser বন্ধ করা হয়েছে" else "OmniParser URL সেভ হয়েছে")
+                }
             }
         },
         onFinishOnboarding = {
@@ -699,8 +709,14 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            pendingCaptureAfterNotif = true
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+            return
         }
+        launchCaptureIntent()
+    }
+
+    private fun launchCaptureIntent() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
@@ -728,7 +744,29 @@ class MainActivity : ComponentActivity() {
     ) {
         @Suppress("DEPRECATION")
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIF && pendingCaptureAfterNotif) {
+            pendingCaptureAfterNotif = false
+            window.decorView.postDelayed({ launchCaptureIntent() }, 180)
+        }
         refreshAllState()
+    }
+
+    private fun isNonLoopbackHttp(url: String): Boolean {
+        if (!url.startsWith("http://", ignoreCase = true)) return false
+        val host = url.removePrefix("http://").substringBefore('/').substringBefore(':').lowercase()
+        return host !in setOf("localhost", "127.0.0.1", "10.0.2.2")
+    }
+
+    private fun showCursorUnsupportedHint() {
+        val now = System.currentTimeMillis()
+        if (now - lastCursorHintMs < 4000L) return
+        lastCursorHintMs = now
+        val msg = if (DivePilotImeService.instance == null) {
+            "এই টেক্সট বক্সে কার্সর কাজ করতে Setup থেকে Agent Keyboard বাছুন"
+        } else {
+            "কোনো টেক্সট বক্স ফোকাস করা নেই"
+        }
+        toast(msg)
     }
 
     private fun startListening() {

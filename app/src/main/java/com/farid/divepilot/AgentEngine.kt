@@ -230,15 +230,11 @@ class AgentEngine(
                     if (capture == null) {
                         fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
                     }
-                    // Hide our status pill/bubble/debug overlay out of the shot briefly.
-                    overlay.hideStatus()
-                    overlay.hideDebugElements()
-                    overlay.setBubbleVisible(false)
-                    overlay.setCursorBarVisible(false)
+                    // Hide our status pill/bubble/debug overlay/cursor bar synchronously out of the shot.
+                    overlay.prepareForCapture()
                     var bitmap = capture.captureBitmap()
                     if (bitmap == null) { Thread.sleep(250); bitmap = capture.captureBitmap() }
-                    overlay.setBubbleVisible(true)
-                    overlay.setCursorBarVisible(true)
+                    overlay.restoreAfterCapture()
                     if (bitmap == null) {
                         fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
                         return
@@ -331,9 +327,9 @@ class AgentEngine(
                     val shot = cleanJpegForGrounding ?: run {
                         val cap = CaptureService.instance
                         if (cap != null && !blackFrame) {
-                            overlay.hideStatus(); overlay.hideDebugElements(); overlay.setBubbleVisible(false)
+                            overlay.prepareForCapture()
                             val bmp = cap.captureBitmap()
-                            overlay.setBubbleVisible(true)
+                            overlay.restoreAfterCapture()
                             if (bmp != null) {
                                 val j = ModelClient.screenshotBase64(bmp, emptyList())
                                 bmp.recycle()

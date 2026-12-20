@@ -107,7 +107,8 @@ class PilotAccessibilityService : AccessibilityService() {
         val (newText, newCursor) = if (selEnd > selStart) {
             raw.removeRange(selStart, selEnd) to selStart
         } else if (selStart > 0) {
-            raw.removeRange(selStart - 1, selStart) to (selStart - 1)
+            val delStart = ImeInputHelper.previousCodePointStart(raw, selStart)
+            raw.removeRange(delStart, selStart) to delStart
         } else {
             return false
         }

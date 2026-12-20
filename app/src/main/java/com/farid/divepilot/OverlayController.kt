@@ -134,10 +134,50 @@ class OverlayController(private val context: Context) {
         main.post { bubble?.visibility = if (visible) View.VISIBLE else View.INVISIBLE }
     }
 
+    fun hideBubbleOnly() {
+        main.post {
+            bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+            bubble = null
+        }
+    }
+
     fun hideBubble() {
-        bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        bubble = null
+        main.post {
+            bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+            bubble = null
+        }
         hideStatus(); hideMarker(); hidePointer(); hideApproval(); hideTakeover(); hideDebugElements(); hideCursorBar()
+    }
+
+    /** Synchronously hide floating chrome so screenshots never capture DivePilot's own UI. */
+    fun prepareForCapture() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            statusPill?.visibility = View.INVISIBLE
+            debugOverlayView?.visibility = View.INVISIBLE
+            bubble?.visibility = View.INVISIBLE
+            cursorBar?.visibility = View.INVISIBLE
+            return
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        main.post {
+            statusPill?.visibility = View.INVISIBLE
+            debugOverlayView?.visibility = View.INVISIBLE
+            bubble?.visibility = View.INVISIBLE
+            cursorBar?.visibility = View.INVISIBLE
+            latch.countDown()
+        }
+        try { latch.await(120, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        try { Thread.sleep(36) } catch (_: InterruptedException) {}
+    }
+
+    /** Restore floating chrome hidden by [prepareForCapture]. */
+    fun restoreAfterCapture() {
+        main.post {
+            bubble?.visibility = View.VISIBLE
+            cursorBar?.visibility = View.VISIBLE
+            debugOverlayView?.visibility = View.VISIBLE
+            statusPill?.visibility = View.VISIBLE
+        }
     }
 
     fun showStatus(text: String, showStop: Boolean = false) {
@@ -147,7 +187,7 @@ class OverlayController(private val context: Context) {
                 val pill = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(14), dp(7), dp(8), dp(7))
+                    setPadding(dp(14), dp(4), dp(4), dp(4))
                     elevation = dp(8).toFloat()
                     background = GradientDrawable().apply {
                         cornerRadius = dp(24).toFloat()
@@ -167,16 +207,19 @@ class OverlayController(private val context: Context) {
                     setTextColor(Color.parseColor("#FB7185"))
                     textSize = 11f
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
-                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    gravity = Gravity.CENTER
+                    minWidth = dp(48)
+                    minHeight = dp(48)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
                     background = GradientDrawable().apply {
-                        cornerRadius = dp(14).toFloat()
+                        cornerRadius = dp(18).toFloat()
                         setColor(Color.parseColor("#2AFB7185"))
                         setStroke(dp(1), Color.parseColor("#66FB7185"))
                     }
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginStart = dp(10) }
+                    ).apply { marginStart = dp(8) }
                     contentDescription = "কাজ থামাও"
                     setOnClickListener {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -199,7 +242,7 @@ class OverlayController(private val context: Context) {
             }
             statusText?.text = text
             statusStopBtn?.visibility = if (showStop) View.VISIBLE else View.GONE
-            statusPill?.setPadding(dp(14), dp(7), dp(if (showStop) 8 else 14), dp(7))
+            statusPill?.setPadding(dp(14), dp(if (showStop) 4 else 8), dp(if (showStop) 4 else 14), dp(if (showStop) 4 else 8))
         }
     }
 
@@ -639,36 +682,72 @@ class OverlayController(private val context: Context) {
                         downX = e.rawX; downY = e.rawY; startX = p.x; startY = p.y; true
                     }
                     MotionEvent.ACTION_MOVE -> {
+                        val dm = context.resources.displayMetrics
+                        val barW = bar.width.takeIf { it > 0 } ?: dp(290)
+                        val barH = bar.height.takeIf { it > 0 } ?: dp(56)
+                        val maxX = ((dm.widthPixels - barW) / 2).coerceAtLeast(0)
+                        val maxY = (dm.heightPixels - barH - dp(24)).coerceAtLeast(dp(16))
                         val dx = (e.rawX - downX).toInt()
                         val dy = (e.rawY - downY).toInt()
-                        p.x = startX + dx
-                        p.y = (startY - dy).coerceAtLeast(dp(16))
+                        p.x = (startX + dx).coerceIn(-maxX, maxX)
+                        p.y = (startY - dy).coerceIn(dp(16), maxY)
                         try { wm.updateViewLayout(bar, p) } catch (_: Exception) {}
                         true
                     }
                     else -> false
                 }
             }
-            fun padBtn(label: String, fgHex: String, desc: String, onClick: () -> Unit): TextView =
-                TextView(context).apply {
-                    text = label
-                    setTextColor(Color.parseColor(fgHex))
-                    textSize = if (label == "←" || label == "→" || label == "⌫" || label == "⏎") 17f else 15f
-                    setTypeface(typeface, android.graphics.Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    minWidth = dp(44)
-                    minHeight = dp(48)
-                    setPadding(dp(4), dp(4), dp(4), dp(4))
-                    contentDescription = desc
+            fun padBtn(
+                label: String,
+                fgHex: String,
+                desc: String,
+                repeatable: Boolean = false,
+                onClick: () -> Unit
+            ): TextView = TextView(context).apply {
+                text = label
+                setTextColor(Color.parseColor(fgHex))
+                textSize = if (label == "←" || label == "→" || label == "⌫" || label == "⏎") 17f else 15f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                gravity = Gravity.CENTER
+                minWidth = dp(44)
+                minHeight = dp(48)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                contentDescription = desc
+                if (repeatable) {
+                    val repeatRunnable = object : Runnable {
+                        override fun run() {
+                            onClick()
+                            main.postDelayed(this, 85L)
+                        }
+                    }
+                    setOnTouchListener { v, e ->
+                        when (e.action) {
+                            MotionEvent.ACTION_DOWN -> {
+                                v.isPressed = true
+                                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                onClick()
+                                main.postDelayed(repeatRunnable, 380L)
+                                true
+                            }
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                v.isPressed = false
+                                main.removeCallbacks(repeatRunnable)
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                } else {
                     setOnClickListener {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         onClick()
                     }
                 }
+            }
             bar.addView(dragHandle)
-            bar.addView(padBtn("←", "#E2E8F0", "কার্সর বামে") { onCursorLeft?.invoke() })
-            bar.addView(padBtn("→", "#E2E8F0", "কার্সর ডানে") { onCursorRight?.invoke() })
-            bar.addView(padBtn("⌫", "#FB7185", "মুছুন") { onCursorBackspace?.invoke() })
+            bar.addView(padBtn("←", "#E2E8F0", "কার্সর বামে", repeatable = true) { onCursorLeft?.invoke() })
+            bar.addView(padBtn("→", "#E2E8F0", "কার্সর ডানে", repeatable = true) { onCursorRight?.invoke() })
+            bar.addView(padBtn("⌫", "#FB7185", "মুছুন", repeatable = true) { onCursorBackspace?.invoke() })
             bar.addView(padBtn("⏎", "#34D399", "Enter বা Search") { onCursorEnter?.invoke() })
             bar.addView(padBtn("🎙", "#22D3EE", "ভয়েস কমান্ড") { onBubbleTap?.invoke() })
             bar.addView(padBtn("×", "#94A3B8", "বার বন্ধ করুন") {

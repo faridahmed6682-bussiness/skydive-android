@@ -561,6 +561,19 @@ class ImeInputHelperTest {
         assertEquals("সম্পন্ন", ImeInputHelper.actionLabel(6))
         assertEquals("⏎", ImeInputHelper.actionLabel(0))
     }
+
+    @Test fun deletesWholeUnicodeCodePoints() {
+        assertEquals(0, ImeInputHelper.previousCodePointStart("", 0))
+        assertEquals(0, ImeInputHelper.previousCodePointStart("a", 1))
+        assertEquals(1, ImeInputHelper.previousCodePointStart("ab", 2))
+        assertEquals(0, ImeInputHelper.previousCodePointStart("ক", 1))
+        val withEmoji = "Hi😀" // H(0), i(1), high(2), low(3)
+        assertEquals(4, withEmoji.length)
+        assertEquals(2, ImeInputHelper.previousCodePointStart(withEmoji, 4))
+        assertEquals("Hi", withEmoji.removeRange(ImeInputHelper.previousCodePointStart(withEmoji, 4), 4))
+        assertEquals(0, ImeInputHelper.previousCodePointStart(withEmoji, 0))
+        assertEquals(2, ImeInputHelper.previousCodePointStart(withEmoji, 99))
+    }
 }
 
 
