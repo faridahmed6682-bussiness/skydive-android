@@ -448,12 +448,9 @@ class AgentEngine(
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
-                    if (needsGate) {
-                        overlay.showMarker(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
-                        Thread.sleep(100)
-                    } else if (settings.debugOverlay) {
-                        overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
-                    }
+                    val label = if (needsGate || settings.debugOverlay) action.reason.take(40) else ""
+                    overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, label)
+                    if (needsGate) Thread.sleep(100)
                 }
                 if (needsGate) {
                     val approved = awaitApproval(action, targetText)
@@ -471,10 +468,10 @@ class AgentEngine(
                     }
                 }
                 if (stopRequested) return
-                if (settings.debugOverlay && action.action in setOf("tap", "long_press", "type") &&
+                if (action.action in setOf("tap", "long_press", "type") &&
                     action.x in 0..1000 && action.y in 0..1000
                 ) overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
-                if (settings.debugOverlay && (action.action == "swipe" || action.action.startsWith("scroll"))) {
+                if (action.action == "swipe" || action.action.startsWith("scroll")) {
                     val sx = if (action.action == "swipe") action.x * w / 1000 else w / 2
                     val sy = if (action.action == "swipe") action.y * h / 1000
                         else if (action.action == "scroll_down") (h * 0.72f).toInt() else (h * 0.30f).toInt()
@@ -681,10 +678,11 @@ class AgentEngine(
                     return false
                 }
             }
-            if (settings.debugOverlay && action.x in 0..1000 && action.y in 0..1000 &&
+            if (action.x in 0..1000 && action.y in 0..1000 &&
                 action.action in setOf("tap", "long_press", "type")
             ) {
-                overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, step.targetLabel.take(30))
+                val label = if (settings.debugOverlay) step.targetLabel.take(30) else ""
+                overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, label)
                 Thread.sleep(30)
                 overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
             }

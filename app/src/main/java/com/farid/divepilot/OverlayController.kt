@@ -302,7 +302,7 @@ class OverlayController(private val context: Context) {
         main.post {
             if (!canDraw()) return@post
             val view = ensurePointer() ?: return@post
-            showMarker(px, py, label)
+            if (label.isNotBlank()) showMarker(px, py, label)
             val startX = if (pointerX >= 0) pointerX else px
             val startY = if (pointerY >= 0) pointerY else py
             pointerAnimator?.cancel()
