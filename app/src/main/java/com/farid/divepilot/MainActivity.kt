@@ -354,7 +354,14 @@ class MainActivity : ComponentActivity() {
                 if (geminiKey.isNotBlank()) settings.saveGeminiKey(geminiKey)
                 if (groqKey.isNotBlank()) settings.saveGroqKey(groqKey)
                 if (openRouterKey.isNotBlank()) settings.saveOpenRouterKey(openRouterKey)
-                toast("সেভ হয়েছে (key encrypted থাকে)")
+                val msg = if (geminiKey.isNotBlank() ||
+                    (mainKey.isNotBlank() && (baseUrl.contains("generativelanguage.googleapis.com", true) || mainKey.trim().startsWith("AIza")))
+                ) {
+                    "সেভ হয়েছে — একই key-তে Vision ও Gemini Live চালু!"
+                } else {
+                    "সেভ হয়েছে (key encrypted থাকে)"
+                }
+                toast(msg)
                 refreshAllState()
             } catch (e: Exception) {
                 toast("Key সেভ হয়নি: ${e.message}")
@@ -367,7 +374,10 @@ class MainActivity : ComponentActivity() {
                 try {
                     val counts = settings.importKeysBulk(text)
                     if (counts.isEmpty()) appendLog("❌ কোনো key চেনা যায়নি — format দেখুন")
-                    else appendLog("✅ Import: " + counts.entries.joinToString { "${it.key} ${it.value}টা" })
+                    else {
+                        val liveHint = if (counts.containsKey("gemini")) " (Gemini Live-ও চালু!)" else ""
+                        appendLog("✅ Import: " + counts.entries.joinToString { "${it.key} ${it.value}টা" } + liveHint)
+                    }
                     refreshAllState()
                 } catch (e: Exception) {
                     toast("Import হয়নি: ${e.message}")
@@ -383,13 +393,24 @@ class MainActivity : ComponentActivity() {
             settings.baseUrl = baseUrl
             settings.model = model
             if (mainKey.isNotBlank()) {
-                try { settings.saveApiKey(mainKey) }
-                catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@DivePilotActions }
+                try {
+                    if (baseUrl.contains("generativelanguage.googleapis.com", true) || mainKey.trim().startsWith("AIza")) {
+                        settings.saveGeminiKey(mainKey)
+                    } else {
+                        settings.saveApiKey(mainKey)
+                    }
+                } catch (e: Exception) { toast("Key সেভ হয়নি: ${e.message}"); return@DivePilotActions }
             }
+            val effectiveKey = mainKey.trim()
+                .ifBlank {
+                    if (baseUrl.contains("generativelanguage.googleapis.com", true)) settings.geminiKey()
+                    else settings.apiKey()
+                }
+                .ifBlank { settings.apiKey() }
             appendLog("🧪 Test চলছে…")
             Thread {
                 val result = try {
-                    ModelClient.testConnection(settings.baseUrl, settings.apiKey(), settings.model)
+                    ModelClient.testConnection(settings.baseUrl, effectiveKey, settings.model)
                 } catch (e: Exception) { "❌ ${e.message}" }
                 runOnUiThread { appendLog(result); refreshAllState() }
             }.start()

@@ -12,6 +12,30 @@ import javax.crypto.spec.GCMParameterSpec
 
 data class ModelPreset(val name: String, val baseUrl: String, val model: String, val note: String)
 
+/**
+ * Pure JVM-testable resolver ensuring ANY Gemini API key added by the user
+ * (dedicated field, primary field on Gemini preset or AIza... prefix, or bulk pool)
+ * automatically powers Gemini Live without forcing duplicate key entry.
+ */
+object GeminiKeyResolver {
+    fun resolve(
+        dedicatedKey: String,
+        primaryKey: String,
+        baseUrl: String,
+        poolKeys: List<String>
+    ): String {
+        val dedicated = dedicatedKey.trim()
+        if (dedicated.isNotBlank()) return dedicated
+        val primary = primaryKey.trim()
+        if (primary.isNotBlank() && (
+                baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) ||
+                    primary.startsWith("AIza")
+                )
+        ) return primary
+        return poolKeys.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    }
+}
+
 object Presets {
     val all = listOf(
         ModelPreset(
@@ -153,11 +177,19 @@ class Settings(context: Context) {
     }
 
     fun apiKey(): String = readEncrypted("apiKeyEnc")
-    /** Gemini key for Live: dedicated key, else reuse main key when provider is Gemini. */
+    /**
+     * Gemini key for Live & Vision: dedicated key, else primary key when provider is Gemini
+     * or starts with "AIza", else first Gemini key from the encrypted bulk key pool.
+     */
     fun geminiKey(): String {
-        val dedicated = readEncrypted("geminiKeyEnc")
-        if (dedicated.isNotBlank()) return dedicated
-        return if (baseUrl.contains("generativelanguage.googleapis.com")) apiKey() else ""
+        val storedPool = readEncrypted("pool_geminiEnc")
+            .split("\n").map { it.trim() }.filter { it.isNotBlank() }
+        return GeminiKeyResolver.resolve(
+            dedicatedKey = readEncrypted("geminiKeyEnc"),
+            primaryKey = apiKey(),
+            baseUrl = baseUrl,
+            poolKeys = storedPool
+        )
     }
     fun hasGeminiKey(): Boolean = geminiKey().isNotBlank()
     fun groqKey(): String {
@@ -250,7 +282,10 @@ class Settings(context: Context) {
             if (out.any { it.baseUrl == base && it.model == model && it.apiKey == key }) return
             out.add(ModelLane(label, base, model, key))
         }
-        add("Selected ($model)", baseUrl, model, apiKey())
+        val primaryOrGemini = apiKey().ifBlank {
+            if (baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)) geminiKey() else ""
+        }
+        add("Selected ($model)", baseUrl, model, primaryOrGemini)
         val catalog: List<Triple<String, String, List<Pair<String, String>>>> = listOf(
             Triple("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", listOf(
                 "Gemini 3.5 Flash-Lite" to "gemini-3.5-flash-lite",

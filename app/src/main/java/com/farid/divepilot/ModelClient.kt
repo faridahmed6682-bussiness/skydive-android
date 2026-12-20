@@ -39,6 +39,13 @@ object FailoverPolicy {
         else -> 5 * 60_000L
     }
     fun shouldFailover(httpCode: Int): Boolean = true // 400 is often provider/model-specific
+
+    /** Prevent double "/chat/completions/chat/completions" when users paste the full endpoint. */
+    fun chatCompletionsUrl(baseUrl: String): String {
+        val clean = baseUrl.trim().trimEnd('/')
+        return if (clean.endsWith("/chat/completions", ignoreCase = true)) clean
+        else "$clean/chat/completions"
+    }
 }
 
 object ModelClient {
@@ -259,7 +266,7 @@ Rules:
         goal: String, history: List<String>, screenText: String, jpegBase64: String?,
         tokenSaver: Boolean = true
     ): AgentAction {
-        val url = baseUrl.trimEnd('/') + "/chat/completions"
+        val url = FailoverPolicy.chatCompletionsUrl(baseUrl)
         val sys = systemPrompt(tokenSaver)
         val userText = buildString {
             append("Goal: ").append(goal).append('\n')
@@ -294,7 +301,7 @@ Rules:
         val body = JSONObject().apply {
             put("model", model)
             put("temperature", 0)
-            put("max_tokens", if (tokenSaver) 160 else 280)
+            put("max_tokens", if (tokenSaver) 260 else 380)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system"); put("content", sys)
@@ -325,9 +332,16 @@ Rules:
                     throw ModelException("$hint (HTTP $code)", code)
                 }
                 val root = JSONObject(text)
-                val message = root
-                    .getJSONArray("choices").getJSONObject(0)
-                    .getJSONObject("message")
+                root.optJSONObject("error")?.let { err ->
+                    val errMsg = err.optString("message").ifBlank { err.toString() }
+                    throw ModelException("Provider error: ${errMsg.take(140)}")
+                }
+                val choices = root.optJSONArray("choices")
+                if (choices == null || choices.length() == 0) {
+                    throw ModelException("Model কোনো উত্তর দেয়নি (empty choices)")
+                }
+                val message = choices.getJSONObject(0).optJSONObject("message")
+                    ?: throw ModelException("Model-এর উত্তর ফরম্যাট ঠিক নেই")
                 val content = when (val c = message.opt("content")) {
                     is String -> c
                     is JSONArray -> buildString {
@@ -360,9 +374,9 @@ Rules:
 
     /** Tiny key/model check without a screenshot. Blocking. */
     fun testConnection(baseUrl: String, apiKey: String, model: String): String {
-        val url = baseUrl.trimEnd('/') + "/chat/completions"
+        val url = FailoverPolicy.chatCompletionsUrl(baseUrl)
         val body = JSONObject().apply {
-            put("model", model); put("temperature", 0); put("max_tokens", 5)
+            put("model", model); put("temperature", 0); put("max_tokens", 16)
             put("messages", JSONArray().put(JSONObject().apply {
                 put("role", "user"); put("content", "Reply OK")
             }))

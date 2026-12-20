@@ -2,9 +2,11 @@ package com.farid.divepilot.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,12 +26,13 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -51,8 +55,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.farid.divepilot.Presets
@@ -63,6 +67,7 @@ import com.farid.divepilot.ui.theme.PilotAmber
 import com.farid.divepilot.ui.theme.PilotCoral
 import com.farid.divepilot.ui.theme.PilotCyan
 import com.farid.divepilot.ui.theme.PilotEmerald
+import com.farid.divepilot.ui.theme.PilotInk
 import com.farid.divepilot.ui.theme.PilotMuted
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -73,7 +78,7 @@ fun ModelsTab(
     modifier: Modifier = Modifier
 ) {
     var presetExpanded by remember { mutableStateOf(false) }
-    var keysExpanded by remember { mutableStateOf(!state.hasApiKey && state.lanes.isEmpty()) }
+    var keysExpanded by remember { mutableStateOf(false) }
     var bulkExpanded by remember { mutableStateOf(false) }
     var omniExpanded by remember { mutableStateOf(false) }
     var groundingExpanded by remember { mutableStateOf(false) }
@@ -86,8 +91,8 @@ fun ModelsTab(
     var groundingUrl by remember(state.groundingBaseUrl) { mutableStateOf(state.groundingBaseUrl) }
     var groundingModel by remember(state.groundingModel) { mutableStateOf(state.groundingModel) }
     var groundingKey by remember { mutableStateOf("") }
+    var heroGeminiKey by remember { mutableStateOf("") }
     var mainKey by remember { mutableStateOf("") }
-    var geminiKey by remember { mutableStateOf("") }
     var groqKey by remember { mutableStateOf("") }
     var openRouterKey by remember { mutableStateOf("") }
     var bulkText by remember { mutableStateOf("") }
@@ -99,6 +104,9 @@ fun ModelsTab(
         unfocusedContainerColor = CockpitSurfaceHigh
     )
 
+    val poolTotal = state.poolCounts.values.sum()
+    val safeIdx = state.presetIndex.coerceIn(0, Presets.all.lastIndex)
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -106,13 +114,55 @@ fun ModelsTab(
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("মডেল ও API Failover", style = MaterialTheme.typography.headlineSmall)
+        // Header
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("মডেল ও API Keys", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                "একটি Gemini key দিলেই Vision ও Gemini Live দুটোই স্বয়ংক্রিয়ভাবে চালু হয়",
+                style = MaterialTheme.typography.bodySmall,
+                color = PilotMuted
+            )
+        }
+
+        // At-a-glance status ribbon
+        KeyMetricsStrip(
+            geminiReady = state.hasGeminiKey,
+            laneCount = state.lanes.size,
+            poolTotal = poolTotal
+        )
+
+        // Hero Card: Single Gemini Key for Vision + Gemini Live
+        GeminiHeroKeyCard(
+            geminiReady = state.hasGeminiKey,
+            liveModel = state.liveModel,
+            geminiKeyInput = heroGeminiKey,
+            onGeminiKeyChange = { heroGeminiKey = it },
+            onSaveGemini = {
+                val gUrl = if (baseUrl.contains("generativelanguage.googleapis.com", true)) baseUrl
+                else Presets.all[0].baseUrl
+                val gModel = if (baseUrl.contains("generativelanguage.googleapis.com", true)) model
+                else Presets.all[0].model
+                actions.onSaveModels(gUrl, gModel, "", heroGeminiKey.trim(), "", "", liveModel)
+                heroGeminiKey = ""
+            },
+            onTestGemini = {
+                val gUrl = if (baseUrl.contains("generativelanguage.googleapis.com", true)) baseUrl
+                else Presets.all[0].baseUrl
+                val gModel = if (baseUrl.contains("generativelanguage.googleapis.com", true)) model
+                else Presets.all[0].model
+                actions.onTestSelectedModel(gUrl, gModel, heroGeminiKey.trim())
+                heroGeminiKey = ""
+            },
+            fieldColors = fieldColors
+        )
+
+        SectionLabel("প্রাইমারি মডেল ও Failover")
 
         // Preset selector card
         Card(
             colors = CardDefaults.cardColors(containerColor = CockpitSurface),
             border = BorderStroke(1.dp, CockpitBorder),
-            shape = MaterialTheme.shapes.large
+            shape = RoundedCornerShape(20.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -120,8 +170,36 @@ fun ModelsTab(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("প্রাইমারি মডেল প্রিসেট", style = MaterialTheme.typography.titleMedium)
-                val safeIdx = state.presetIndex.coerceIn(0, Presets.all.lastIndex)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = PilotCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("মডেল প্রিসেট", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CockpitSurfaceHigh,
+                        border = BorderStroke(1.dp, CockpitBorder)
+                    ) {
+                        Text(
+                            text = state.model.ifBlank { Presets.all[safeIdx].model }.take(22),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PilotCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
                 ExposedDropdownMenuBox(
                     expanded = presetExpanded,
                     onExpandedChange = { presetExpanded = !presetExpanded }
@@ -132,7 +210,7 @@ fun ModelsTab(
                         readOnly = true,
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = presetExpanded) },
                         colors = fieldColors,
-                        shape = MaterialTheme.shapes.medium,
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .menuAnchor()
                             .fillMaxWidth()
@@ -166,11 +244,11 @@ fun ModelsTab(
             }
         }
 
-        // Expandable API Keys Card
+        // Expandable Other Providers & Advanced Config Card
         Card(
             colors = CardDefaults.cardColors(containerColor = CockpitSurface),
             border = BorderStroke(1.dp, CockpitBorder),
-            shape = MaterialTheme.shapes.large
+            shape = RoundedCornerShape(20.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -183,17 +261,22 @@ fun ModelsTab(
                     Icon(Icons.Rounded.Key, contentDescription = null, tint = PilotCyan, modifier = Modifier.size(22.dp))
                     Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("API Keys ও কনফিগারেশন", style = MaterialTheme.typography.titleMedium)
+                        Text("অন্যান্য Provider ও অ্যাডভান্সড", style = MaterialTheme.typography.titleMedium)
+                        val savedSummary = listOfNotNull(
+                            if (state.hasApiKey) "Primary" else null,
+                            if (state.hasGroqKey) "Groq" else null,
+                            if (state.hasOpenRouterKey) "OpenRouter" else null
+                        ).joinToString(" • ")
                         Text(
-                            if (state.lanes.isNotEmpty()) "${state.lanes.size}টি lane সক্রিয় (encrypted)"
-                            else "শুরু করতে অন্তত একটি API key বসান",
+                            if (savedSummary.isNotBlank()) "সেভ আছে: $savedSummary"
+                            else "Groq, OpenRouter, Base URL ও Live মডেল",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (state.lanes.isNotEmpty()) PilotEmerald else PilotAmber
+                            color = if (savedSummary.isNotBlank()) PilotEmerald else PilotMuted
                         )
                     }
                     Icon(
                         imageVector = if (keysExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
+                        contentDescription = if (keysExpanded) "সংকুচিত করুন" else "বিস্তারিত দেখুন",
                         tint = PilotMuted
                     )
                 }
@@ -210,7 +293,7 @@ fun ModelsTab(
                             label = { Text("Base URL") },
                             singleLine = true,
                             colors = fieldColors,
-                            shape = MaterialTheme.shapes.small,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
@@ -219,7 +302,7 @@ fun ModelsTab(
                             label = { Text("Vision / Action Model") },
                             singleLine = true,
                             colors = fieldColors,
-                            shape = MaterialTheme.shapes.small,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
@@ -228,19 +311,13 @@ fun ModelsTab(
                             label = { Text("Gemini Live Voice Model") },
                             singleLine = true,
                             colors = fieldColors,
-                            shape = MaterialTheme.shapes.small,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         )
                         SecretField(
                             value = mainKey,
                             onValueChange = { mainKey = it },
-                            label = if (state.hasApiKey) "Primary Key (সেভ আছে — বদলাতে লিখুন)" else "Primary API Key",
-                            colors = fieldColors
-                        )
-                        SecretField(
-                            value = geminiKey,
-                            onValueChange = { geminiKey = it },
-                            label = if (state.hasGeminiKey) "Gemini Key (সেভ আছে)" else "Gemini Key (Live voice)",
+                            label = if (state.hasApiKey) "Primary Key (সেভ আছে — বদলাতে লিখুন)" else "Primary API Key (Custom/Provider)",
                             colors = fieldColors
                         )
                         SecretField(
@@ -258,9 +335,10 @@ fun ModelsTab(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = {
-                                    actions.onSaveModels(baseUrl, model, mainKey, geminiKey, groqKey, openRouterKey, liveModel)
-                                    mainKey = ""; geminiKey = ""; groqKey = ""; openRouterKey = ""
+                                    actions.onSaveModels(baseUrl, model, mainKey, "", groqKey, openRouterKey, liveModel)
+                                    mainKey = ""; groqKey = ""; openRouterKey = ""
                                 },
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
@@ -271,6 +349,7 @@ fun ModelsTab(
                                     actions.onTestSelectedModel(baseUrl, model, mainKey)
                                     mainKey = ""
                                 },
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .height(48.dp)
                                     .testTag("test_selected_model_button")
@@ -285,7 +364,7 @@ fun ModelsTab(
         Card(
             colors = CardDefaults.cardColors(containerColor = CockpitSurface),
             border = BorderStroke(1.dp, CockpitBorder),
-            shape = MaterialTheme.shapes.large
+            shape = RoundedCornerShape(20.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -300,15 +379,15 @@ fun ModelsTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Bulk Key Pool Import", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            if (state.poolCounts.isEmpty()) "একাধিক key একসাথে paste করে failover বানান"
+                            if (state.poolCounts.isEmpty()) "একাধিক key পেস্ট করলে অটো-ফেইলওভার ও Live চালু হবে"
                             else state.poolCounts.entries.joinToString(" • ") { "${it.key}: ${it.value}" },
                             style = MaterialTheme.typography.bodySmall,
-                            color = PilotMuted
+                            color = if (state.poolCounts.isEmpty()) PilotMuted else PilotEmerald
                         )
                     }
                     Icon(
                         imageVector = if (bulkExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
+                        contentDescription = if (bulkExpanded) "সংকুচিত করুন" else "বিস্তারিত দেখুন",
                         tint = PilotMuted
                     )
                 }
@@ -320,7 +399,7 @@ fun ModelsTab(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            "প্রতি লাইনে একটি key: AIza=Gemini, gsk_=Groq, sk-or=OpenRouter, nvapi-=NVIDIA অথবা sambanova:KEY / zai:KEY",
+                            "প্রতি লাইনে একটি key: AIza=Gemini (Live-সহ), gsk_=Groq, sk-or=OpenRouter, nvapi-=NVIDIA অথবা sambanova:KEY / zai:KEY",
                             style = MaterialTheme.typography.bodySmall,
                             color = PilotMuted
                         )
@@ -330,7 +409,18 @@ fun ModelsTab(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 state.poolCounts.forEach { (provider, count) ->
-                                    AssistChip(onClick = {}, label = { Text("$provider ($count)") })
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = CockpitSurfaceHigh,
+                                        border = BorderStroke(1.dp, PilotEmerald.copy(alpha = 0.35f))
+                                    ) {
+                                        Text(
+                                            text = "$provider ($count)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PilotEmerald,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -341,7 +431,7 @@ fun ModelsTab(
                             minLines = 3,
                             maxLines = 6,
                             colors = fieldColors,
-                            shape = MaterialTheme.shapes.small,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("bulk_keys_input")
@@ -352,6 +442,7 @@ fun ModelsTab(
                                     actions.onImportBulkKeys(bulkText)
                                     bulkText = ""
                                 },
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
@@ -359,6 +450,7 @@ fun ModelsTab(
                             ) { Text("Import করুন") }
                             OutlinedButton(
                                 onClick = actions.onClearKeyPools,
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .height(48.dp)
                                     .testTag("clear_pool_button")
@@ -371,79 +463,7 @@ fun ModelsTab(
             }
         }
 
-        // Optional OmniParser v2 Server Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
-            border = BorderStroke(
-                1.dp,
-                if (state.omniParserUrl.isNotBlank()) PilotEmerald.copy(alpha = 0.45f) else CockpitBorder
-            ),
-            shape = MaterialTheme.shapes.large
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { omniExpanded = !omniExpanded }
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.Rounded.Visibility,
-                        contentDescription = null,
-                        tint = if (state.omniParserUrl.isNotBlank()) PilotEmerald else PilotCyan,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("OmniParser Server (ঐচ্ছিক)", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            if (state.omniParserUrl.isNotBlank()) "সংযুক্ত — গেম/Flutter স্ক্রিনে v# fallback চালু"
-                            else "Accessibility খালি থাকলে visual আইকন শনাক্তের জন্য",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PilotMuted
-                        )
-                    }
-                    Icon(
-                        imageVector = if (omniExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = PilotMuted
-                    )
-                }
-                AnimatedVisibility(visible = omniExpanded) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            "নিজের microsoft/OmniParser v2 সার্ভার URL দিন (POST /parse/)। খালি রাখলে সাধারণ Set-of-Marks screenshot ব্যবহার হবে।",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PilotMuted
-                        )
-                        OutlinedTextField(
-                            value = omniUrl,
-                            onValueChange = { omniUrl = it },
-                            label = { Text("https://your-omniparser-host") },
-                            singleLine = true,
-                            colors = fieldColors,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("omniparser_url_input")
-                        )
-                        Button(
-                            onClick = { actions.onSaveOmniParserUrl(omniUrl) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("save_omniparser_button")
-                        ) { Text("URL সেভ করুন") }
-                    }
-                }
-            }
-        }
+        SectionLabel("ভিশন ও গ্রাউন্ডিং", accent = PilotEmerald)
 
         // On-Device ML Kit OCR Fallback Card (Zero-server, offline)
         Card(
@@ -452,7 +472,7 @@ fun ModelsTab(
                 1.dp,
                 if (state.ocrFallbackEnabled) PilotEmerald.copy(alpha = 0.45f) else CockpitBorder
             ),
-            shape = MaterialTheme.shapes.large
+            shape = RoundedCornerShape(20.dp)
         ) {
             Row(
                 modifier = Modifier
@@ -485,6 +505,81 @@ fun ModelsTab(
             }
         }
 
+        // Optional OmniParser v2 Server Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(
+                1.dp,
+                if (state.omniParserUrl.isNotBlank()) PilotEmerald.copy(alpha = 0.45f) else CockpitBorder
+            ),
+            shape = RoundedCornerShape(20.dp)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { omniExpanded = !omniExpanded }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.Visibility,
+                        contentDescription = null,
+                        tint = if (state.omniParserUrl.isNotBlank()) PilotEmerald else PilotCyan,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("OmniParser Server (ঐচ্ছিক)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (state.omniParserUrl.isNotBlank()) "সংযুক্ত — গেম/Flutter স্ক্রিনে v# fallback চালু"
+                            else "Accessibility খালি থাকলে visual আইকন শনাক্তের জন্য",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                    Icon(
+                        imageVector = if (omniExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (omniExpanded) "সংকুচিত করুন" else "বিস্তারিত দেখুন",
+                        tint = PilotMuted
+                    )
+                }
+                AnimatedVisibility(visible = omniExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "নিজের OmniParser v2 সার্ভার URL দিন (POST /parse/)। HTTP শুধু localhost/127.0.0.1-এ চালু, বাইরে HTTPS দিন।",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                        OutlinedTextField(
+                            value = omniUrl,
+                            onValueChange = { omniUrl = it },
+                            label = { Text("https://your-omniparser-host") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("omniparser_url_input")
+                        )
+                        Button(
+                            onClick = { actions.onSaveOmniParserUrl(omniUrl) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("save_omniparser_button")
+                        ) { Text("URL সেভ করুন") }
+                    }
+                }
+            }
+        }
+
         // Dual-Model Split (Planner + Grounding) Card
         Card(
             colors = CardDefaults.cardColors(containerColor = CockpitSurface),
@@ -493,7 +588,7 @@ fun ModelsTab(
                 if (state.groundingEnabled && state.groundingBaseUrl.isNotBlank())
                     PilotEmerald.copy(alpha = 0.45f) else CockpitBorder
             ),
-            shape = MaterialTheme.shapes.large
+            shape = RoundedCornerShape(20.dp)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -522,7 +617,7 @@ fun ModelsTab(
                     }
                     Icon(
                         imageVector = if (groundingExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
+                        contentDescription = if (groundingExpanded) "সংকুচিত করুন" else "বিস্তারিত দেখুন",
                         tint = PilotMuted
                     )
                 }
@@ -556,7 +651,7 @@ fun ModelsTab(
                             label = { Text("Grounding Base URL (OpenAI-compatible)") },
                             singleLine = true,
                             colors = fieldColors,
-                            shape = MaterialTheme.shapes.small,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("grounding_url_input")
@@ -567,7 +662,7 @@ fun ModelsTab(
                             label = { Text("Model (e.g. UI-TARS-1.5-7B)") },
                             singleLine = true,
                             colors = fieldColors,
-                            shape = MaterialTheme.shapes.small,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("grounding_model_input")
@@ -575,7 +670,7 @@ fun ModelsTab(
                         SecretField(
                             value = groundingKey,
                             onValueChange = { groundingKey = it },
-                            label = if (state.hasGroundingKey) "Grounding Key (সেভ আছে)" else "Grounding Key (খালি রাখলে Primary key ব্যবহার)",
+                            label = if (state.hasGroundingKey) "Grounding Key (সেভ আছে)" else "Grounding Key (ঐচ্ছিক)",
                             colors = fieldColors
                         )
                         Button(
@@ -583,6 +678,7 @@ fun ModelsTab(
                                 actions.onSaveGrounding(groundingEnabled, groundingUrl, groundingModel, groundingKey)
                                 groundingKey = ""
                             },
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
@@ -595,7 +691,9 @@ fun ModelsTab(
 
         // Live Lane Health Section
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -607,6 +705,7 @@ fun ModelsTab(
             OutlinedButton(
                 onClick = actions.onTestAllLanes,
                 enabled = !state.testingLanes && state.lanes.isNotEmpty(),
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .height(48.dp)
                     .testTag("test_all_lanes_button")
@@ -621,14 +720,27 @@ fun ModelsTab(
             Card(
                 colors = CardDefaults.cardColors(containerColor = CockpitSurface),
                 border = BorderStroke(1.dp, CockpitBorder),
-                shape = MaterialTheme.shapes.large
+                shape = RoundedCornerShape(20.dp)
             ) {
-                Text(
-                    "এখনও কোনো API lane নেই। উপরে Gemini/Groq/OpenRouter key যোগ করলে এখানে স্বয়ংক্রিয় latency ও cooldown দেখাবে।",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PilotMuted,
-                    modifier = Modifier.padding(16.dp)
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        tint = PilotMuted,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Text(
+                        "এখনও কোনো API lane নেই। উপরে একটি Gemini key দিলেই Vision, Failover ও Gemini Live—সব চালু হয়ে যাবে।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PilotMuted
+                    )
+                }
             }
         } else {
             state.lanes.take(15).forEach { lane ->
@@ -647,7 +759,7 @@ fun ModelsTab(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = CockpitSurface),
                     border = BorderStroke(1.dp, if (cooling) PilotCoral.copy(alpha = 0.35f) else CockpitBorder),
-                    shape = MaterialTheme.shapes.medium
+                    shape = RoundedCornerShape(16.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -655,10 +767,18 @@ fun ModelsTab(
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(badgeColor)
+                        )
+                        Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = lane.label,
                                 style = MaterialTheme.typography.titleSmall,
+                                color = PilotInk,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -688,31 +808,31 @@ fun ModelsTab(
             }
         }
 
-        Text(
-            "⚠️ Screenshot আপনার বেছে নেওয়া provider-এ পাঠানো হয়। Password/OTP/banking স্ক্রিনে চালাবেন না।",
-            style = MaterialTheme.typography.bodySmall,
-            color = PilotAmber,
-            modifier = Modifier.padding(vertical = 4.dp)
-        )
+        // Security footer
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = PilotAmber.copy(alpha = 0.08f),
+            border = BorderStroke(1.dp, PilotAmber.copy(alpha = 0.28f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = PilotAmber,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    "Screenshot শুধু আপনার বেছে নেওয়া provider-এ যায়। Password/OTP/banking স্ক্রিনে চালাবেন না।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotAmber
+                )
+            }
+        }
         Spacer(Modifier.height(6.dp))
     }
-}
-
-@Composable
-private fun SecretField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    label: String,
-    colors: androidx.compose.material3.TextFieldColors
-) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = { Text(label) },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        colors = colors,
-        shape = MaterialTheme.shapes.small,
-        modifier = Modifier.fillMaxWidth()
-    )
 }

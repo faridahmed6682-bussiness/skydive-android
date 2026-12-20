@@ -91,10 +91,17 @@ class CaptureService : Service() {
         val proj = mpm.getMediaProjection(resultCode, data) ?: return
         projection = proj
         val wm = getSystemService(WindowManager::class.java)
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
-        screenW = metrics.widthPixels
-        screenH = metrics.heightPixels
+        val densityDpi = resources.displayMetrics.densityDpi
+        if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds
+            screenW = b.width().coerceAtLeast(1)
+            screenH = b.height().coerceAtLeast(1)
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+            screenW = metrics.widthPixels.coerceAtLeast(1)
+            screenH = metrics.heightPixels.coerceAtLeast(1)
+        }
         thread = HandlerThread("divepilot-capture").apply { start() }
         handler = Handler(thread!!.looper)
         imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
@@ -106,7 +113,7 @@ class CaptureService : Service() {
             }
         }, handler)
         virtualDisplay = proj.createVirtualDisplay(
-            "DivePilot", screenW, screenH, metrics.densityDpi,
+            "DivePilot", screenW, screenH, densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface, null, handler
         )
@@ -125,30 +132,34 @@ class CaptureService : Service() {
             val image = try { reader.acquireLatestImage() } catch (e: Exception) { null }
             if (image != null) {
                 try {
+                    val imgW = image.width.coerceAtLeast(1)
+                    val imgH = image.height.coerceAtLeast(1)
                     val plane = image.planes[0]
                     val rowStride = plane.rowStride
-                    val pixelStride = plane.pixelStride
-                    val rowPadding = rowStride - pixelStride * screenW
+                    val pixelStride = plane.pixelStride.coerceAtLeast(1)
+                    val rowPadding = (rowStride - pixelStride * imgW).coerceAtLeast(0)
                     val bmp = Bitmap.createBitmap(
-                        screenW + rowPadding / pixelStride, screenH, Bitmap.Config.ARGB_8888
+                        imgW + rowPadding / pixelStride, imgH, Bitmap.Config.ARGB_8888
                     )
                     bmp.copyPixelsFromBuffer(plane.buffer)
                     val cropped = if (rowPadding == 0) bmp
-                        else Bitmap.createBitmap(bmp, 0, 0, screenW, screenH)
+                        else Bitmap.createBitmap(bmp, 0, 0, imgW, imgH)
                     if (cropped !== bmp) bmp.recycle()
                     val snapshot = cropped.copy(Bitmap.Config.ARGB_8888, false)
                     synchronized(bitmapLock) {
                         if (imageReader == null) {
-                            snapshot.recycle()
+                            snapshot?.recycle()
                             cropped.recycle()
                             return null
                         }
-                        lastBitmap?.recycle()
-                        lastBitmap = snapshot
-                        lastFrameAtMs = System.currentTimeMillis()
+                        if (snapshot != null) {
+                            lastBitmap?.recycle()
+                            lastBitmap = snapshot
+                            lastFrameAtMs = System.currentTimeMillis()
+                        }
                     }
                     return cropped
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     return null
                 } finally {
                     image.close()
@@ -157,9 +168,9 @@ class CaptureService : Service() {
             Thread.sleep(60)
         }
         return synchronized(bitmapLock) {
-            // Reject stale frames (>3s): acting on an old screen is worse than retrying.
+            // Static screens don't push new frames; keep reusing the last frame up to 15s while projection is live.
             val lb = lastBitmap ?: return@synchronized null
-            if (lb.isRecycled || System.currentTimeMillis() - lastFrameAtMs > 3000) null
+            if (lb.isRecycled || projection == null || System.currentTimeMillis() - lastFrameAtMs > 15_000L) null
             else lb.copy(Bitmap.Config.ARGB_8888, false)
         }
     }

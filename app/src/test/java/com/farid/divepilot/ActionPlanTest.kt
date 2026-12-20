@@ -576,6 +576,80 @@ class ImeInputHelperTest {
     }
 }
 
+class GeminiKeyResolverTest {
+    @Test fun prefersDedicatedKeyFirst() {
+        assertEquals(
+            "AIzaDEDICATED",
+            GeminiKeyResolver.resolve(
+                dedicatedKey = " AIzaDEDICATED ",
+                primaryKey = "AIzaPRIMARY",
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
+                poolKeys = listOf("AIzaPOOL")
+            )
+        )
+    }
+
+    @Test fun fallsBackToPrimaryOnGeminiUrlOrAizaPrefix() {
+        assertEquals(
+            "custom-gem-key",
+            GeminiKeyResolver.resolve(
+                dedicatedKey = "",
+                primaryKey = "custom-gem-key",
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
+                poolKeys = emptyList()
+            )
+        )
+        assertEquals(
+            "AIzaFROMPRIMARY",
+            GeminiKeyResolver.resolve(
+                dedicatedKey = "",
+                primaryKey = "AIzaFROMPRIMARY",
+                baseUrl = "https://api.groq.com/openai/v1",
+                poolKeys = emptyList()
+            )
+        )
+        assertEquals(
+            "",
+            GeminiKeyResolver.resolve(
+                dedicatedKey = "",
+                primaryKey = "gsk_groq_only",
+                baseUrl = "https://api.groq.com/openai/v1",
+                poolKeys = emptyList()
+            )
+        )
+    }
+
+    @Test fun fallsBackToBulkPoolKeyForLive() {
+        assertEquals(
+            "AIzaPOOL1",
+            GeminiKeyResolver.resolve(
+                dedicatedKey = "",
+                primaryKey = "gsk_groq",
+                baseUrl = "https://api.groq.com/openai/v1",
+                poolKeys = listOf("", " AIzaPOOL1 ", "AIzaPOOL2")
+            )
+        )
+    }
+
+    @Test fun fatalLiveCodesFailFastAndUrlsNeverDoubleAppend() {
+        assertTrue(LiveProtocol.isFatalClose(401, ""))
+        assertTrue(LiveProtocol.isFatalClose(403, "denied"))
+        assertTrue(LiveProtocol.isFatalClose(404, ""))
+        assertTrue(LiveProtocol.isFatalClose(1007, "invalid setup"))
+        assertFalse(LiveProtocol.isFatalClose(1006, "network drop"))
+        assertFalse(LiveProtocol.isFatalClose(1012, "audio send failed"))
+
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            FailoverPolicy.chatCompletionsUrl("https://generativelanguage.googleapis.com/v1beta/openai/")
+        )
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            FailoverPolicy.chatCompletionsUrl("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions/")
+        )
+    }
+}
+
 
 
 

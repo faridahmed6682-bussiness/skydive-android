@@ -84,6 +84,12 @@ object LiveProtocol {
             else -> "Live connection ব্যর্থ ($code) ${reason.take(80)}"
         }
     }
+
+    /** True for permanent config/auth/schema failures where retrying wastes time. */
+    fun isFatalClose(code: Int, reason: String): Boolean {
+        val r = reason.lowercase()
+        return code == 401 || code == 403 || code == 404 || code == 1007 || "not found" in r
+    }
 }
 
 /**
@@ -176,6 +182,12 @@ class GeminiLiveClient(
         // background voice must not silently die after a few drops.
         // A session that never established (bad key/model) still fails fast.
         val wasEstablished = everEstablished
+        if (!wasEstablished && LiveProtocol.isFatalClose(code, reason)) {
+            active.set(false); setupDone = false
+            log("❌ ${LiveProtocol.classifyClose(code, reason)} — fallback voice (recognizer/TTS) ব্যবহার হবে")
+            onState(false, "Live ব্যর্থ — fallback voice")
+            return
+        }
         if (wasEstablished || reconnectAttempts < 2) {
             val scheduledGen = generation.get()
             reconnectAttempts++
@@ -214,7 +226,9 @@ class GeminiLiveClient(
             setupDone = true; everEstablished = true; reconnectAttempts = 0
             log("✅ Gemini Live চালু ($model) — বাংলায় কথা বলুন, মাঝখানে থামিয়েও বলতে পারবেন")
             onState(true, "Gemini Live: $model")
-            startAudio(gen)
+            Thread {
+                if (gen == generation.get() && active.get()) startAudio(gen)
+            }.apply { name = "divepilot-live-audio-init"; isDaemon = true; start() }
             return
         }
         root.optJSONObject("sessionResumptionUpdate")?.let {
@@ -230,29 +244,37 @@ class GeminiLiveClient(
         }
         root.optJSONObject("toolCallCancellation")?.optJSONArray("ids")?.let { ids ->
             synchronized(cancelledCallIds) {
+                if (cancelledCallIds.size > 128) cancelledCallIds.clear()
                 for (i in 0 until ids.length()) cancelledCallIds.add(ids.optString(i))
             }
             onStopTask()
         }
         root.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
-            for (i in 0 until calls.length()) {
-                val call = calls.optJSONObject(i) ?: continue
-                val name = call.optString("name"); val id = call.optString("id")
-                synchronized(cancelledCallIds) { if (id in cancelledCallIds) continue }
-                val args = call.optJSONObject("args") ?: JSONObject()
-                val result = when (name) {
-                    "run_phone_task" -> {
-                        val goal = args.optString("goal").trim()
-                        if (goal.isBlank()) "কাজটা বোঝা যায়নি"
-                        else { log("🎙️ Live কাজ: $goal"); onGoal(goal) }
+            val snapshot = (0 until calls.length()).mapNotNull { calls.optJSONObject(it) }
+            if (snapshot.isNotEmpty()) {
+                Thread {
+                    for (call in snapshot) {
+                        if (gen != generation.get() || !active.get()) break
+                        val name = call.optString("name"); val id = call.optString("id")
+                        synchronized(cancelledCallIds) { if (id in cancelledCallIds) continue }
+                        val args = call.optJSONObject("args") ?: JSONObject()
+                        val result = when (name) {
+                            "run_phone_task" -> {
+                                val goal = args.optString("goal").trim()
+                                if (goal.isBlank()) "কাজটা বোঝা যায়নি"
+                                else { log("🎙️ Live কাজ: $goal"); onGoal(goal) }
+                            }
+                            "stop_phone_task" -> { onStopTask(); "কাজ থামানো হয়েছে, কথা চলতে পারে" }
+                            "training_scan" -> onTraining(args.optBoolean("start", true))
+                            else -> "অজানা টুল"
+                        }
+                        synchronized(cancelledCallIds) {
+                            if (id !in cancelledCallIds && gen == generation.get()) {
+                                ws?.send(LiveProtocol.toolResponseJson(id, name, result))
+                            }
+                        }
                     }
-                    "stop_phone_task" -> { onStopTask(); "কাজ থামানো হয়েছে, কথা চলতে পারে" }
-                    "training_scan" -> onTraining(args.optBoolean("start", true))
-                    else -> "অজানা টুল"
-                }
-                synchronized(cancelledCallIds) {
-                    if (id !in cancelledCallIds) ws?.send(LiveProtocol.toolResponseJson(id, name, result))
-                }
+                }.apply { name = "divepilot-live-tool"; isDaemon = true; start() }
             }
         }
         val sc = root.optJSONObject("serverContent") ?: return
@@ -334,21 +356,27 @@ class GeminiLiveClient(
         val minOut = AudioTrack.getMinBufferSize(
             24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(9600)
-        val t = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder().setSampleRate(24000)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
-            )
-            .setBufferSizeInBytes(minOut * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-        track = t; t.play()
+        val t = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder().setSampleRate(24000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
+                )
+                .setBufferSizeInBytes(minOut * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+                .also { it.play() }
+        } catch (_: Exception) {
+            log("❌ Speaker/AudioTrack চালু হয়নি — fallback voice ব্যবহার হবে")
+            stop(); return
+        }
+        track = t
         playThread = Thread {
             while (gen == generation.get() && active.get()) {
                 val item = try { playQueue.poll(200, TimeUnit.MILLISECONDS) }
@@ -368,14 +396,24 @@ class GeminiLiveClient(
             )
         } catch (_: Exception) { null }
         if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            try { rec?.release() } catch (_: Exception) {}
             log("❌ Mic চালু হয়নি — Mic অনুমতি দেখুন, fallback voice ব্যবহার হবে")
             stop(); return
         }
         recorder = rec
         if (AcousticEchoCanceler.isAvailable()) {
-            aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
+            try {
+                aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
+            } catch (_: Exception) {}
         }
-        rec.startRecording()
+        val started = try {
+            rec.startRecording()
+            rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+        } catch (_: Exception) { false }
+        if (!started) {
+            log("❌ Mic রেকর্ড শুরু করা যায়নি (অন্য app ব্যবহার করছে হতে পারে)")
+            stop(); return
+        }
         Thread {
             val buf = ByteArray(3200) // 100ms @16kHz PCM16
             while (gen == generation.get() && active.get() && setupDone) {
