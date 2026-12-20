@@ -309,7 +309,11 @@ class MainActivity : ComponentActivity() {
         onDebugOverlayChange = { checked ->
             settings.debugOverlay = checked
             updateState { it.copy(debugOverlay = checked) }
-            if (!checked) overlay.hideDebugElements()
+            if (!checked) {
+                overlay.hideDebugElements()
+                overlay.hidePointer()
+                overlay.hideMarker()
+            }
         },
         onOcrFallbackChange = { checked ->
             settings.ocrFallbackEnabled = checked

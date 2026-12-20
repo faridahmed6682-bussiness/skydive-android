@@ -419,7 +419,7 @@ fun HomeTab(
                 ToggleRow(
                     icon = Icons.Rounded.GridView,
                     title = "Portal UI Overlay (Debug)",
-                    subtitle = "বন্ধ রাখলে স্ক্রিনে e18/e20 বক্স দেখাবে না — তবুও ভেতরে নির্ভুল কাজ করবে",
+                    subtitle = "বন্ধ রাখুন (স্ক্রিন পরিষ্কার থাকবে) — চালু করলে কেবল ডিবাগের জন্য e# বক্স ও কার্সর দেখাবে",
                     checked = state.debugOverlay,
                     onCheckedChange = actions.onDebugOverlayChange,
                     testTag = "debug_overlay_switch"

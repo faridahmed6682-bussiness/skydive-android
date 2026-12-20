@@ -238,8 +238,8 @@ class Settings(context: Context) {
         get() = prefs.getString("omniParserUrl", "") ?: ""
         set(v) = prefs.edit().putString("omniParserUrl", v.trim()).apply()
     var debugOverlay: Boolean
-        get() = prefs.getBoolean("debugOverlayV2", false)
-        set(v) = prefs.edit().putBoolean("debugOverlayV2", v).apply()
+        get() = prefs.getBoolean("debugOverlayV3", false)
+        set(v) = prefs.edit().putBoolean("debugOverlayV3", v).apply()
     var ocrFallbackEnabled: Boolean
         get() = prefs.getBoolean("ocrFallbackEnabled", true)
         set(v) = prefs.edit().putBoolean("ocrFallbackEnabled", v).apply()

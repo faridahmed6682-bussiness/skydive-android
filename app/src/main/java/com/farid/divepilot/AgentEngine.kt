@@ -222,7 +222,7 @@ class AgentEngine(
                     w = size.first; h = size.second
                     if (settings.debugOverlay) overlay.showDebugElements(combinedElems)
                     val phaseLabel = plan.activeSubgoal?.let { "⚡ ${it.take(24)}" } ?: "দ্রুত দেখছি…"
-                    overlay.showStatus("⚡ ধাপ $step/$endStep — দ্রুত দেখছি…", showStop = true)
+                    overlay.showStatus("ধাপ $step/$endStep", showStop = true)
                     onStepUpdate(step, endStep, goal, phaseLabel)
                 } else {
                     val capture = CaptureService.instance
@@ -279,7 +279,7 @@ class AgentEngine(
                     }
                     if (settings.debugOverlay && !blackFrame) overlay.showDebugElements(combinedElems)
                     val phaseLabel = plan.activeSubgoal?.let { "🪂 ${it.take(24)}" } ?: "স্ক্রিন দেখছি…"
-                    overlay.showStatus("🪂 ধাপ $step/$endStep — দেখছি…", showStop = true)
+                    overlay.showStatus("ধাপ $step/$endStep", showStop = true)
                     onStepUpdate(step, endStep, goal, phaseLabel)
                 }
                 val tokenSaver = settings.tokenSaverEnabled
@@ -448,8 +448,12 @@ class AgentEngine(
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
-                    overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
-                    if (needsGate) Thread.sleep(100)
+                    if (needsGate) {
+                        overlay.showMarker(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
+                        Thread.sleep(100)
+                    } else if (settings.debugOverlay) {
+                        overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, action.reason.take(40))
+                    }
                 }
                 if (needsGate) {
                     val approved = awaitApproval(action, targetText)
@@ -467,10 +471,10 @@ class AgentEngine(
                     }
                 }
                 if (stopRequested) return
-                if (action.action in setOf("tap", "long_press", "type") &&
+                if (settings.debugOverlay && action.action in setOf("tap", "long_press", "type") &&
                     action.x in 0..1000 && action.y in 0..1000
                 ) overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
-                if (action.action == "swipe" || action.action.startsWith("scroll")) {
+                if (settings.debugOverlay && (action.action == "swipe" || action.action.startsWith("scroll"))) {
                     val sx = if (action.action == "swipe") action.x * w / 1000 else w / 2
                     val sy = if (action.action == "swipe") action.y * h / 1000
                         else if (action.action == "scroll_down") (h * 0.72f).toInt() else (h * 0.30f).toInt()
@@ -677,7 +681,7 @@ class AgentEngine(
                     return false
                 }
             }
-            if (action.x in 0..1000 && action.y in 0..1000 &&
+            if (settings.debugOverlay && action.x in 0..1000 && action.y in 0..1000 &&
                 action.action in setOf("tap", "long_press", "type")
             ) {
                 overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, step.targetLabel.take(30))

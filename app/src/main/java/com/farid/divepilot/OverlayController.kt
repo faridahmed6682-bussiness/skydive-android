@@ -197,39 +197,39 @@ class OverlayController(private val context: Context) {
                 val pill = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(14), dp(4), dp(4), dp(4))
-                    elevation = dp(8).toFloat()
+                    setPadding(dp(12), dp(2), dp(4), dp(2))
+                    elevation = dp(6).toFloat()
                     background = GradientDrawable().apply {
-                        cornerRadius = dp(24).toFloat()
-                        setColor(Color.parseColor("#EB070D18"))
+                        cornerRadius = dp(20).toFloat()
+                        setColor(Color.parseColor("#CC070D18"))
                         setStroke(dp(1), Color.parseColor("#3322D3EE"))
                     }
                 }
                 val label = TextView(context).apply {
                     setTextColor(Color.WHITE)
-                    textSize = 12.5f
+                    textSize = 11.5f
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.END
-                    maxWidth = dp(220)
+                    maxWidth = dp(160)
                 }
                 val stop = TextView(context).apply {
                     this.text = "STOP"
                     setTextColor(Color.parseColor("#FB7185"))
-                    textSize = 11f
+                    textSize = 10.5f
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
                     gravity = Gravity.CENTER
                     minWidth = dp(48)
                     minHeight = dp(48)
-                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
                     background = GradientDrawable().apply {
-                        cornerRadius = dp(18).toFloat()
+                        cornerRadius = dp(16).toFloat()
                         setColor(Color.parseColor("#2AFB7185"))
                         setStroke(dp(1), Color.parseColor("#66FB7185"))
                     }
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginStart = dp(8) }
+                    ).apply { marginStart = dp(6) }
                     contentDescription = "কাজ থামাও"
                     setOnClickListener {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -242,7 +242,7 @@ class OverlayController(private val context: Context) {
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     focusable = false
-                ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(38) }
+                ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(4) }
                 try {
                     wm.addView(pill, p)
                     statusPill = pill
@@ -252,7 +252,7 @@ class OverlayController(private val context: Context) {
             }
             statusText?.text = text
             statusStopBtn?.visibility = if (showStop) View.VISIBLE else View.GONE
-            statusPill?.setPadding(dp(14), dp(if (showStop) 4 else 8), dp(if (showStop) 4 else 14), dp(if (showStop) 4 else 8))
+            statusPill?.setPadding(dp(12), dp(if (showStop) 2 else 6), dp(if (showStop) 4 else 12), dp(if (showStop) 2 else 6))
         }
     }
 
