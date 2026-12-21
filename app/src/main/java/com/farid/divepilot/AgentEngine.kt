@@ -740,21 +740,32 @@ class AgentEngine(
                         continue
                     }
                 }
-                // Live re-ground right before SafetyGate, pointer animation, and click so shifted
-                // buttons (keyboard closed / banner appeared) still get hit dead-center.
+                // Live re-ground + magnetic snap right before SafetyGate, pointer animation, and click
+                // so shifted buttons or near-miss coordinates still hit dead-center.
                 var execAction = action
-                if (!visuallyGrounded && action.x in 0..1000 && action.y in 0..1000 &&
+                var liveElemsNow: List<ScreenElement> = emptyList()
+                val snapshotTargetElem = SmartBoundRetryPlanner.resolveElementForAction(action, combinedElems)
+                if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
-                    val regrounded = LiveRegrounder.reground(action, screenElems, a11y.screenElements())
-                    if (regrounded.moved) {
-                        log("🎯 Live re-ground: ${regrounded.matchedLabel.ifBlank { "element" }} (${action.x},${action.y}) → (${regrounded.action.x},${regrounded.action.y})")
+                    liveElemsNow = a11y.screenElements()
+                    if (!visuallyGrounded) {
+                        val regrounded = LiveRegrounder.reground(action, screenElems, liveElemsNow)
+                        if (regrounded.moved) {
+                            log("🎯 Live re-ground: ${regrounded.matchedLabel.ifBlank { "element" }} (${action.x},${action.y}) → (${regrounded.action.x},${regrounded.action.y})")
+                        }
+                        execAction = regrounded.action
                     }
-                    execAction = regrounded.action
+                    val snap = ClickPrecisionGuard.snapToExactLiveElement(execAction, snapshotTargetElem, liveElemsNow)
+                    if (snap.snapped) {
+                        log("🧲 মাউস স্ন্যাপ: ${snap.reason.ifBlank { "বাটন" }} (${execAction.x},${execAction.y}) → (${snap.action.x},${snap.action.y})")
+                    }
+                    execAction = snap.action
                 }
                 // Keyboard Recovery: if a non-keyboard tap targets a button hidden behind an open IME window,
                 // dismiss the keyboard cleanly first and re-ground onto the newly revealed button bounds.
-                val targetElemPre = SmartBoundRetryPlanner.resolveElementForAction(execAction, combinedElems)
+                val targetElemPre = SmartBoundRetryPlanner.resolveElementForAction(execAction, liveElemsNow.ifEmpty { combinedElems })
+                    ?: snapshotTargetElem
                 val (kbOpenPre, kbTopPre) = a11y.keyboardBoundsNorm()
                 if (execAction.action in setOf("tap", "long_press") &&
                     InputAndKeyboardPolicy.needsKeyboardDismissForTap(
@@ -778,9 +789,33 @@ class AgentEngine(
                     }
                     execAction = postKb.action
                 }
-                // Approval gate — hit-test the REAL element label under the target.
-                val targetText = if (execAction.x in 0..1000 && execAction.y in 0..1000)
-                    a11y.nodeTextAt(execAction.x * w / 1000, execAction.y * h / 1000) else ""
+                // Approval gate & Wrong-Target Guard — hit-test the REAL element label under the exact target pixel.
+                val targetPxX = if (execAction.x in 0..1000) ClickPrecisionGuard.normToPx(execAction.x, w) else -1
+                val targetPxY = if (execAction.y in 0..1000) ClickPrecisionGuard.normToPx(execAction.y, h) else -1
+                val targetText = if (targetPxX >= 0 && targetPxY >= 0) a11y.nodeTextAt(targetPxX, targetPxY) else ""
+                val expectedClickLabel = snapshotTargetElem?.label.orEmpty()
+                if (execAction.action in setOf("tap", "long_press") &&
+                    expectedClickLabel.isNotBlank() &&
+                    ClickPrecisionGuard.isWrongTargetCollision(expectedClickLabel, targetText)
+                ) {
+                    val freshElems = a11y.screenElements()
+                    val rescue = ClickPrecisionGuard.snapToExactLiveElement(execAction, snapshotTargetElem, freshElems)
+                    val rescuePxX = ClickPrecisionGuard.normToPx(rescue.action.x, w)
+                    val rescuePxY = ClickPrecisionGuard.normToPx(rescue.action.y, h)
+                    val rescueText = a11y.nodeTextAt(rescuePxX, rescuePxY)
+                    if (rescue.matchedElement != null &&
+                        !ClickPrecisionGuard.isWrongTargetCollision(expectedClickLabel, rescueText)
+                    ) {
+                        log("🧲 ভুল ক্লিক এড়িয়ে সঠিক বাটনে স্ন্যাপ: ${rescue.reason.ifBlank { expectedClickLabel }}")
+                        execAction = rescue.action
+                    } else {
+                        log("🛡️ ভুল ক্লিক আটকানো হয়েছে: '$expectedClickLabel' এর জায়গায় '$targetText' ছিল — আবার স্ক্রিন দেখছি")
+                        history.add("BLOCKED wrong click: intended '$expectedClickLabel' but screen showed '$targetText' at (${execAction.x},${execAction.y}); re-inspect the fresh screen before tapping")
+                        forceScreenshot = true
+                        step++
+                        continue
+                    }
+                }
                 if (taskCounter.isTracking && taskCounter.isComplete &&
                     execAction.action in setOf("tap", "enter") &&
                     taskCounter.matchesTargetAction(execAction, targetText.ifBlank { targetElemPre?.label.orEmpty() }, targetElemPre?.context.orEmpty())
@@ -815,7 +850,11 @@ class AgentEngine(
                     execAction.action in setOf("tap", "long_press", "type")
                 ) {
                     val label = if (needsGate || settings.debugOverlay) execAction.reason.take(40) else ""
-                    val glideMs = overlay.animatePointer(execAction.x * w / 1000, execAction.y * h / 1000, label)
+                    val glideMs = overlay.animatePointer(
+                        ClickPrecisionGuard.normToPx(execAction.x, w),
+                        ClickPrecisionGuard.normToPx(execAction.y, h),
+                        label
+                    )
                     if (glideMs > 0L) Thread.sleep((glideMs + 15L).coerceAtMost(330L))
                 }
                 if (needsGate) {
@@ -837,15 +876,18 @@ class AgentEngine(
                 if (!stealth() && execAction.action in setOf("tap", "long_press", "type") &&
                     execAction.x in 0..1000 && execAction.y in 0..1000
                 ) {
-                    overlay.pointerClick(execAction.x * w / 1000, execAction.y * h / 1000)
+                    overlay.pointerClick(
+                        ClickPrecisionGuard.normToPx(execAction.x, w),
+                        ClickPrecisionGuard.normToPx(execAction.y, h)
+                    )
                     Thread.sleep(45)
                 }
                 if (!stealth() && (execAction.action == "swipe" || execAction.action.startsWith("scroll"))) {
-                    val sx = if (execAction.action == "swipe") execAction.x * w / 1000 else w / 2
-                    val sy = if (execAction.action == "swipe") execAction.y * h / 1000
+                    val sx = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.x, w) else w / 2
+                    val sy = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.y, h)
                         else if (execAction.action == "scroll_down") (h * 0.72f).toInt() else (h * 0.30f).toInt()
-                    val ex = if (execAction.action == "swipe") execAction.x2 * w / 1000 else w / 2
-                    val ey = if (execAction.action == "swipe") execAction.y2 * h / 1000
+                    val ex = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.x2, w) else w / 2
+                    val ey = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.y2, h)
                         else if (execAction.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
                     val startGlideMs = overlay.animatePointer(sx, sy)
                     if (startGlideMs > 0L) Thread.sleep((startGlideMs + 10L).coerceAtMost(280L))
@@ -853,7 +895,7 @@ class AgentEngine(
                     if (sweepMs > 0L) Thread.sleep((sweepMs + 10L).coerceAtMost(280L))
                 }
                 val beforeSnap = a11y.screenSnapshot()
-                val res = execute(execAction, a11y, w, h)
+                val res = execute(execAction, a11y, w, h, targetElemPre)
                 val ok = res.ok
                 if (!stealth()) overlay.hideMarker()
                 val isBrowserNow = TapStrategy.isBrowserPackage(beforePkg)
@@ -906,17 +948,20 @@ class AgentEngine(
                             )
                             for (cand in candidates) {
                                 if (stopRequested) break
-                                val candLabel = a11y.nodeTextAt(cand.x * w / 1000, cand.y * h / 1000)
+                                val candPxX = ClickPrecisionGuard.normToPx(cand.x, w)
+                                val candPxY = ClickPrecisionGuard.normToPx(cand.y, h)
+                                val candLabel = a11y.nodeTextAt(candPxX, candPxY)
                                 if (settings.approveEveryTap ||
-                                    SafetyGate.needsApproval(execAction.copy(x = cand.x, y = cand.y), goal, candLabel)
+                                    SafetyGate.needsApproval(execAction.copy(x = cand.x, y = cand.y), goal, candLabel) ||
+                                    (expectedClickLabel.isNotBlank() && ClickPrecisionGuard.isWrongTargetCollision(expectedClickLabel, candLabel))
                                 ) {
                                     continue
                                 }
                                 log("🎯 স্মার্ট বাউন্ড রিট্রাই: ${cand.strategy} (${cand.x},${cand.y})")
                                 val retried = awaitGesture { done ->
                                     a11y.tap(
-                                        (cand.x.coerceIn(0, 1000) * w / 1000f),
-                                        (cand.y.coerceIn(0, 1000) * h / 1000f),
+                                        candPxX.toFloat(),
+                                        candPxY.toFloat(),
                                         false,
                                         done
                                     )
@@ -1471,23 +1516,34 @@ class AgentEngine(
 
     private data class ExecResult(val ok: Boolean, val viaNodeClick: Boolean = false)
 
-    private fun execute(action: AgentAction, a11y: PilotAccessibilityService, w: Int, h: Int): ExecResult {
-        fun px(v: Int, total: Int) = (v.coerceIn(0, 1000) * total / 1000f)
+    private fun execute(
+        action: AgentAction,
+        a11y: PilotAccessibilityService,
+        w: Int,
+        h: Int,
+        expectedElem: ScreenElement? = null
+    ): ExecResult {
+        fun px(v: Int, total: Int) = ClickPrecisionGuard.normToPx(v, total).toFloat()
         return when (action.action) {
             "tap", "long_press" -> {
                 if (action.x !in 0..1000 || action.y !in 0..1000) ExecResult(false)
                 else {
-                    val tx = action.x * w / 1000
-                    val ty = action.y * h / 1000
+                    val tx = ClickPrecisionGuard.normToPx(action.x, w)
+                    val ty = ClickPrecisionGuard.normToPx(action.y, h)
                     val touchFirst = action.action == "long_press" || TapStrategy.preferTouchGesture(
                         PilotAccessibilityService.currentPackage,
                         a11y.isInsideWebViewAt(tx, ty)
                     )
-                    if (!touchFirst && a11y.clickAt(tx, ty)) {
+                    if (!touchFirst && expectedElem != null &&
+                        (expectedElem.resId.isNotBlank() || expectedElem.label.length >= 2) &&
+                        a11y.clickMatchingNode(expectedElem.resId, expectedElem.label, tx, ty)
+                    ) {
+                        ExecResult(true, viaNodeClick = true)
+                    } else if (!touchFirst && a11y.clickAt(tx, ty)) {
                         ExecResult(true, viaNodeClick = true)
                     } else {
                         ExecResult(awaitGesture { done ->
-                            a11y.tap(px(action.x, w), px(action.y, h), action.action == "long_press", done)
+                            a11y.tap(tx.toFloat(), ty.toFloat(), action.action == "long_press", done)
                         })
                     }
                 }
@@ -1496,12 +1552,12 @@ class AgentEngine(
                 if (action.text.isBlank()) {
                     log("⌨️ খালি লেখা — field মুছব না"); return ExecResult(false)
                 }
-                val tx = if (action.x in 0..1000) action.x * w / 1000 else -1
-                val ty = if (action.y in 0..1000) action.y * h / 1000 else -1
+                val tx = if (action.x in 0..1000) ClickPrecisionGuard.normToPx(action.x, w) else -1
+                val ty = if (action.y in 0..1000) ClickPrecisionGuard.normToPx(action.y, h) else -1
                 // Only tap first when the target really is an editable field —
                 // never let a "type" action press a Send/Submit button.
                 if (tx >= 0 && ty >= 0 && a11y.isEditableAt(tx, ty)) {
-                    awaitGesture { done -> a11y.tap(px(action.x, w), px(action.y, h), false, done) }
+                    awaitGesture { done -> a11y.tap(tx.toFloat(), ty.toFloat(), false, done) }
                     Thread.sleep(260)
                 }
                 if (a11y.focusedIsPassword()) {

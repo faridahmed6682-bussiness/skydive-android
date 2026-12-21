@@ -1209,3 +1209,182 @@ object SmartBoundRetryPlanner {
     }
 }
 
+data class SnapResult(
+    val action: AgentAction,
+    val snapped: Boolean,
+    val reason: String = "",
+    val matchedElement: ScreenElement? = null
+)
+
+/**
+ * High-precision mouse & click guard preventing wrong taps caused by:
+ * - Partially scrolled off-screen bounds clamping to screen edges
+ * - Integer truncation drift on small icons
+ * - Near-miss visual coordinates landing just outside a button
+ * - Sudden layout shifts / popups replacing the intended button right before click
+ */
+object ClickPrecisionGuard {
+    private val nonWordRe = Regex("""[^\p{L}\p{N}\s]+""")
+    private val wsRe = Regex("""\s+""")
+
+    /** Rounded normalized (0..1000) -> pixel conversion to eliminate truncation drift on small targets. */
+    fun normToPx(v: Int, total: Int): Int =
+        Math.round(v.coerceIn(0, 1000) * total / 1000f).coerceIn(0, (total - 1).coerceAtLeast(0))
+
+    /**
+     * Clip element bounds to the visible screen rectangle and return normalized
+     * [left, top, right, bottom, cx, cy] anchored to the VISIBLE center — never off-screen edges.
+     */
+    fun visibleNormalizedBounds(
+        left: Int, top: Int, right: Int, bottom: Int,
+        screenW: Int, screenH: Int
+    ): IntArray? {
+        if (screenW <= 0 || screenH <= 0) return null
+        val vl = left.coerceIn(0, screenW)
+        val vt = top.coerceIn(0, screenH)
+        val vr = right.coerceIn(0, screenW)
+        val vb = bottom.coerceIn(0, screenH)
+        if (vr <= vl || vb <= vt) return null
+        val nL = Math.round(vl * 1000f / screenW).coerceIn(0, 1000)
+        val nT = Math.round(vt * 1000f / screenH).coerceIn(0, 1000)
+        val nR = Math.round(vr * 1000f / screenW).coerceIn(0, 1000)
+        val nB = Math.round(vb * 1000f / screenH).coerceIn(0, 1000)
+        val nCx = Math.round(((vl + vr) * 0.5f) * 1000f / screenW).coerceIn(0, 1000)
+        val nCy = Math.round(((vt + vb) * 0.5f) * 1000f / screenH).coerceIn(0, 1000)
+        return intArrayOf(nL, nT, nR, nB, nCx, nCy)
+    }
+
+    private fun normalizeLabel(raw: String): String =
+        wsRe.replace(nonWordRe.replace(raw.lowercase(), " "), " ").trim()
+
+    private fun hasMeaningfulText(raw: String): Boolean {
+        val norm = normalizeLabel(raw)
+        return norm.length >= 2 && norm.any { it.isLetterOrDigit() }
+    }
+
+    /** True when two element labels plausibly refer to the same UI target (supports Bengali + English). */
+    fun labelsCompatible(expected: String, actual: String): Boolean {
+        val e = normalizeLabel(expected)
+        val a = normalizeLabel(actual)
+        if (e.isEmpty() || a.isEmpty()) return true
+        if (e == a || e in a || a in e) return true
+        val eTokens = e.split(' ').filter { it.length >= 2 }.toSet()
+        val aTokens = a.split(' ').filter { it.length >= 2 }.toSet()
+        if (eTokens.isEmpty() || aTokens.isEmpty()) return false
+        return eTokens.any { it in aTokens }
+    }
+
+    /**
+     * True when a labeled tap is about to hit a completely different labeled control
+     * (e.g. popup/ad/shift put "Cancel"/"Remove" where "Send"/"Add Friend" used to be).
+     */
+    fun isWrongTargetCollision(expectedLabel: String, actualLabel: String): Boolean {
+        if (!hasMeaningfulText(expectedLabel) || !hasMeaningfulText(actualLabel)) return false
+        return !labelsCompatible(expectedLabel, actualLabel)
+    }
+
+    /** Squared distance from point (px, py) to axis-aligned box [l..r, t..b] (0 if inside). */
+    private fun distSqToBox(px: Int, py: Int, l: Int, t: Int, r: Int, b: Int): Int {
+        val dx = when {
+            px < l -> l - px
+            px > r -> px - r
+            else -> 0
+        }
+        val dy = when {
+            py < t -> t - py
+            py > b -> py - b
+            else -> 0
+        }
+        return dx * dx + dy * dy
+    }
+
+    /**
+     * Magnetically snap a tap/long_press/type coordinate to the exact live clickable/input node:
+     * 1) If [expectedElement] has a resId/label, snap to the closest matching live control (<= 140 norm shift).
+     * 2) If pure visual tap (no targetId) lands just outside (<= 26 norm) a small button/input on empty space,
+     *    snap dead-center onto that button so near-miss clicks never hit dead background.
+     */
+    fun snapToExactLiveElement(
+        action: AgentAction,
+        expectedElement: ScreenElement?,
+        liveElems: List<ScreenElement>,
+        maxIdentityShiftNorm: Int = 140,
+        maxMagneticGapNorm: Int = 26
+    ): SnapResult {
+        if (action.action !in setOf("tap", "long_press", "type") ||
+            action.x !in 0..1000 || action.y !in 0..1000 || liveElems.isEmpty()
+        ) {
+            return SnapResult(action, snapped = false)
+        }
+        val interactive = liveElems.filter {
+            (it.kind == "button" || it.kind == "input") && !it.state.contains("disabled")
+        }
+        if (interactive.isEmpty()) return SnapResult(action, snapped = false)
+
+        val maxShiftSq = maxIdentityShiftNorm * maxIdentityShiftNorm
+        if (expectedElement != null) {
+            val expRes = expectedElement.resId.trim()
+            val expLabel = expectedElement.label.trim()
+            if (expRes.isNotEmpty() || expLabel.length >= 2) {
+                val matches = interactive.filter { el ->
+                    val resOk = expRes.isNotEmpty() && el.resId.trim().equals(expRes, ignoreCase = true)
+                    val labelOk = expLabel.length >= 2 && labelsCompatible(expLabel, el.label)
+                    when {
+                        expRes.isNotEmpty() && expLabel.length >= 2 -> resOk && labelOk
+                        expRes.isNotEmpty() -> resOk
+                        else -> labelOk
+                    }
+                }
+                val best = matches.minByOrNull { el ->
+                    val dx = el.cx - action.x
+                    val dy = el.cy - action.y
+                    dx * dx + dy * dy
+                }
+                if (best != null) {
+                    val dx = best.cx - action.x
+                    val dy = best.cy - action.y
+                    if (dx * dx + dy * dy <= maxShiftSq) {
+                        val moved = dx * dx + dy * dy > 16
+                        return SnapResult(
+                            action = action.copy(x = best.cx, y = best.cy, targetId = best.id),
+                            snapped = moved,
+                            reason = best.label.ifBlank { best.resId },
+                            matchedElement = best
+                        )
+                    }
+                }
+            }
+        }
+
+        // Pure visual coordinate tap: if already inside an enabled interactive button, keep exact target
+        val alreadyInside = interactive.any { el ->
+            action.x in el.left..el.right && action.y in el.top..el.bottom
+        }
+        if (alreadyInside) return SnapResult(action, snapped = false)
+
+        // Near-miss magnetic snap onto closest small/medium interactive element within gap radius
+        val maxGapSq = maxMagneticGapNorm * maxMagneticGapNorm
+        val nearest = interactive
+            .filter { el ->
+                val bw = (el.right - el.left).coerceAtLeast(1)
+                val bh = (el.bottom - el.top).coerceAtLeast(1)
+                bw * bh < 180_000 // never magnetically snap onto giant full-screen containers
+            }
+            .map { el -> el to distSqToBox(action.x, action.y, el.left, el.top, el.right, el.bottom) }
+            .filter { (_, dSq) -> dSq in 1..maxGapSq }
+            .minByOrNull { (_, dSq) -> dSq }
+            ?.first
+
+        if (nearest != null) {
+            return SnapResult(
+                action = action.copy(x = nearest.cx, y = nearest.cy, targetId = nearest.id),
+                snapped = true,
+                reason = nearest.label.ifBlank { nearest.resId.ifBlank { nearest.id } },
+                matchedElement = nearest
+            )
+        }
+        return SnapResult(action, snapped = false)
+    }
+}
+
+

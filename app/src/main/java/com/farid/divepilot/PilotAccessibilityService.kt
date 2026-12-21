@@ -146,11 +146,73 @@ class PilotAccessibilityService : AccessibilityService() {
         return candidateRoots().any { walk(it) }
     }
 
-    /** Accessibility click on the real clickable node under a point across active and popup windows. */
+    /** Accessibility click on the real enabled clickable node under a point across active and popup windows. */
     fun clickAt(px: Int, py: Int): Boolean {
         for (root in candidateRoots()) {
             val node = deepestAt(root, px, py) ?: continue
-            if (hasClickAction(node) && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            if (node.isEnabled && hasClickAction(node) && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Clicks the exact live enabled clickable node matching [resId]/[label] closest to (px, py).
+     * Immune to minor pixel drift, rounded edges, and adjacent sibling overlap.
+     */
+    fun clickMatchingNode(resId: String, label: String, px: Int, py: Int, maxDistPx: Int = 140): Boolean {
+        val wantRes = resId.trim()
+        val wantLabel = label.trim()
+        if (wantRes.isEmpty() && wantLabel.length < 2) return false
+        val (screenW, screenH) = realScreenSize()
+        val maxDistSq = maxDistPx.toLong() * maxDistPx.toLong()
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestDistSq = Long.MAX_VALUE
+
+        fun walk(node: AccessibilityNodeInfo) {
+            if (!node.isPassword && node.isVisibleToUser && node.isEnabled && hasClickAction(node)) {
+                val bounds = android.graphics.Rect()
+                node.getBoundsInScreen(bounds)
+                if (bounds.intersect(0, 0, screenW, screenH) && bounds.width() > 0 && bounds.height() > 0) {
+                    val hugeContainer = bounds.width() > screenW * 0.85 && bounds.height() > screenH * 0.80
+                    if (!hugeContainer) {
+                        val nodeRes = shortResId(node.viewIdResourceName)
+                        val directLabel = listOfNotNull(
+                            node.text?.toString()?.trim(),
+                            node.contentDescription?.toString()?.trim(),
+                            nodeHint(node)?.trim()
+                        ).firstOrNull { !it.isNullOrEmpty() }.orEmpty()
+                        val nodeLabel = directLabel.ifEmpty { firstDescendantLabel(node) }
+                        val resOk = wantRes.isNotEmpty() && nodeRes.equals(wantRes, ignoreCase = true)
+                        val labelOk = wantLabel.length >= 2 && ClickPrecisionGuard.labelsCompatible(wantLabel, nodeLabel)
+                        val matched = when {
+                            wantRes.isNotEmpty() && wantLabel.length >= 2 -> resOk && labelOk
+                            wantRes.isNotEmpty() -> resOk
+                            else -> labelOk
+                        }
+                        if (matched) {
+                            val dx = (bounds.centerX() - px).toLong()
+                            val dy = (bounds.centerY() - py).toLong()
+                            val dSq = dx * dx + dy * dy
+                            if (dSq <= maxDistSq && dSq < bestDistSq) {
+                                bestDistSq = dSq
+                                bestNode = node
+                            }
+                        }
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)
+            }
+        }
+        for (root in candidateRoots(screenH)) {
+            walk(root)
+            bestNode?.let { if (it.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true }
+            bestNode = null
+            bestDistSq = Long.MAX_VALUE
         }
         return false
     }
@@ -336,14 +398,16 @@ class PilotAccessibilityService : AccessibilityService() {
         val bounds = android.graphics.Rect()
         node.getBoundsInScreen(bounds)
         if (!bounds.contains(px, py)) return null
+        val (screenW, screenH) = realScreenSize()
         var best: AccessibilityNodeInfo? = null
         var bestArea = Long.MAX_VALUE
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             val cand = deepestAt(child, px, py) ?: continue
-            if (cand.isVisibleToUser && (hasClickAction(cand) || cand.isEditable)) {
+            if (cand.isVisibleToUser && cand.isEnabled && (hasClickAction(cand) || cand.isEditable)) {
                 val cb = android.graphics.Rect()
                 cand.getBoundsInScreen(cb)
+                cb.intersect(0, 0, screenW, screenH)
                 val area = cb.width().toLong().coerceAtLeast(1L) * cb.height().toLong().coerceAtLeast(1L)
                 if (area <= bestArea) {
                     best = cand
@@ -352,7 +416,7 @@ class PilotAccessibilityService : AccessibilityService() {
             }
         }
         if (best != null) return best
-        return if (node.isVisibleToUser && (hasClickAction(node) || node.isEditable)) node else null
+        return if (node.isVisibleToUser && node.isEnabled && (hasClickAction(node) || node.isEditable)) node else null
     }
 
     private fun isEditableOrSettable(node: AccessibilityNodeInfo): Boolean =
@@ -654,25 +718,30 @@ class PilotAccessibilityService : AccessibilityService() {
                 nextContext = directLabel
             }
             if (visible && (label.isNotEmpty() || clickable || node.isEditable)) {
-                val left = (bounds.left * 1000 / screenW).coerceIn(0, 1000)
-                val top = (bounds.top * 1000 / screenH).coerceIn(0, 1000)
-                val right = (bounds.right * 1000 / screenW).coerceIn(0, 1000)
-                val bottom = (bounds.bottom * 1000 / screenH).coerceIn(0, 1000)
-                val cx = (bounds.centerX() * 1000 / screenW).coerceIn(0, 1000)
-                val cy = (bounds.centerY() * 1000 / screenH).coerceIn(0, 1000)
-                val kind = when {
-                    node.isEditable -> "input"
-                    clickable -> "button"
-                    else -> "text"
-                }
-                val ctx = if ((clickable || node.isEditable) &&
-                    nextContext.isNotBlank() &&
-                    !nextContext.equals(label, ignoreCase = true)
-                ) nextContext.take(36) else ""
-                val sig = "$kind|$cx|$cy|$label|$resId"
-                if (seen.add(sig)) {
-                    val id = "e${out.size + 1}"
-                    out.add(ScreenElement(id, kind, label, cx, cy, left, top, right, bottom, resId, state, ctx))
+                val norm = ClickPrecisionGuard.visibleNormalizedBounds(
+                    bounds.left, bounds.top, bounds.right, bounds.bottom, screenW, screenH
+                )
+                if (norm != null) {
+                    val left = norm[0]
+                    val top = norm[1]
+                    val right = norm[2]
+                    val bottom = norm[3]
+                    val cx = norm[4]
+                    val cy = norm[5]
+                    val kind = when {
+                        node.isEditable -> "input"
+                        clickable -> "button"
+                        else -> "text"
+                    }
+                    val ctx = if ((clickable || node.isEditable) &&
+                        nextContext.isNotBlank() &&
+                        !nextContext.equals(label, ignoreCase = true)
+                    ) nextContext.take(36) else ""
+                    val sig = "$kind|$cx|$cy|$label|$resId"
+                    if (seen.add(sig)) {
+                        val id = "e${out.size + 1}"
+                        out.add(ScreenElement(id, kind, label, cx, cy, left, top, right, bottom, resId, state, ctx))
+                    }
                 }
             }
         }

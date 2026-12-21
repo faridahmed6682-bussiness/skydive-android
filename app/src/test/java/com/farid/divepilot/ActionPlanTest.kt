@@ -1861,6 +1861,47 @@ class FreeTierRoutingAndServicesTest {
         )
     }
 
+    @Test fun clickPrecisionGuardPreventsWrongClicksAndSnapsNearMisses() {
+        // Off-screen scrolled button clips to visible center instead of status bar (y=0)
+        val clipped = ClickPrecisionGuard.visibleNormalizedBounds(100, -220, 500, 100, 1000, 2000)
+        assertNotNull(clipped)
+        assertEquals(0, clipped!![1])
+        assertEquals(50, clipped[3])
+        assertEquals(25, clipped[5]) // visible center (0..50), NOT off-screen center
+
+        // Rounded coordinate conversion avoids truncation drift
+        assertEquals(540, ClickPrecisionGuard.normToPx(500, 1080))
+        assertEquals(1079, ClickPrecisionGuard.normToPx(1000, 1080))
+
+        // Wrong-target collision detection (English & Bengali)
+        assertTrue(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", "Cancel"))
+        assertTrue(ClickPrecisionGuard.isWrongTargetCollision("পাঠান", "বাতিল"))
+        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", "Nusrat Add Friend"))
+        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Send", "Send message"))
+        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", ""))
+
+        // Magnetic snap pulls near-miss visual tap dead-center onto nearby button
+        val btn = ScreenElement("e1", "button", "Add Friend", 700, 500, 620, 470, 780, 530, resId = "btn_add")
+        val nearMiss = ClickPrecisionGuard.snapToExactLiveElement(
+            AgentAction("tap", x = 605, y = 500),
+            expectedElement = null,
+            liveElems = listOf(btn)
+        )
+        assertTrue(nearMiss.snapped)
+        assertEquals(700, nearMiss.action.x)
+        assertEquals(500, nearMiss.action.y)
+
+        // Shifted expected button snaps to new location by identity (resId + label)
+        val shiftedBtn = btn.copy(cx = 700, cy = 580, top = 550, bottom = 610)
+        val shiftedSnap = ClickPrecisionGuard.snapToExactLiveElement(
+            AgentAction("tap", x = 700, y = 500, targetId = "e1"),
+            expectedElement = btn,
+            liveElems = listOf(shiftedBtn)
+        )
+        assertTrue(shiftedSnap.snapped)
+        assertEquals(580, shiftedSnap.action.y)
+    }
+
     @Test fun decisionProtocolBuildsPayloadsAndParsesNoulProbability() {
         val action = AgentAction("tap", x = 500, y = 700, reason = "Confirm payment")
         val safetyJson = DecisionProtocol.buildSafetyPayload(
