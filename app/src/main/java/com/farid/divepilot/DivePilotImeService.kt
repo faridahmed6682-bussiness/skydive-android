@@ -861,7 +861,13 @@ class DivePilotImeService : InputMethodService() {
                     mainHandler.postDelayed(repeatRunnable, 360L)
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
+                    v.isPressed = false
+                    mainHandler.removeCallbacks(repeatRunnable)
+                    v.performClick()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
                     v.isPressed = false
                     mainHandler.removeCallbacks(repeatRunnable)
                     true

@@ -33,6 +33,22 @@ object DecisionProtocol {
     const val CLEARLY_DONE_THRESHOLD = 0.90
     const val CLEARLY_NOT_DONE_THRESHOLD = 0.15
 
+    private val candidateRiskRegex = Regex(
+        """(pay|buy|order|purchase|checkout|send|transfer|confirm|submit|delete|remove|uninstall|reset|erase|clear|logout|sign\s*out|password|passcode|otp|pin|cvv|card|bank|bkash|nagad|rocket|wallet|bill|fee|charge|subscribe|cancel|block|report|টাকা|পেমেন্ট|অর্ডার|কিন|পাঠা|ডিলিট|মুছ|রিমুভ|পাসওয়ার্ড|পাসওয়ার্ড|পিন|ওটিপি|কোড|বাতিল|কনফার্ম|সাবমিট|বিল|লগআউট|ব্যাংক|অ্যাকাউন্ট|বিকাশ|নগদ|রকেট|ট্রান্সফার)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Avoids paying a network round-trip on obvious safe navigation taps (e.g. Search, People, Home, Next).
+     * Runs Gemini Decisions API safety guard only when labels/reasons hint at irreversible or sensitive actions.
+     */
+    fun shouldCheckSafety(action: AgentAction, goal: String, targetText: String): Boolean {
+        if (action.action !in setOf("tap", "long_press", "type", "enter")) return false
+        if (action.sensitive) return true
+        val combined = "$targetText ${action.reason} ${action.text} $goal"
+        return candidateRiskRegex.containsMatchIn(combined)
+    }
+
     fun esc(s: String): String = buildString(s.length + 8) {
         for (c in s) when (c) {
             '"' -> append("\\\"")
@@ -107,10 +123,10 @@ object DecisionProtocol {
 object GeminiDecisionClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .writeTimeout(4, TimeUnit.SECONDS)
-        .callTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .writeTimeout(2, TimeUnit.SECONDS)
+        .callTimeout(4, TimeUnit.SECONDS)
         .build()
 
     private val backoffUntilMs = AtomicLong(0L)

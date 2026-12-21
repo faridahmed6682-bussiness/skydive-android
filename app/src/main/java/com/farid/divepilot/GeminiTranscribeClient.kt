@@ -74,6 +74,32 @@ object TranscribeProtocol {
         return null
     }
 
+    /**
+     * Merges progressive/interim STT updates without duplicating overlapping prefixes
+     * (e.g. "ফেস" -> "ফেসবুক" -> "ফেসবুকে খোলো" collapses to "ফেসবুকে খোলো").
+     */
+    fun mergeTranscriptChunk(parts: MutableList<String>, rawChunk: String) {
+        val chunk = rawChunk.trim()
+        if (chunk.isBlank()) return
+        if (parts.isEmpty()) {
+            parts.add(chunk)
+            return
+        }
+        val combined = parts.joinToString(" ")
+        if (chunk == combined || combined.startsWith(chunk)) return
+        if (chunk.startsWith(combined)) {
+            parts.clear()
+            parts.add(chunk)
+            return
+        }
+        val last = parts.last()
+        when {
+            chunk == last || last.startsWith(chunk) -> return
+            chunk.startsWith(last) -> parts[parts.lastIndex] = chunk
+            else -> parts.add(chunk)
+        }
+    }
+
     private fun unescapeBasic(s: String): String =
         s.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
 }
@@ -154,7 +180,7 @@ object GeminiTranscribeClient {
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             parseLiveTranscript(text)?.let { chunk ->
                                 synchronized(transcriptParts) {
-                                    if (transcriptParts.lastOrNull() != chunk) transcriptParts.add(chunk)
+                                    TranscribeProtocol.mergeTranscriptChunk(transcriptParts, chunk)
                                 }
                             }
                             if (text.contains("turnComplete") || text.contains("final")) {

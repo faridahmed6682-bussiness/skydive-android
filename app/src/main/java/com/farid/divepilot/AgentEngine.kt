@@ -631,11 +631,11 @@ class AgentEngine(
                             if (fastDecision != null && fastDecision.clearlyDone) {
                                 log("⚡ Decision Verifier (${fastDecision.model}): কাজ সম্পন্ন (${(fastDecision.probability * 100).toInt()}%) • ${fastDecision.elapsedMs}ms")
                             } else {
-                                val verifyShot = if (CaptureService.instance != null && !blackFrame) {
-                                    val cap = CaptureService.instance!!
+                                val verifyCap = if (!blackFrame) CaptureService.instance else null
+                                val verifyShot = if (verifyCap != null) {
                                     val needHide = !stealth() || settings.showBubble
                                     if (needHide) overlay.prepareForCapture()
-                                    val bmp = cap.captureBitmap()
+                                    val bmp = verifyCap.captureBitmap()
                                     if (needHide) overlay.restoreAfterCapture()
                                     if (bmp != null) {
                                         val j = ModelClient.screenshotBase64(bmp, liveAfter, maxDetail = true)
@@ -794,15 +794,16 @@ class AgentEngine(
                 var needsGate = settings.approveEveryTap && execAction.action in setOf("tap", "long_press", "type") ||
                     SafetyGate.needsApproval(execAction, goal, targetText) ||
                     (execAction.action == "type" && a11y.focusedIsPassword())
-                if (!needsGate && execAction.action in setOf("tap", "long_press", "type", "enter") &&
-                    (targetText.isNotBlank() || execAction.reason.isNotBlank()) &&
+                val effectiveTargetLabel = targetText.ifBlank { targetElemPre?.label.orEmpty() }
+                if (!needsGate &&
+                    DecisionProtocol.shouldCheckSafety(execAction, goal, effectiveTargetLabel) &&
                     settings.geminiKey().isNotBlank() && GeminiDecisionClient.isAvailable()
                 ) {
                     val decision = GeminiDecisionClient.evaluateSafetyGate(
                         apiKey = settings.geminiKey(),
                         goal = goal,
                         action = execAction,
-                        targetText = targetText.ifBlank { targetElemPre?.label.orEmpty() },
+                        targetText = effectiveTargetLabel,
                         screenSnippet = uiPayload
                     )
                     if (decision != null && decision.isRisky) {

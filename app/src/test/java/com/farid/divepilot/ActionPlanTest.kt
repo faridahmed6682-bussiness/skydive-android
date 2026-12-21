@@ -1865,6 +1865,25 @@ class FreeTierRoutingAndServicesTest {
             """{"serverContent":{"inputTranscription":{"text":"ফেসবুকে নোটিফিকেশন দেখাও"}}}"""
         )
         assertEquals("ফেসবুকে নোটিফিকেশন দেখাও", transcript)
+
+        // Progressive interim updates collapse cleanly without duplicating prefixes
+        val parts = mutableListOf<String>()
+        TranscribeProtocol.mergeTranscriptChunk(parts, "ফেস")
+        TranscribeProtocol.mergeTranscriptChunk(parts, "ফেসবুক")
+        TranscribeProtocol.mergeTranscriptChunk(parts, "ফেসবুকে খোলো")
+        TranscribeProtocol.mergeTranscriptChunk(parts, "ফেসবুকে")
+        assertEquals("ফেসবুকে খোলো", parts.joinToString(" "))
+
+        // Separate finalized segments stay joined
+        val segs = mutableListOf<String>()
+        TranscribeProtocol.mergeTranscriptChunk(segs, "Open YouTube")
+        TranscribeProtocol.mergeTranscriptChunk(segs, "play music")
+        assertEquals("Open YouTube play music", segs.joinToString(" "))
+
+        // Decision Guard skips routine safe navigation taps and checks risky/sensitive actions
+        assertFalse(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "Tap People tab"), "Find friends", "People"))
+        assertTrue(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "Proceed"), "Pay bill", "Confirm"))
+        assertTrue(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "টাকা পাঠাও"), "bKash", "Send"))
     }
 }
 
