@@ -1536,10 +1536,11 @@ class GeminiKeyResolverTest {
         assertFalse(SkillPrivacy.isSafeRule("Call 123456 now for help."))
         assertFalse(SkillPrivacy.isSafeRule("Contact user@example.com for access."))
 
-        // Raised limits
-        assertEquals(10 * 1024 * 1024, SkillPackStore.MAX_PACK_BYTES)
-        assertEquals(20 * 1024 * 1024, SkillPackStore.MAX_TOTAL_BYTES)
-        assertEquals(25_000, SkillPackStore.MAX_REMOTE_RULES)
+        // Raised limits for 1M scale & 200 packs
+        assertEquals(25 * 1024 * 1024, SkillPackStore.MAX_PACK_BYTES)
+        assertEquals(250L * 1024L * 1024L, SkillPackStore.MAX_TOTAL_BYTES)
+        assertEquals(1_000_000, SkillPackStore.MAX_REMOTE_RULES)
+        assertEquals(200, SkillPackStore.MAX_PACK_FILES)
 
         // Multi-pack comma/newline URL parsing (HTTPS only)
         val urls = SkillPackCodec.resolvePackUrls(
@@ -1577,7 +1578,8 @@ class GeminiKeyResolverTest {
                 "02_social_networking.json",
                 "03_short_video_streaming.json",
                 "06_ecommerce_shopping.json",
-                "15_bangladesh_south_asia_apps.json"
+                "15_bangladesh_south_asia_apps.json",
+                "16_chat_messaging_etiquette.json"
             ],
             "routes": {
                 "com.custom.social": ["02_social_networking.json"],
@@ -1586,7 +1588,7 @@ class GeminiKeyResolverTest {
         }"""
         val manifest = SkillPackCodec.decodeManifest(rawManifest, baseUrl)!!
         assertEquals(listOf("https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/01_universal_core.json"), manifest.coreUrls)
-        assertEquals(5, manifest.allPackUrls.size)
+        assertEquals(6, manifest.allPackUrls.size)
         assertEquals(1, manifest.routes.size) // insecure http route dropped
 
         // Simulate core pack already cached locally
@@ -1597,10 +1599,14 @@ class GeminiKeyResolverTest {
             listOf("https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/02_social_networking.json"),
             AppPackRouter.selectPacksForApp(withCoreLoaded, "com.custom.social")
         )
-        // Category fallback match for Facebook & YouTube & Daraz
+        // Category fallback match for Facebook & YouTube & Daraz & Chat goal
         assertEquals(
             listOf("https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/02_social_networking.json"),
             AppPackRouter.selectPacksForApp(withCoreLoaded, "com.facebook.katana", "ফ্রেন্ড রিকোয়েস্ট")
+        )
+        assertTrue(
+            AppPackRouter.selectPacksForApp(withCoreLoaded, "com.facebook.orca", "রিপ্লাই চ্যাট পাঠাও")
+                .any { it.endsWith("16_chat_messaging_etiquette.json") }
         )
         assertEquals(
             listOf("https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/03_short_video_streaming.json"),
@@ -1624,6 +1630,68 @@ class GeminiKeyResolverTest {
         assertEquals(withFbLoaded.loadedUrls, reloaded.loadedUrls)
         assertEquals(withFbLoaded.routes, reloaded.routes)
         assertEquals(withFbLoaded.allPackUrls, reloaded.allPackUrls)
+    }
+
+    @Test fun skillScaleStreamingDecodeAnd45PackManifestWork() {
+        val baseUrl = "https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/divepilot-skills.json"
+        val packNames = (1..45).joinToString(",") { "\"pack_${it}.json\"" }
+        val bigManifest = SkillPackCodec.decodeManifest("""{"core":["pack_1.json"],"packs":[$packNames]}""", baseUrl)!!
+        assertEquals(45, bigManifest.allPackUrls.size)
+
+        // Streaming writer + streaming reader round-trips cleanly including nested metadata before "skills"
+        val sample = listOf(
+            SkillRule("id1", "com.whatsapp", listOf("chat", "reply"), "Read last 3 messages before tapping send.", "remote", 1, true, 123L),
+            SkillRule("id2", "*", listOf("keyboard", "submit"), "Hide keyboard if bottom send button is covered.", "custom", 2, true, 456L)
+        )
+        val sw = java.io.StringWriter()
+        SkillPackCodec.encodeToWriter(sample, sw)
+        val encoded = sw.toString()
+        val withMetaPrefix = """{"meta":{"nested":[1,2,3],"tags":["a","b"]},"skills":${encoded.substringAfter("\"skills\":")}"""
+        val decoded = SkillPackCodec.decodeStream(java.io.StringReader(withMetaPrefix), defaultSource = "remote", maxRules = 100)
+        assertEquals(2, decoded.size)
+        assertEquals("com.whatsapp", decoded[0].pkgPrefix)
+        assertEquals("*", decoded[1].pkgPrefix)
+
+        // Top-level array streaming decode also works
+        val topArray = encoded.substringAfter("\"skills\":").removeSuffix("}")
+        assertEquals(2, SkillPackCodec.decodeStream(java.io.StringReader(topArray), defaultSource = "remote", maxRules = 100).size)
+
+        // Pack index encode/decode round-trip
+        val metas = listOf(
+            PackCacheMeta("https://example.com/a.json", "pack_1a.json", 4200, listOf("*", "com.whatsapp"), 999L)
+        )
+        val decodedMetas = SkillPackCodec.decodePackIndex(SkillPackCodec.encodePackIndex(metas))
+        assertEquals(1, decodedMetas.size)
+        assertEquals(4200, decodedMetas[0].ruleCount)
+        assertEquals(listOf("*", "com.whatsapp"), decodedMetas[0].pkgs)
+    }
+
+    @Test fun trainingBundleCodecRoundTripAndPrivacyWork() {
+        val spots = listOf(
+            LearnedSpot("com.facebook.katana", "People", 240, 180, 4, "tab_people", "search|people", 1000L, 0),
+            LearnedSpot("com.whatsapp", "Send", 930, 880, 2, "send", "chats|entry", 2000L, 0)
+        )
+        val screens = listOf("[com.facebook.katana]\n[tab] People\n[btn] Add Friend")
+        val json = TrainingBundleCodec.encode(spots, screens)
+        val (parsedSpots, parsedScreens) = TrainingBundleCodec.parse(json)
+        assertEquals(2, parsedSpots.size)
+        assertEquals("People", parsedSpots[0].label)
+        assertEquals(4, parsedSpots[0].count)
+        assertEquals(1, parsedScreens.size)
+
+        // Rejects unsafe/secret or out-of-bounds imported training records
+        val dirtyJson = """{
+            "spots":[
+                {"package":"com.whatsapp","label":"OTP 123456","x":500,"y":500},
+                {"package":"com.farid.divepilot","label":"Stop","x":500,"y":500},
+                {"package":"com.instagram.android","label":"Accounts","x":300,"y":190,"count":3}
+            ],
+            "screens":["[com.whatsapp]\n[text] Enter password"]
+        }"""
+        val (cleanSpots, cleanScreens) = TrainingBundleCodec.parse(dirtyJson)
+        assertEquals(1, cleanSpots.size)
+        assertEquals("Accounts", cleanSpots[0].label)
+        assertTrue(cleanScreens.isEmpty())
     }
 }
 

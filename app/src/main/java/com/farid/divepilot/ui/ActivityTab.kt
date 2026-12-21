@@ -1,5 +1,7 @@
 package com.farid.divepilot.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -20,8 +22,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -30,6 +34,7 @@ import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -78,6 +83,17 @@ fun ActivityTab(
     var customPkg by remember { mutableStateOf("*") }
     var customRule by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
+
+    val importTrainingLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) actions.onImportTrainingUri(uri)
+    }
+    val exportTrainingLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) actions.onExportTrainingUri(uri)
+    }
 
     val filteredSpots = remember(state.learnedSpots, search) {
         val q = search.trim().lowercase()
@@ -163,9 +179,33 @@ fun ActivityTab(
                                 .height(48.dp)
                                 .testTag("clear_training_button")
                         ) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "সব মুছুন", modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "১-ক্লিক ডিলিট", modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("রিসেট")
+                            Text("১-ক্লিক ডিলিট")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { importTrainingLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("import_training_button")
+                        ) {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = "ট্রেনিং ইমপোর্ট", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("ইমপোর্ট ফাইল")
+                        }
+                        OutlinedButton(
+                            onClick = { exportTrainingLauncher.launch("divepilot-training.json") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("export_training_button")
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = "ট্রেনিং এক্সপোর্ট", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("এক্সপোর্ট")
                         }
                     }
                 }
@@ -319,7 +359,7 @@ fun ActivityTab(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "GitHub/HTTPS থেকে কোর প্যাক রেখে অ্যাপ-ভিত্তিক প্যাক দরকারে অটো-লোড করুন (সর্বোচ্চ ১০ MB/প্যাক, ২৫,০০০ নিয়ম)। কাজ চলাকালীন কেবল সেরা ৫টি নিয়মই এআই-কে পাঠানো হয়।",
+                                text = "GitHub/HTTPS থেকে কোর প্যাক রেখে অ্যাপ-ভিত্তিক প্যাক দরকারে অটো-লোড করুন (সর্বোচ্চ ২৫ MB/প্যাক, ১০ লক্ষ নিয়ম, ২০০ প্যাক)। কাজ চলাকালীন কেবল সেরা ৫টি নিয়মই এআই-কে পাঠানো হয়।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = PilotMuted
                             )
@@ -595,17 +635,35 @@ fun ActivityTab(
                                 shape = MaterialTheme.shapes.small,
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            Button(
-                                onClick = {
-                                    actions.onUploadGithub(repo, token)
-                                    token = ""
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("github_upload_button")
-                            ) {
-                                Text("GitHub-এ আপলোড করুন")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        actions.onUploadGithub(repo, token)
+                                        token = ""
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("github_upload_button")
+                                ) {
+                                    Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("আপলোড")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        actions.onImportGithub(repo, token)
+                                        token = ""
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("github_import_button")
+                                ) {
+                                    Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("ইমপোর্ট")
+                                }
                             }
                         }
                     }

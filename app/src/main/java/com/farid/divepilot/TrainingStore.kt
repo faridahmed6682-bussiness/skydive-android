@@ -207,6 +207,190 @@ object StarterTrainingPack {
     fun hintsFor(pkg: String): List<String> = hints[pkg].orEmpty()
 }
 
+/** Pure-Kotlin codec for Training JSON export/import (safe & testable on JVM without org.json). */
+object TrainingBundleCodec {
+    private fun esc(s: String): String = buildString(s.length + 4) {
+        for (c in s) when (c) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> append(c)
+        }
+    }
+
+    private fun extractArrayBody(json: String, fieldName: String?): String? {
+        val start = if (fieldName != null) {
+            val keyIdx = json.indexOf("\"$fieldName\"")
+            if (keyIdx < 0) return null
+            json.indexOf('[', keyIdx)
+        } else {
+            json.indexOf('[')
+        }
+        if (start < 0) return null
+        var depth = 0
+        var inStr = false
+        var i = start
+        while (i < json.length) {
+            val c = json[i]
+            if (inStr) {
+                if (c == '\\') { i += 2; continue }
+                if (c == '"') inStr = false
+            } else {
+                when (c) {
+                    '"' -> inStr = true
+                    '[' -> depth++
+                    ']' -> {
+                        depth--
+                        if (depth == 0) return json.substring(start + 1, i)
+                    }
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun extractObjects(arrayBody: String): List<String> {
+        val out = ArrayList<String>()
+        var depth = 0
+        var inStr = false
+        var start = -1
+        var i = 0
+        while (i < arrayBody.length) {
+            val c = arrayBody[i]
+            if (inStr) {
+                if (c == '\\') { i += 2; continue }
+                if (c == '"') inStr = false
+            } else {
+                when (c) {
+                    '"' -> inStr = true
+                    '{' -> { if (depth == 0) start = i; depth++ }
+                    '}' -> {
+                        depth--
+                        if (depth == 0 && start >= 0) {
+                            out.add(arrayBody.substring(start, i + 1))
+                            start = -1
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return out
+    }
+
+    private fun parseStringArray(body: String?, maxItems: Int = 100): List<String> {
+        if (body.isNullOrBlank()) return emptyList()
+        val out = ArrayList<String>()
+        var i = 0
+        while (i < body.length) {
+            val q1 = body.indexOf('"', i)
+            if (q1 < 0) break
+            val sb = StringBuilder()
+            var j = q1 + 1
+            while (j < body.length) {
+                val c = body[j]
+                if (c == '\\' && j + 1 < body.length) {
+                    val nxt = body[j + 1]
+                    when (nxt) {
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        else -> sb.append(nxt)
+                    }
+                    j += 2
+                    continue
+                }
+                if (c == '"') break
+                sb.append(c)
+                j++
+            }
+            val item = sb.toString().trim()
+            if (item.isNotBlank()) out.add(item)
+            i = j + 1
+            if (out.size >= maxItems) break
+        }
+        return out
+    }
+
+    fun encode(spots: Collection<LearnedSpot>, screens: List<String>): String = buildString {
+        append("{\n  \"app\": \"DivePilot training\",\n")
+        append("  \"note\": \"Element labels + normalized centres only. No passwords/OTP/private text/screenshots.\",\n")
+        append("  \"spots\": [")
+        spots.forEachIndexed { idx, s ->
+            if (idx > 0) append(',')
+            append("\n    {\"package\":\"").append(esc(s.pkg)).append('"')
+            append(",\"label\":\"").append(esc(s.label)).append('"')
+            append(",\"x\":").append(s.x)
+            append(",\"y\":").append(s.y)
+            append(",\"count\":").append(s.count)
+            if (s.resId.isNotBlank()) append(",\"resId\":\"").append(esc(s.resId)).append('"')
+            if (s.screenSig.isNotBlank()) append(",\"screenSig\":\"").append(esc(s.screenSig)).append('"')
+            if (s.lastUsedMs > 0L) append(",\"lastUsedMs\":").append(s.lastUsedMs)
+            if (s.failCount > 0) append(",\"failCount\":").append(s.failCount)
+            append('}')
+        }
+        append("\n  ],\n  \"screens\": [")
+        screens.forEachIndexed { idx, scr ->
+            if (idx > 0) append(',')
+            append("\n    \"").append(esc(scr)).append('"')
+        }
+        append("\n  ]\n}")
+    }
+
+    fun parse(rawJson: String?): Pair<List<LearnedSpot>, List<String>> {
+        if (rawJson.isNullOrBlank()) return emptyList<LearnedSpot>() to emptyList()
+        val trimmed = rawJson.trim()
+        val spotsBody = extractArrayBody(trimmed, "spots")
+            ?: (if (trimmed.startsWith("[")) extractArrayBody(trimmed, null) else null)
+        val parsedSpots = ArrayList<LearnedSpot>()
+        if (spotsBody != null) {
+            for (obj in extractObjects(spotsBody)) {
+                if (parsedSpots.size >= 2000) break
+                val pkg = (ActionParser.stringField(obj, "package")
+                    ?: ActionParser.stringField(obj, "pkg")
+                    ?: "").trim()
+                val label = (ActionParser.stringField(obj, "label") ?: "").trim()
+                val x = ActionParser.intField(obj, "x") ?: -1
+                val y = ActionParser.intField(obj, "y") ?: -1
+                val count = (ActionParser.intField(obj, "count") ?: 1).coerceAtLeast(1)
+                val resId = (ActionParser.stringField(obj, "resId") ?: "").trim()
+                val screenSig = (ActionParser.stringField(obj, "screenSig") ?: "").trim()
+                val lastUsedMs = ActionParser.doubleField(obj, "lastUsedMs")?.toLong() ?: 0L
+                val failCount = (ActionParser.intField(obj, "failCount") ?: 0).coerceAtLeast(0)
+                if (pkg.isBlank() || pkg == "com.farid.divepilot") continue
+                if (x !in 0..1000 || y !in 0..1000 || failCount >= 3) continue
+                if (!TrainingPrivacy.isSafeLabel(label)) continue
+                parsedSpots.add(
+                    LearnedSpot(
+                        pkg = pkg,
+                        label = label,
+                        x = x,
+                        y = y,
+                        count = count,
+                        resId = resId,
+                        screenSig = screenSig,
+                        lastUsedMs = lastUsedMs,
+                        failCount = failCount
+                    )
+                )
+            }
+        }
+        val screensBody = extractArrayBody(trimmed, "screens")
+        val parsedScreens = parseStringArray(screensBody, maxItems = 100)
+            .filter { entry ->
+                val lines = entry.lines()
+                lines.size >= 2 && lines.drop(1).all { ln ->
+                    val lbl = ln.substringAfter("] ").trim()
+                    lbl.isBlank() || TrainingPrivacy.isSafeLabel(lbl)
+                }
+            }
+        return parsedSpots to parsedScreens
+    }
+}
+
 /**
  * Training mode store: learned element locations per app (label + normalized
  * centre + count) and screen-structure snapshots (labels only, no screenshot
@@ -319,27 +503,49 @@ class TrainingStore(context: Context) {
 
     @Synchronized fun clear() { spots.clear(); screens.clear(); save(force = true) }
 
-    @Synchronized fun exportJson(): String {
-        val arr = JSONArray()
-        for (s in spots.values) arr.put(JSONObject().apply {
-            put("package", s.pkg); put("label", s.label)
-            put("x", s.x); put("y", s.y); put("count", s.count)
-            if (s.resId.isNotBlank()) put("resId", s.resId)
-            if (s.screenSig.isNotBlank()) put("screenSig", s.screenSig)
-            if (s.lastUsedMs > 0) put("lastUsedMs", s.lastUsedMs)
-            if (s.failCount > 0) put("failCount", s.failCount)
-        })
-        return JSONObject().apply {
-            put("app", "DivePilot training")
-            put("note", "Element labels + normalized centres only. No passwords/OTP/private text/screenshots.")
-            put("spots", arr)
-            put("screens", JSONArray(screens))
-        }.toString(2)
+    @Synchronized fun importJson(rawJson: String?, replaceExisting: Boolean = false): Pair<Int, Int> {
+        val (parsedSpots, parsedScreens) = TrainingBundleCodec.parse(rawJson)
+        if (parsedSpots.isEmpty() && parsedScreens.isEmpty()) return 0 to 0
+        if (replaceExisting) {
+            spots.clear()
+            screens.clear()
+        }
+        var addedSpots = 0
+        val now = System.currentTimeMillis()
+        for (s in parsedSpots) {
+            val key = "${s.pkg}|${s.label.lowercase()}|${s.screenSig}"
+            val existing = spots[key]
+            if (existing != null) {
+                spots[key] = existing.copy(
+                    count = maxOf(existing.count, s.count),
+                    lastUsedMs = maxOf(existing.lastUsedMs, s.lastUsedMs),
+                    resId = existing.resId.ifBlank { s.resId },
+                    failCount = 0
+                )
+            } else {
+                pruneIfFull()
+                spots[key] = s.copy(lastUsedMs = if (s.lastUsedMs > 0L) s.lastUsedMs else now)
+                addedSpots++
+            }
+        }
+        var addedScreens = 0
+        for (scr in parsedScreens) {
+            if (scr !in screens) {
+                screens.add(scr)
+                addedScreens++
+                while (screens.size > 100) screens.removeAt(0)
+            }
+        }
+        save(force = true)
+        return addedSpots to addedScreens
     }
+
+    @Synchronized fun exportJson(): String =
+        TrainingBundleCodec.encode(spots.values, screens)
 
     /** Optional GitHub upload (Contents API). Token is user-entered, encrypted at rest. */
     fun uploadToGitHub(repo: String, token: String): String {
-        val cleanRepo = repo.trim().removePrefix("https://github.com/").trim('/')
+        val cleanRepo = repo.trim().removePrefix("https://github.com/").removeSuffix(".git").trim('/')
         require(cleanRepo.count { it == '/' } == 1) { "repo লিখুন owner/name আকারে" }
         val path = "training/divepilot-training.json"
         val api = "https://api.github.com/repos/$cleanRepo/contents/$path"
@@ -376,6 +582,39 @@ class TrainingStore(context: Context) {
             }
             return "✅ GitHub-এ training save হয়েছে: $cleanRepo/$path"
         } finally { put.disconnect() }
+    }
+
+    /** 1-click import from GitHub (`owner/repo` -> `training/divepilot-training.json`; token optional for public repos). */
+    fun downloadFromGitHub(repo: String, token: String = ""): Pair<Int, Int> {
+        val cleanRepo = repo.trim().removePrefix("https://github.com/").removeSuffix(".git").trim('/')
+        require(cleanRepo.count { it == '/' } == 1) { "repo লিখুন owner/name আকারে" }
+        val path = "training/divepilot-training.json"
+        val url = if (token.isNotBlank()) {
+            "https://api.github.com/repos/$cleanRepo/contents/$path"
+        } else {
+            "https://raw.githubusercontent.com/$cleanRepo/main/$path"
+        }
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            if (token.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Accept", "application/vnd.github.raw+json")
+            } else {
+                setRequestProperty("Accept", "application/json")
+            }
+            connectTimeout = 20_000
+            readTimeout = 30_000
+        }
+        val jsonText = try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw Exception("GitHub HTTP $code")
+            }
+            conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        } finally {
+            conn.disconnect()
+        }
+        return importJson(jsonText, replaceExisting = false)
     }
 
     @Volatile private var lastSaveMs = 0L

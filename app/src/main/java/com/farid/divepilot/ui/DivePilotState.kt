@@ -143,6 +143,8 @@ class DivePilotActions(
 
     val onToggleTraining: () -> Unit,
     val onClearTraining: () -> Unit,
+    val onImportTrainingUri: (android.net.Uri) -> Unit,
+    val onExportTrainingUri: (android.net.Uri) -> Unit,
     val onDeleteSpot: (LearnedSpot) -> Unit,
     val onRunMacro: (SavedMacro) -> Unit,
     val onToggleMacro: (SavedMacro, Boolean) -> Unit,
@@ -155,5 +157,6 @@ class DivePilotActions(
     val onClearRemoteSkills: () -> Unit,
     val onRunBenchmark: () -> Unit,
     val onUploadGithub: (repo: String, token: String) -> Unit,
+    val onImportGithub: (repo: String, token: String) -> Unit,
     val onClearLogs: () -> Unit
 )

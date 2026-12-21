@@ -562,8 +562,49 @@ class MainActivity : ComponentActivity() {
         onToggleTraining = { setTraining(!trainingActive) },
         onClearTraining = {
             trainingStore.clear()
-            appendLog("🗑️ Training data মোছা")
+            appendLog("🗑️ সব ট্রেনিং ডাটা (স্পট ও স্ক্রিন) মোছা হয়েছে")
             refreshAllState()
+        },
+        onImportTrainingUri = { uri ->
+            Thread {
+                val msg = try {
+                    val raw = contentResolver.openInputStream(uri)?.use { stream ->
+                        val bytes = stream.readBytes()
+                        if (bytes.size > 5 * 1024 * 1024) throw Exception("ফাইল ৫ MB-এর বেশি")
+                        String(bytes, Charsets.UTF_8)
+                    } ?: throw Exception("ফাইল পড়া যায়নি")
+                    val (spotsAdded, screensAdded) = trainingStore.importJson(raw, replaceExisting = false)
+                    if (spotsAdded == 0 && screensAdded == 0) {
+                        "⚠️ কোনো নতুন নিরাপদ ট্রেনিং ডাটা পাওয়া যায়নি"
+                    } else {
+                        "📥 ট্রেনিং ইমপোর্ট হয়েছে: ${spotsAdded}টি স্পট, ${screensAdded}টি স্ক্রিন"
+                    }
+                } catch (e: Exception) {
+                    "❌ ইমপোর্ট ব্যর্থ: ${e.message ?: "unknown"}"
+                }
+                runOnUiThread {
+                    appendLog(msg)
+                    toast(msg)
+                    refreshAllState()
+                }
+            }.start()
+        },
+        onExportTrainingUri = { uri ->
+            Thread {
+                val msg = try {
+                    val payload = trainingStore.exportJson()
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(payload.toByteArray(Charsets.UTF_8))
+                    } ?: throw Exception("ফাইল লেখা যায়নি")
+                    "📤 ট্রেনিং ডাটা ফাইল হিসেবে সেভ হয়েছে"
+                } catch (e: Exception) {
+                    "❌ এক্সপোর্ট ব্যর্থ: ${e.message ?: "unknown"}"
+                }
+                runOnUiThread {
+                    appendLog(msg)
+                    toast(msg)
+                }
+            }.start()
         },
         onDeleteSpot = { spot ->
             trainingStore.removeSpot(spot.pkg, spot.label, spot.screenSig)
@@ -655,6 +696,36 @@ class MainActivity : ComponentActivity() {
                 }.start()
             }
         },
+        onImportGithub = { repo, token ->
+            settings.githubRepo = repo
+            if (token.isNotBlank()) {
+                try { settings.saveGithubToken(token) }
+                catch (e: Exception) { toast("Token সেভ হয়নি: ${e.message}"); return@DivePilotActions }
+            }
+            if (settings.githubRepo.isBlank()) {
+                toast("Repo লিখুন (owner/repo)")
+            } else {
+                appendLog("⬇️ GitHub থেকে training import হচ্ছে…")
+                Thread {
+                    val result = try {
+                        val (spotsAdded, screensAdded) = trainingStore.downloadFromGitHub(
+                            settings.githubRepo,
+                            settings.githubToken()
+                        )
+                        if (spotsAdded == 0 && screensAdded == 0) {
+                            "⚠️ নতুন কোনো নিরাপদ ট্রেনিং ডাটা পাওয়া যায়নি"
+                        } else {
+                            "✅ GitHub থেকে ইমপোর্ট হয়েছে: ${spotsAdded}টি স্পট, ${screensAdded}টি স্ক্রিন"
+                        }
+                    } catch (e: Exception) { "❌ ${e.message}" }
+                    runOnUiThread {
+                        appendLog(result)
+                        toast(result)
+                        refreshAllState()
+                    }
+                }.start()
+            }
+        },
         onClearLogs = {
             logBuffer.clear()
             updateState { it.copy(logs = emptyList()) }
@@ -723,7 +794,7 @@ class MainActivity : ComponentActivity() {
                 trainingSummary = trainingStore.summary(),
                 learnedSpots = trainingStore.allSpots(),
                 savedMacros = macroStore.all(),
-                skillRules = skillPackStore.all(),
+                skillRules = skillPackStore.previewRules(40),
                 customRulesCount = skillPackStore.counts().first,
                 remoteRulesCount = skillPackStore.counts().second,
                 learnedRulesCount = skillPackStore.counts().third,
