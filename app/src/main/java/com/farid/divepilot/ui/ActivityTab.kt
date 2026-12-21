@@ -296,8 +296,11 @@ fun ActivityTab(
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text("স্কিল প্যাক ও কাস্টম নিয়ম", style = MaterialTheme.typography.titleMedium)
+                            val packSuffix = if (state.cachedPacksCount + state.pendingPacksCount > 0) {
+                                " • ${state.cachedPacksCount}/${state.cachedPacksCount + state.pendingPacksCount} প্যাক"
+                            } else ""
                             Text(
-                                text = "${state.customRulesCount} কাস্টম • ${state.remoteRulesCount} রিমোট • ${state.learnedRulesCount} শেখা",
+                                text = "${state.customRulesCount} কাস্টম • ${state.remoteRulesCount} রিমোট • ${state.learnedRulesCount} শেখা$packSuffix",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = PilotMuted
                             )
@@ -316,14 +319,33 @@ fun ActivityTab(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "GitHub/HTTPS থেকে হাজারো অ্যাপের স্কিল বাইরে রেখেই ক্যাশ করুন। কাজ চলাকালীন কেবল প্রাসঙ্গিক সেরা ৫টি নিয়মই এআই-কে পাঠানো হয়।",
+                                text = "GitHub/HTTPS থেকে কোর প্যাক রেখে অ্যাপ-ভিত্তিক প্যাক দরকারে অটো-লোড করুন (সর্বোচ্চ ১০ MB/প্যাক, ২৫,০০০ নিয়ম)। কাজ চলাকালীন কেবল সেরা ৫টি নিয়মই এআই-কে পাঠানো হয়।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = PilotMuted
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("প্রয়োজন অনুযায়ী অটো-লোড (On-Demand)", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        text = if (state.skillOnDemand) "সিঙ্কে শুধু কোর প্যাক; অ্যাপ খুললে তার প্যাক নিজে নামবে" else "সিঙ্কের সময় সব প্যাক একসাথে ডাউনলোড হবে",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PilotMuted
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Switch(
+                                    checked = state.skillOnDemand,
+                                    onCheckedChange = actions.onSkillOnDemandChange,
+                                    modifier = Modifier.testTag("skill_on_demand_toggle")
+                                )
+                            }
                             OutlinedTextField(
                                 value = skillPackInput,
                                 onValueChange = { skillPackInput = it },
-                                label = { Text("GitHub owner/repo বা HTTPS JSON URL") },
+                                label = { Text("GitHub owner/repo বা HTTPS URL (কমা দিয়ে একাধিক প্যাক)") },
                                 singleLine = true,
                                 colors = fieldColors,
                                 shape = MaterialTheme.shapes.small,
@@ -342,7 +364,7 @@ fun ActivityTab(
                                 ) {
                                     Text(if (state.syncingSkills) "সিঙ্ক হচ্ছে…" else "রিমোট সিঙ্ক")
                                 }
-                                if (state.remoteRulesCount > 0) {
+                                if (state.remoteRulesCount > 0 || state.pendingPacksCount > 0) {
                                     OutlinedButton(
                                         onClick = actions.onClearRemoteSkills,
                                         modifier = Modifier

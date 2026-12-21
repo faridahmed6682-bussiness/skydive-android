@@ -374,11 +374,13 @@ class AgentEngine(
                     history to 0L
                 }
                 if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
+                val activeGoalForSkills = plan.activeSubgoal ?: goal
+                skillPackStore.ensurePackForApp(beforePkg, activeGoalForSkills) { msg -> log(msg) }
                 val skillBlock = AppSkillRegistry.promptFor(
                     beforePkg,
                     isStuck = loopGuard.isStuck || lastNoChange,
                     goal = goal
-                ) + skillPackStore.promptBlock(beforePkg, plan.activeSubgoal ?: goal)
+                ) + skillPackStore.promptBlock(beforePkg, activeGoalForSkills)
                 val chatBlock = if (ChatContextAnalyzer.isChatGoal(goal, beforePkg, screenElems)) {
                     ChatContextAnalyzer.toPromptBlock(ChatContextAnalyzer.extractThread(screenElems))
                 } else ""

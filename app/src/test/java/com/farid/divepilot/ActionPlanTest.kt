@@ -1439,6 +1439,18 @@ class GeminiKeyResolverTest {
             SkillPackCodec.resolvePackUrl("farid/divepilot-skills")
         )
         assertEquals(
+            "https://raw.githubusercontent.com/faridahmed6682-bussiness/divepilot-skills/main/skills/divepilot-skills.json",
+            SkillPackCodec.resolvePackUrl("https://github.com/faridahmed6682-bussiness/divepilot-skills")
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/faridahmed6682-bussiness/divepilot-skills/main/skills/divepilot-skills.json",
+            SkillPackCodec.resolvePackUrl("https://github.com/faridahmed6682-bussiness/divepilot-skills.git")
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/faridahmed6682-bussiness/divepilot-skills/main/skills/01_universal_core.json",
+            SkillPackCodec.resolvePackUrl("https://github.com/faridahmed6682-bussiness/divepilot-skills/blob/main/skills/01_universal_core.json")
+        )
+        assertEquals(
             "https://example.com/skills.json",
             SkillPackCodec.resolvePackUrl("https://example.com/skills.json")
         )
@@ -1505,6 +1517,113 @@ class GeminiKeyResolverTest {
         assertTrue(fbPrompt.contains("Core workflow:"))
         assertTrue(fbPrompt.contains("People"))
         assertTrue(fbPrompt.contains("Add Friend"))
+    }
+
+    @Test fun skillPrivacyWholeWordAndMultiPackManifestWork() {
+        // Normal English words containing "pin" substring are now allowed
+        assertTrue(SkillPrivacy.isSafeRule("After typing a name, tap People before tapping Add Friend."))
+        assertTrue(SkillPrivacy.isSafeRule("Avoid swiping past the shopping cart button while skipping ads."))
+        assertTrue(SkillPrivacy.isSafeRule("Keep pinned chats at the top when checking messages."))
+
+        // Genuine secrets remain strictly blocked in English and Bengali
+        assertFalse(SkillPrivacy.isSafeRule("Enter your password on the login screen."))
+        assertFalse(SkillPrivacy.isSafeRule("Read the OTP code from SMS."))
+        assertFalse(SkillPrivacy.isSafeRule("Type the 4-digit PIN to continue."))
+        assertFalse(SkillPrivacy.isSafeRule("Paste your api key inside settings."))
+        assertFalse(SkillPrivacy.isSafeRule("এখানে পিন নম্বর লিখে দিন।"))
+        assertFalse(SkillPrivacy.isSafeRule("এসএমএস থেকে ওটিপি নিন।"))
+        assertFalse(SkillPrivacy.isSafeRule("লগইনে পাসওয়ার্ড দিন।"))
+        assertFalse(SkillPrivacy.isSafeRule("Call 123456 now for help."))
+        assertFalse(SkillPrivacy.isSafeRule("Contact user@example.com for access."))
+
+        // Raised limits
+        assertEquals(10 * 1024 * 1024, SkillPackStore.MAX_PACK_BYTES)
+        assertEquals(20 * 1024 * 1024, SkillPackStore.MAX_TOTAL_BYTES)
+        assertEquals(25_000, SkillPackStore.MAX_REMOTE_RULES)
+
+        // Multi-pack comma/newline URL parsing (HTTPS only)
+        val urls = SkillPackCodec.resolvePackUrls(
+            "farid/divepilot-skills, https://example.com/social.json\nhttp://bad.example.com/x.json; farid/divepilot-skills"
+        )
+        assertEquals(
+            listOf(
+                "https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/divepilot-skills.json",
+                "https://example.com/social.json"
+            ),
+            urls
+        )
+
+        // Manifest expansion resolves safe relative HTTPS paths and drops http/traversal
+        val manifest = """{"packs":["01_universal.json","https://cdn.example.com/video.json","http://insecure.example.com/a.json","../secret.json"]}"""
+        val expanded = SkillPackCodec.decodeManifestPackUrls(
+            manifest,
+            "https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/divepilot-skills.json"
+        )
+        assertEquals(
+            listOf(
+                "https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/01_universal.json",
+                "https://cdn.example.com/video.json"
+            ),
+            expanded
+        )
+    }
+
+    @Test fun skillManifestAndOnDemandRouterWork() {
+        val baseUrl = "https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/divepilot-skills.json"
+        val rawManifest = """{
+            "core": ["01_universal_core.json"],
+            "packs": [
+                "01_universal_core.json",
+                "02_social_networking.json",
+                "03_short_video_streaming.json",
+                "06_ecommerce_shopping.json",
+                "15_bangladesh_south_asia_apps.json"
+            ],
+            "routes": {
+                "com.custom.social": ["02_social_networking.json"],
+                "com.insecure.app": "http://bad.example.com/x.json"
+            }
+        }"""
+        val manifest = SkillPackCodec.decodeManifest(rawManifest, baseUrl)!!
+        assertEquals(listOf("https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/01_universal_core.json"), manifest.coreUrls)
+        assertEquals(5, manifest.allPackUrls.size)
+        assertEquals(1, manifest.routes.size) // insecure http route dropped
+
+        // Simulate core pack already cached locally
+        val withCoreLoaded = manifest.copy(loadedUrls = manifest.coreUrls.toSet())
+
+        // Explicit route match
+        assertEquals(
+            listOf("https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/02_social_networking.json"),
+            AppPackRouter.selectPacksForApp(withCoreLoaded, "com.custom.social")
+        )
+        // Category fallback match for Facebook & YouTube & Daraz
+        assertEquals(
+            listOf("https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/02_social_networking.json"),
+            AppPackRouter.selectPacksForApp(withCoreLoaded, "com.facebook.katana", "ফ্রেন্ড রিকোয়েস্ট")
+        )
+        assertEquals(
+            listOf("https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/03_short_video_streaming.json"),
+            AppPackRouter.selectPacksForApp(withCoreLoaded, "com.google.android.youtube")
+        )
+        assertEquals(
+            listOf(
+                "https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/06_ecommerce_shopping.json",
+                "https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/15_bangladesh_south_asia_apps.json"
+            ),
+            AppPackRouter.selectPacksForApp(withCoreLoaded, "com.daraz.android")
+        )
+        // Already loaded pack is not re-requested
+        val withFbLoaded = withCoreLoaded.copy(
+            loadedUrls = withCoreLoaded.loadedUrls + "https://raw.githubusercontent.com/farid/divepilot-skills/main/skills/02_social_networking.json"
+        )
+        assertTrue(AppPackRouter.selectPacksForApp(withFbLoaded, "com.facebook.katana").isEmpty())
+
+        // Round-trip encode/decode preserves loaded URLs & routes
+        val reloaded = SkillPackCodec.decodeManifest(SkillPackCodec.encodeManifest(withFbLoaded), baseUrl)!!
+        assertEquals(withFbLoaded.loadedUrls, reloaded.loadedUrls)
+        assertEquals(withFbLoaded.routes, reloaded.routes)
+        assertEquals(withFbLoaded.allPackUrls, reloaded.allPackUrls)
     }
 }
 

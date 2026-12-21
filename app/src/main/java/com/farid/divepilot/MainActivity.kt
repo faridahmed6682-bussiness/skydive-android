@@ -592,9 +592,10 @@ class MainActivity : ComponentActivity() {
                 toast("GitHub repo (owner/repo) বা HTTPS URL দিন")
             } else {
                 updateState { it.copy(syncingSkills = true) }
-                appendLog("⬇️ রিমোট স্কিল প্যাক সিঙ্ক হচ্ছে…")
+                appendLog(if (settings.skillOnDemand) "⬇️ কোর স্কিল ও ম্যানিফেস্ট সিঙ্ক হচ্ছে…" else "⬇️ সব স্কিল প্যাক সিঙ্ক হচ্ছে…")
+                val useOnDemand = settings.skillOnDemand
                 Thread {
-                    val result = skillPackStore.syncFromRemote(settings.skillPackUrl)
+                    val result = skillPackStore.syncFromRemote(settings.skillPackUrl, onDemand = useOnDemand)
                     runOnUiThread {
                         updateState { it.copy(syncingSkills = false) }
                         appendLog(result)
@@ -602,6 +603,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }.start()
             }
+        },
+        onSkillOnDemandChange = { enabled ->
+            settings.skillOnDemand = enabled
+            appendLog(if (enabled) "📦 On-Demand স্কিল লোডিং চালু (দরকারে অ্যাপ প্যাক নামবে)" else "📦 Full Sync মোড চালু (সব প্যাক একসাথে নামবে)")
+            refreshAllState()
         },
         onAddCustomSkill = { pkgPrefix, ruleText ->
             val saved = skillPackStore.addCustom(pkgPrefix, ruleText)
@@ -687,6 +693,7 @@ class MainActivity : ComponentActivity() {
                 liveModel = settings.liveModel,
                 githubRepo = settings.githubRepo,
                 skillPackUrl = settings.skillPackUrl,
+                skillOnDemand = settings.skillOnDemand,
                 liveActive = liveActive,
                 running = engine.isRunning(),
                 approveEveryTap = settings.approveEveryTap,
@@ -720,6 +727,8 @@ class MainActivity : ComponentActivity() {
                 customRulesCount = skillPackStore.counts().first,
                 remoteRulesCount = skillPackStore.counts().second,
                 learnedRulesCount = skillPackStore.counts().third,
+                cachedPacksCount = skillPackStore.cachedPacksCount(),
+                pendingPacksCount = skillPackStore.pendingPacksCount(),
                 logs = logBuffer.toList()
             )
         }

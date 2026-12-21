@@ -391,6 +391,9 @@ class Settings(context: Context) {
     var skillPackUrl: String
         get() = prefs.getString("skillPackUrl", "") ?: ""
         set(v) = prefs.edit().putString("skillPackUrl", v.trim()).apply()
+    var skillOnDemand: Boolean
+        get() = prefs.getBoolean("skillOnDemand", true)
+        set(v) = prefs.edit().putBoolean("skillOnDemand", v).apply()
     fun saveGithubToken(t: String) { saveEncrypted("githubTokenEnc", t) }
     fun githubToken(): String = readEncrypted("githubTokenEnc")
     fun hasGithubToken(): Boolean = githubToken().isNotBlank()

@@ -39,6 +39,7 @@ data class DivePilotUiState(
     val liveModel: String = "",
     val githubRepo: String = "",
     val skillPackUrl: String = "",
+    val skillOnDemand: Boolean = true,
     val syncingSkills: Boolean = false,
 
     val liveActive: Boolean = false,
@@ -84,6 +85,8 @@ data class DivePilotUiState(
     val customRulesCount: Int = 0,
     val remoteRulesCount: Int = 0,
     val learnedRulesCount: Int = 0,
+    val cachedPacksCount: Int = 0,
+    val pendingPacksCount: Int = 0,
     val benchmarkReport: BenchmarkReport? = null,
     val runningBenchmark: Boolean = false,
     val logs: List<String> = emptyList()
@@ -146,6 +149,7 @@ class DivePilotActions(
     val onDeleteMacro: (SavedMacro) -> Unit,
     val onClearMacros: () -> Unit,
     val onSyncSkillPack: (urlOrRepo: String) -> Unit,
+    val onSkillOnDemandChange: (Boolean) -> Unit,
     val onAddCustomSkill: (pkgPrefix: String, ruleText: String) -> Unit,
     val onDeleteSkillRule: (SkillRule) -> Unit,
     val onClearRemoteSkills: () -> Unit,
