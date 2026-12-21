@@ -1010,6 +1010,24 @@ class GeminiKeyResolverTest {
         assertEquals(3, parsed.size)
         assertEquals("হ্যাঁ অবশ্যই আসব", parsed[0])
     }
+
+    @Test fun floatingReplyStripStaysOnScreenWhenBarDraggedHigh() {
+        val screenH = 2400
+        val barH = 168
+        val stripH = 180
+        val gap = 24
+        val margin = 72
+        // Bar near bottom: strip appears above bar
+        val lowBarY = FloatingStripPositioner.computeReplyStripY(screenH, 288, barH, stripH, gap, margin)
+        assertEquals(288 + barH + gap, lowBarY)
+        assertTrue(lowBarY + stripH <= screenH - margin)
+
+        // Bar dragged near top: strip flips below bar instead of clipping off the top edge
+        val highBarY = FloatingStripPositioner.computeReplyStripY(screenH, 2150, barH, stripH, gap, margin)
+        assertTrue(highBarY < 2150)
+        assertTrue(highBarY >= margin)
+        assertTrue(highBarY + stripH <= screenH - margin)
+    }
 }
 
 

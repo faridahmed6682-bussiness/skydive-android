@@ -98,6 +98,11 @@ class MainActivity : ComponentActivity() {
         bindOverlayCallbacks(
             appCtx = appCtx,
             overlay = overlay,
+            onUiCursorBarClosed = {
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) updateState { it.copy(showCursorBar = false) }
+                }
+            },
             onBubbleAction = {
                 runOnUiThread {
                     if (engine.isRunning()) engine.stop()
@@ -199,6 +204,7 @@ class MainActivity : ComponentActivity() {
         isActivityResumed = true
         refreshAllState()
         if (settings.showBubble && overlay.canDraw()) overlay.showBubble()
+        if (settings.showCursorBar && overlay.canDraw()) overlay.showCursorBar()
     }
 
     override fun onPause() {
@@ -242,6 +248,13 @@ class MainActivity : ComponentActivity() {
             AgentService.stop(appCtx)
             overlay.hideBubble()
             overlay.onBubbleTap = null
+            overlay.onCursorLeft = null
+            overlay.onCursorRight = null
+            overlay.onCursorBackspace = null
+            overlay.onCursorEnter = null
+            overlay.onCursorAiReply = null
+            overlay.onCursorAiChipSelected = null
+            overlay.onCursorBarClose = null
             AgentService.onStopAll = null
             overlay.onStop = null
             retainedLive = null; retainedEngine = null; retainedOverlay = null
@@ -277,6 +290,14 @@ class MainActivity : ComponentActivity() {
             settings.showBubble = checked
             updateState { it.copy(showBubble = checked) }
             if (checked && overlay.canDraw()) overlay.showBubble() else overlay.hideBubbleOnly()
+        },
+        onShowCursorBarChange = { checked ->
+            settings.showCursorBar = checked
+            updateState { it.copy(showCursorBar = checked) }
+            if (checked) {
+                if (overlay.canDraw()) overlay.showCursorBar()
+                else toast("Setup ট্যাব থেকে আগে Overlay অনুমতি দিন")
+            } else overlay.hideCursorBar()
         },
         onOpenImeSettings = { DivePilotImeService.openSettings(this) },
         onShowImePicker = { DivePilotImeService.showPicker(this) },
@@ -561,6 +582,7 @@ class MainActivity : ComponentActivity() {
                 running = engine.isRunning(),
                 approveEveryTap = settings.approveEveryTap,
                 showBubble = settings.showBubble,
+                showCursorBar = settings.showCursorBar,
                 debugOverlay = settings.debugOverlay,
                 ocrFallbackEnabled = settings.ocrFallbackEnabled,
                 macrosEnabled = settings.macrosEnabled,
@@ -908,6 +930,10 @@ class MainActivity : ComponentActivity() {
         return host !in setOf("localhost", "127.0.0.1", "10.0.2.2")
     }
 
+    private fun fetchFloatingBarReplies() {
+        fetchFloatingBarRepliesAsync(applicationContext, overlay)
+    }
+
     private fun startListening() {
         if (liveActive) { appendLog("🎙️ Live শুনছে — কথা বলুন"); return }
         if (live?.isActive() == true) {
@@ -997,13 +1023,56 @@ class MainActivity : ComponentActivity() {
         private val trainingGen = AtomicInteger(0)
         private val logBuffer = ArrayList<String>()
 
+        @Volatile private var lastCursorHintMs = 0L
+
+        private fun showCursorUnsupportedHintBg(appCtx: android.content.Context) {
+            val now = System.currentTimeMillis()
+            if (now - lastCursorHintMs < 4000L) return
+            lastCursorHintMs = now
+            val msg = if (DivePilotImeService.instance == null) {
+                "এই টেক্সট বক্সে কার্সর কাজ করতে Setup থেকে DivePilot Keyboard বাছুন"
+            } else {
+                "কোনো টেক্সট বক্স ফোকাস করা নেই"
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        private fun fetchFloatingBarRepliesAsync(
+            appCtx: android.content.Context,
+            overlay: OverlayController
+        ) {
+            val a11y = PilotAccessibilityService.instance
+            if (a11y == null) {
+                overlay.showFloatingReplies(emptyList(), statusNote = "⚠️ আগে Accessibility চালু করুন")
+                return
+            }
+            if (a11y.focusedIsPassword()) {
+                overlay.showFloatingReplies(emptyList(), statusNote = "🔒 পাসওয়ার্ড ফিল্ড — AI রিপ্লাই বন্ধ")
+                return
+            }
+            overlay.showFloatingReplies(emptyList(), loading = true)
+            Thread {
+                val elems = try { a11y.screenElements() } catch (_: Exception) { emptyList() }
+                val digest = ChatContextAnalyzer.extractThread(elems)
+                val replies = try {
+                    ModelClient.generateChatReplies(Settings(appCtx).lanes(), digest)
+                } catch (_: Exception) {
+                    ChatContextAnalyzer.offlineFallbackReplies(digest)
+                }
+                overlay.showFloatingReplies(replies)
+            }.apply { name = "divepilot-bar-reply"; start() }
+        }
+
         /**
-         * Bind floating bubble callback using [appCtx] so it keeps working
-         * even if MainActivity is destroyed in the background.
+         * Bind floating bubble & cursor-bar callbacks using [appCtx] so floating controls
+         * continue working even if MainActivity is destroyed in the background.
          */
         fun bindOverlayCallbacks(
             appCtx: android.content.Context,
             overlay: OverlayController,
+            onUiCursorBarClosed: (() -> Unit)? = null,
             onBubbleAction: (() -> Unit)? = null
         ) {
             val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -1027,6 +1096,61 @@ class MainActivity : ComponentActivity() {
                         } catch (_: Exception) {}
                     }
                 }
+            }
+            overlay.onCursorLeft = {
+                val ok = DivePilotImeService.instance?.moveCursor(-1) == true ||
+                    PilotAccessibilityService.instance?.moveCursor(-1) == true
+                if (!ok) showCursorUnsupportedHintBg(appCtx)
+            }
+            overlay.onCursorRight = {
+                val ok = DivePilotImeService.instance?.moveCursor(1) == true ||
+                    PilotAccessibilityService.instance?.moveCursor(1) == true
+                if (!ok) showCursorUnsupportedHintBg(appCtx)
+            }
+            overlay.onCursorBackspace = {
+                val ok = DivePilotImeService.instance?.deleteBack() == true ||
+                    PilotAccessibilityService.instance?.deleteLastChar() == true
+                if (!ok) showCursorUnsupportedHintBg(appCtx)
+            }
+            overlay.onCursorEnter = {
+                val ok = PilotAccessibilityService.instance?.enter() == true ||
+                    DivePilotImeService.instance?.performEnterOrSearch() == true
+                if (!ok) showCursorUnsupportedHintBg(appCtx)
+            }
+            overlay.onCursorAiReply = {
+                fetchFloatingBarRepliesAsync(appCtx, overlay)
+            }
+            overlay.onCursorAiChipSelected = { reply, autoSend, alreadyInserted, previousInserted ->
+                if (autoSend) overlay.hideFloatingReplies()
+                val a11y = PilotAccessibilityService.instance
+                if (a11y?.focusedIsPassword() == true) {
+                    overlay.hideFloatingReplies()
+                    mainHandler.post {
+                        Toast.makeText(appCtx, "🔒 পাসওয়ার্ড ফিল্ডে লেখা যাবে না", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    val ok = if (alreadyInserted) true
+                    else DivePilotImeService.instance?.commitAgentText(reply, previousInserted) == true ||
+                        a11y?.typeText(reply) == true
+                    if (!ok) {
+                        mainHandler.post {
+                            Toast.makeText(appCtx, "আগে মেসেজ লেখার বক্সে ট্যাপ করুন", Toast.LENGTH_SHORT).show()
+                        }
+                    } else if (autoSend && !SafetyGate.needsApproval(AgentAction("type", text = reply), reply)) {
+                        mainHandler.postDelayed({
+                            val svc = PilotAccessibilityService.instance
+                            if (svc != null) {
+                                svc.clickSendOrEnter { DivePilotImeService.instance?.performEnterOrSearch() == true }
+                            } else {
+                                DivePilotImeService.instance?.performEnterOrSearch()
+                            }
+                        }, 90L)
+                    }
+                }
+            }
+            overlay.onCursorBarClose = {
+                Settings(appCtx).showCursorBar = false
+                onUiCursorBarClosed?.invoke()
             }
         }
 
