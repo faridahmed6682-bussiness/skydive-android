@@ -1176,8 +1176,9 @@ class GeminiKeyResolverTest {
         assertTrue(TreePolicy.isContentDependentPackage("com.whatsapp"))
         assertFalse(TreePolicy.isContentDependentPackage("com.android.settings"))
 
-        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false, firstStep = true))
-        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false, contentApp = true))
+        // Tree-first: rich tree stays fast (no screenshot) even on first step or social/content apps
+        assertFalse(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false, firstStep = true))
+        assertFalse(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false, contentApp = true))
         assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false, verifyingDone = true))
         assertFalse(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false))
 
@@ -1544,6 +1545,7 @@ class GeminiKeyResolverTest {
         assertTrue(fbPrompt.contains("Core workflow:"))
         assertTrue(fbPrompt.contains("People"))
         assertTrue(fbPrompt.contains("Add Friend"))
+        assertTrue(fbPrompt.contains("Nusrat"))
     }
 
     @Test fun skillPrivacyWholeWordAndMultiPackManifestWork() {

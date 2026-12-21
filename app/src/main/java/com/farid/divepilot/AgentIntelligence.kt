@@ -216,7 +216,8 @@ object AppSkillRegistry {
             name = "Facebook",
             playbook = listOf(
                 "Prefer top search icon; feed layouts shift dynamically.",
-                "When searching people/names/friends, tap the 'People' tab to show only profiles, then tap 'Add Friend' directly from the list (open profiles only if extra verification is needed)."
+                "When asked to add girls/boys/friends (e.g. 'মেয়ে'/'ছেলে'), NEVER search generic words like 'girl' or 'boy'. Search realistic Bangladeshi names instead (girls: Nusrat, Sadia, Farhana, Tasnim, Jannat, Mim, Tania, Riya; boys: Tanvir, Rakib, Fahim, Nafis, Sajid, Imran).",
+                "After searching, tap the 'People' tab to show only profiles, then tap 'Add Friend' directly from the list (do NOT open each profile unless extra verification is needed). If fewer than target remain, scroll or search the next name."
             ),
             recoveryTips = listOf(
                 "If feed stops responding, scroll down slightly or use Back to exit Reels/overlays."
@@ -677,11 +678,11 @@ object LiveRegrounder {
 }
 
 /**
- * Smart hybrid perception policy:
- * - Fast Accessibility Tree only for clear native forms/settings/simple navigation
- * - High-resolution Screenshot + Set-of-Marks on first step, content/visual apps
- *   (browsers, chat, social, media, maps, shopping), sparse UI, NO_CHANGE, stuck,
- *   or final done verification.
+ * Fast Tree-first hybrid perception policy:
+ * - Always uses compact Accessibility Tree ONLY when the screen has a rich labeled tree
+ *   (fast sub-2s steps, 0 image tokens, routes to 28.8K RPD Gemma 4 26B/31B).
+ * - Captures Screenshot + Set-of-Marks only when tree is sparse/unlabeled, explicitly requested,
+ *   stuck / repeated NO_CHANGE, or verifying final done.
  */
 object TreePolicy {
     private val contentAppPrefixes = listOf(
@@ -719,7 +720,7 @@ object TreePolicy {
         verifyingDone: Boolean = false
     ): Boolean {
         if (!richTree) return true
-        if (explicitRequested || firstStep || contentApp || verifyingDone) return true
+        if (explicitRequested || verifyingDone) return true
         return consecutiveNoChange >= 2 || isStuck
     }
 }
