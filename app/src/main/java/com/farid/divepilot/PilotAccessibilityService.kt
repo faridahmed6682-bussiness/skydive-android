@@ -155,6 +155,61 @@ class PilotAccessibilityService : AccessibilityService() {
         return false
     }
 
+    /**
+     * Climbs up from the hit-tested leaf/node to click a clickable parent container
+     * (useful when a TextView/ImageView inside a card swallows taps without forwarding).
+     */
+    fun clickAncestorAt(px: Int, py: Int): Boolean {
+        val (screenW, screenH) = realScreenSize()
+        for (root in candidateRoots(screenH)) {
+            var cur = deepestAt(root, px, py) ?: continue
+            var depth = 0
+            while (depth < 4) {
+                val parent = cur.parent ?: break
+                val bounds = android.graphics.Rect()
+                parent.getBoundsInScreen(bounds)
+                val hugeFullScreen = bounds.width() > screenW * 0.88 && bounds.height() > screenH * 0.82
+                if (!hugeFullScreen && parent.isVisibleToUser && hasClickAction(parent)) {
+                    if (parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                }
+                cur = parent
+                depth++
+            }
+        }
+        return false
+    }
+
+    /** Returns (isKeyboardVisible, topNormalizedY 0..1000) for any active IME window. */
+    fun keyboardBoundsNorm(): Pair<Boolean, Int> {
+        val (_, screenH) = realScreenSize()
+        if (screenH <= 0) return false to 1000
+        try {
+            windows?.forEach { win ->
+                if (win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    val b = android.graphics.Rect()
+                    win.getBoundsInScreen(b)
+                    if (b.height() > screenH / 8 && b.top < screenH) {
+                        val topNorm = (b.top * 1000 / screenH).coerceIn(0, 1000)
+                        return true to topNorm
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return false to 1000
+    }
+
+    /** Hides the soft keyboard safely if open. */
+    fun dismissKeyboard(): Boolean {
+        val (visible, _) = keyboardBoundsNorm()
+        if (!visible) return false
+        DivePilotImeService.instance?.hideKeyboard()
+        Thread.sleep(140)
+        if (!keyboardBoundsNorm().first) return true
+        val backed = back()
+        if (backed) Thread.sleep(220)
+        return backed || !keyboardBoundsNorm().first
+    }
+
     fun enter(): Boolean {
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused != null && android.os.Build.VERSION.SDK_INT >= 30) {
@@ -304,6 +359,90 @@ class PilotAccessibilityService : AccessibilityService() {
         node.isEditable || node.actionList.any {
             it.id == AccessibilityNodeInfo.ACTION_SET_TEXT || it.id == AccessibilityNodeInfo.ACTION_PASTE
         }
+
+    data class TypeAttemptResult(
+        val ok: Boolean,
+        val observedBefore: String,
+        val observedAfter: String,
+        val cleared: Boolean,
+        val method: String
+    )
+
+    private fun readNonSensitiveInputText(node: AccessibilityNodeInfo?): String {
+        if (node == null || node.isPassword || isSensitiveField(node)) return ""
+        if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText) return ""
+        return node.text?.toString().orEmpty()
+    }
+
+    fun focusedInputText(): String? {
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
+        if (focused.isPassword || isSensitiveField(focused)) return null
+        return readNonSensitiveInputText(focused)
+    }
+
+    private fun resolveTargetEditableNode(px: Int, py: Int): AccessibilityNodeInfo? {
+        if (px >= 0 && py >= 0) {
+            candidateRoots().firstNotNullOfOrNull { deepestAt(it, px, py) }?.let { node ->
+                if (isEditableOrSettable(node)) return node
+            }
+        }
+        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { focused ->
+            if (isEditableOrSettable(focused)) return focused
+        }
+        return candidateRoots().firstNotNullOfOrNull { findEditable(it) }
+    }
+
+    /**
+     * Auto-clears existing non-password text cleanly, writes [text] via IME or Accessibility,
+     * and reads back the resulting field text so callers can run Keyboard Recovery if needed.
+     */
+    fun clearInputAndType(
+        text: String,
+        px: Int = -1,
+        py: Int = -1,
+        preferIme: Boolean = true
+    ): TypeAttemptResult {
+        val target = resolveTargetEditableNode(px, py)
+        if (target != null && (target.isPassword || isSensitiveField(target))) {
+            return TypeAttemptResult(false, "", "", false, "blocked_sensitive")
+        }
+        val before = readNonSensitiveInputText(target)
+        var cleared = before.isEmpty()
+
+        // Step 1: If existing text is present, explicitly clear via Accessibility first so IME doesn't append
+        if (target != null && before.isNotEmpty()) {
+            val clearArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+            }
+            if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)) {
+                cleared = true
+            }
+        }
+
+        // Step 2: Prefer DivePilot IME if active (clears its buffer + selection, then commits Unicode text)
+        val ime = DivePilotImeService.instance
+        if (preferIme && ime != null && ime.clearAndCommitAgentText(text)) {
+            Thread.sleep(90)
+            val afterNode = resolveTargetEditableNode(px, py)
+            val after = readNonSensitiveInputText(afterNode)
+            if (InputAndKeyboardPolicy.verifyTypedTextMatches(text, before, after) || after.isEmpty()) {
+                // Note: in some custom/WebView boxes `after` stays unreadable via a11y even when IME committed.
+                return TypeAttemptResult(true, before, after, cleared || true, "ime_clear_commit")
+            }
+        }
+
+        // Step 3: Accessibility node focus + ACTION_SET_TEXT / Clipboard Paste with full selection replace
+        val node = target ?: return TypeAttemptResult(false, before, before, cleared, "no_editable_node")
+        if (node.isPassword || isSensitiveField(node)) {
+            return TypeAttemptResult(false, "", "", false, "blocked_sensitive")
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val wrote = setTextOrPaste(node, text)
+        Thread.sleep(90)
+        val after = readNonSensitiveInputText(resolveTargetEditableNode(px, py) ?: node)
+        return TypeAttemptResult(wrote, before, after, cleared || wrote, "a11y_set_or_paste")
+    }
 
     /** Set text on the focused editable node; falls back to clipboard ACTION_PASTE,
      *  then click-then-set on any visible editable node across active and popup windows. */

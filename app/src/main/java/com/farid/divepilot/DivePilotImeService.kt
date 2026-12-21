@@ -907,6 +907,44 @@ class DivePilotImeService : InputMethodService() {
         } catch (_: Exception) { false }
     }
 
+    /** Clears existing non-password input text first, then commits [text] cleanly. */
+    fun clearAndCommitAgentText(text: String): Boolean {
+        if (text.isEmpty()) return false
+        val info = currentInputEditorInfo
+        if (info != null && ImeInputHelper.isPasswordInputType(info.inputType)) return false
+        val ic = currentInputConnection ?: return false
+        return try {
+            ic.beginBatchEdit()
+            try {
+                clearComposingOnly()
+                val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)?.text
+                if (!extracted.isNullOrEmpty()) {
+                    ic.setSelection(0, extracted.length)
+                    ic.commitText("", 1)
+                } else {
+                    val beforeLen = ic.getTextBeforeCursor(2000, 0)?.length ?: 0
+                    val afterLen = ic.getTextAfterCursor(2000, 0)?.length ?: 0
+                    if (beforeLen > 0 || afterLen > 0) {
+                        ic.deleteSurroundingText(beforeLen, afterLen)
+                    }
+                }
+                phoneticBuffer.clear()
+                ic.commitText(text, 1)
+            } finally {
+                ic.endBatchEdit()
+            }
+        } catch (_: Exception) { false }
+    }
+
+    fun hideKeyboard(): Boolean {
+        return try {
+            mainHandler.post {
+                try { requestHideSelf(0) } catch (_: Exception) {}
+            }
+            true
+        } catch (_: Exception) { false }
+    }
+
     fun moveCursor(delta: Int): Boolean {
         val ic = currentInputConnection ?: return false
         val steps = kotlin.math.abs(delta).coerceIn(1, 20)

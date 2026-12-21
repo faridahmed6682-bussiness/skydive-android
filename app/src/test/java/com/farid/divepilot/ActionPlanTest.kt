@@ -679,7 +679,7 @@ class ProUpgradeTest {
 
     @Test fun benchmarkRunnerPassesAllBuiltInCases() {
         val report = BenchmarkRunner.runAll()
-        assertEquals(20, report.total)
+        assertEquals(23, report.total)
         val failedNames = report.results.filter { !it.passed }.map { "${it.name}: ${it.detail}" }
         assertTrue("Benchmark failures: $failedNames", failedNames.isEmpty())
     }
@@ -1694,6 +1694,137 @@ class GeminiKeyResolverTest {
         assertTrue(cleanScreens.isEmpty())
     }
 }
+
+class AccuracyUpgradesTest {
+    @Test fun taskGoalCounterParsesBengaliEnglishAndIgnoresTimesOrMoney() {
+        val followBn = TaskGoalCounterParser.parse("৫ জনকে ফলো করো")
+        assertNotNull(followBn)
+        assertEquals(5, followBn!!.targetCount)
+        assertEquals(CounterActionKind.FOLLOW, followBn.kind)
+
+        val likeEn = TaskGoalCounterParser.parse("like 3 posts in facebook")
+        assertNotNull(likeEn)
+        assertEquals(3, likeEn!!.targetCount)
+        assertEquals(CounterActionKind.LIKE, likeEn.kind)
+
+        val wordBn = TaskGoalCounterParser.parse("তিন জনকে ফ্রেন্ড রিকোয়েস্ট পাঠাও")
+        assertNotNull(wordBn)
+        assertEquals(3, wordBn!!.targetCount)
+        assertEquals(CounterActionKind.ADD_FRIEND, wordBn.kind)
+
+        // Must ignore non-repetition numbers (alarms, timers, money, single opens)
+        assertNull(TaskGoalCounterParser.parse("set alarm 7:30 am"))
+        assertNull(TaskGoalCounterParser.parse("5 মিনিট timer"))
+        assertNull(TaskGoalCounterParser.parse("৫০০ টাকা রিচার্জ করো"))
+        assertNull(TaskGoalCounterParser.parse("YouTube খুলে ১টা গান চালাও"))
+    }
+
+    @Test fun taskProgressCounterTracksDeduplicatesRestoresAndGuardsDone() {
+        val counter = TaskProgressCounter.fromGoal("follow 3 people")
+        assertTrue(counter.isTracking)
+        assertFalse(counter.isComplete)
+
+        // Search or scroll must NOT increment counter
+        assertFalse(counter.recordAttempt(AgentAction("tap", 900, 80, reason = "Search"), true, false, "Search", screenSig = "s1"))
+        assertFalse(counter.recordAttempt(AgentAction("scroll_down"), true, false, "", screenSig = "s1"))
+
+        // Successful Follow taps increment cleanly (and duplicate on same card/sig doesn't double-count)
+        assertTrue(counter.recordAttempt(AgentAction("tap", 800, 300, reason = "Follow Alice"), true, false, "Follow", "Alice", "s1"))
+        assertFalse(counter.recordAttempt(AgentAction("tap", 800, 300, reason = "Follow Alice"), true, false, "Follow", "Alice", "s1"))
+        assertEquals(1, counter.completed)
+
+        // NO_CHANGE must NOT count
+        assertFalse(counter.recordAttempt(AgentAction("tap", 800, 500, reason = "Follow Bob"), true, true, "Follow", "Bob", "s1"))
+        assertEquals(1, counter.completed)
+
+        // Premature done must be rejected while remaining > 0
+        assertTrue(counter.shouldRejectPrematureDone())
+        assertTrue(counter.promptBlock().contains("1/3"))
+
+        // Finish remaining 2
+        assertTrue(counter.recordAttempt(AgentAction("tap", 800, 500, reason = "Follow Bob"), true, false, "Follow", "Bob", "s1"))
+        assertTrue(counter.recordAttempt(AgentAction("tap", 800, 700, reason = "Follow Carol"), true, false, "Follow", "Carol", "s2"))
+        assertTrue(counter.isComplete)
+        assertFalse(counter.shouldRejectPrematureDone())
+        assertTrue(counter.promptBlock().contains("COMPLETE"))
+
+        // Checkpoint history restore works across pauses
+        val resumed = TaskProgressCounter.fromGoal("follow 3 people")
+        resumed.restoreFromHistory(listOf("tap Follow Alice -> ok", "[Counter: 2/3]"))
+        assertEquals(2, resumed.completed)
+        assertEquals(1, resumed.remaining)
+    }
+
+    @Test fun inputAndKeyboardPolicyDetectsObscuredTapsAndStaleText() {
+        // Button hidden behind open soft keyboard -> must trigger dismiss
+        assertTrue(
+            InputAndKeyboardPolicy.needsKeyboardDismissForTap(
+                tapX = 500,
+                tapY = 820,
+                keyboardVisible = true,
+                keyboardTopNorm = 600,
+                reason = "Next button",
+                targetLabel = "Next"
+            )
+        )
+        // Above keyboard -> safe to tap directly
+        assertFalse(
+            InputAndKeyboardPolicy.needsKeyboardDismissForTap(
+                tapX = 500,
+                tapY = 300,
+                keyboardVisible = true,
+                keyboardTopNorm = 600,
+                reason = "Search result"
+            )
+        )
+        // Explicit IME key -> do not dismiss keyboard
+        assertFalse(
+            InputAndKeyboardPolicy.needsKeyboardDismissForTap(
+                tapX = 900,
+                tapY = 920,
+                keyboardVisible = true,
+                keyboardTopNorm = 600,
+                reason = "keyboard enter key",
+                targetId = "ime_enter"
+            )
+        )
+
+        // Verification of cleared & replaced input text vs un-cleared append
+        assertTrue(InputAndKeyboardPolicy.verifyTypedTextMatches("cricket highlights", "old query", "cricket highlights"))
+        assertFalse(InputAndKeyboardPolicy.verifyTypedTextMatches("cricket", "old query", "old querycricket"))
+        assertFalse(InputAndKeyboardPolicy.verifyTypedTextMatches("cricket", "old query", "cricketold query"))
+        assertFalse(InputAndKeyboardPolicy.verifyTypedTextMatches("cricket", "", ""))
+    }
+
+    @Test fun smartBoundRetryPrefersNestedChildrenAvoidsExternalButtonsAndNudgesUnmarked() {
+        val card = ScreenElement("e1", "text", "Video card", 500, 400, 80, 300, 920, 500)
+        val playChild = ScreenElement("e2", "button", "Play", 220, 400, 120, 340, 320, 460)
+        val unrelatedNext = ScreenElement("e3", "button", "Next", 850, 400, 780, 340, 940, 460)
+
+        val candidates = SmartBoundRetryPlanner.generateCandidates(
+            action = AgentAction("tap", 500, 400, targetId = "e1"),
+            targetElement = card,
+            allElements = listOf(card, playChild),
+            maxCandidates = 2
+        )
+        assertEquals(2, candidates.size)
+        // Prefers inner clickable child button first
+        assertEquals(220, candidates[0].x)
+        assertEquals(400, candidates[0].y)
+
+        // Unmarked visual point fallback generates tight clamped radial nudges avoiding adjacent unrelated button
+        val unmarked = SmartBoundRetryPlanner.generateCandidates(
+            action = AgentAction("tap", 765, 400),
+            targetElement = null,
+            allElements = listOf(unrelatedNext),
+            maxCandidates = 4
+        )
+        assertTrue(unmarked.isNotEmpty())
+        assertTrue(unmarked.all { it.x in 0..1000 && it.y in 0..1000 })
+        assertTrue(unmarked.none { it.x in unrelatedNext.left..unrelatedNext.right && it.y in unrelatedNext.top..unrelatedNext.bottom })
+    }
+}
+
 
 
 

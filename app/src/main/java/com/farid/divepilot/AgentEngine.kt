@@ -224,7 +224,17 @@ class AgentEngine(
             } else if (plan.isMultiStep) {
                 log("🧭 Plan (${plan.subgoals.size} ধাপ): ${plan.subgoals.joinToString(" → ")}")
             }
-            notifyStep(resumeStep, 0, goal, plan.activeSubgoal?.take(28) ?: "ভাবছি…")
+            val taskCounter = TaskProgressCounter.fromGoal(goal).apply {
+                if (resumeHistory.isNotEmpty()) restoreFromHistory(resumeHistory)
+            }
+            if (taskCounter.isTracking) {
+                log("🔢 টাস্ক কাউন্টার চালু: লক্ষ্য ${taskCounter.targetCount}টি ${taskCounter.spec?.unitLabel}")
+            }
+            val startPhase = buildString {
+                if (taskCounter.isTracking) append("🔢 ${taskCounter.completed}/${taskCounter.targetCount} • ")
+                append(plan.activeSubgoal?.take(24) ?: "ভাবছি…")
+            }
+            notifyStep(resumeStep, 0, goal, startPhase)
             val loopGuard = ActionLoopGuard()
             val blacklist = FailedActionBlacklist()
             val pendingSpots = PendingSpotBuffer()
@@ -265,6 +275,7 @@ class AgentEngine(
                 }
 
                 val beforePkg = PilotAccessibilityService.currentPackage
+                val (kbOpenThisStep, kbTopThisStep) = a11y.keyboardBoundsNorm()
                 val screenElems = a11y.screenElements()
                 val richTree = TreePolicy.isRichTree(screenElems)
                 val screenSig = TrainingContext.signature(screenElems)
@@ -297,8 +308,9 @@ class AgentEngine(
                     val size = a11y.realScreenSize()
                     w = size.first; h = size.second
                     if (!stealth() && settings.debugOverlay) overlay.showDebugElements(combinedElems)
-                    val phaseLabel = plan.activeSubgoal?.let { "⚡ ${it.take(24)}" } ?: "দ্রুত দেখছি…"
-                    uiStatus("ধাপ $step", showStop = true)
+                    val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
+                    val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "⚡ ${it.take(22)}" } ?: "দ্রুত দেখছি…")
+                    uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
                     notifyStep(step, 0, goal, phaseLabel)
                 } else {
                     if (capture == null) {
@@ -356,8 +368,9 @@ class AgentEngine(
                         return
                     }
                     if (!stealth() && settings.debugOverlay && !blackFrame) overlay.showDebugElements(combinedElems)
-                    val phaseLabel = plan.activeSubgoal?.let { "🪂 ${it.take(24)}" } ?: "স্ক্রিন দেখছি…"
-                    uiStatus("ধাপ $step", showStop = true)
+                    val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
+                    val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "🪂 ${it.take(22)}" } ?: "স্ক্রিন দেখছি…")
+                    uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
                     notifyStep(step, 0, goal, phaseLabel)
                 }
                 val tokenSaver = settings.tokenSaverEnabled
@@ -404,6 +417,8 @@ class AgentEngine(
                         stepLanes, goal, promptHistory,
                         "Pkg: $beforePkg\n" +
                             plan.promptBlock() +
+                            taskCounter.promptBlock() +
+                            (if (kbOpenThisStep) "Keyboard: OPEN covering bottom y>=$kbTopThisStep..1000. If your target is obscured beneath the keyboard, press enter or back to close keyboard.\n" else "") +
                             skillBlock +
                             blacklistBlock +
                             chatBlock +
@@ -570,6 +585,17 @@ class AgentEngine(
                 }
                 when (action.action) {
                     "done" -> {
+                        if (taskCounter.isTracking && !taskCounter.isComplete && taskCounter.shouldRejectPrematureDone()) {
+                            forceScreenshot = CaptureService.instance != null
+                            forcePlannerNext = true
+                            history.add(
+                                "COUNTER GUARD: only ${taskCounter.completed}/${taskCounter.targetCount} completed (${taskCounter.remaining} remaining). " +
+                                    "Scroll or find the remaining items and complete ${taskCounter.targetCount} before returning done."
+                            )
+                            log("🔢 টাস্ক কাউন্টার: এখনও বাকি (${taskCounter.completed}/${taskCounter.targetCount}) — কাজ চালিয়ে যাচ্ছি")
+                            step++
+                            continue
+                        }
                         // Planner Tier final verification before accepting done (up to 2 rejections per screen).
                         val canVerify = !usedPlannerThisStep && plannerLanes.isNotEmpty() &&
                             (screenSig != lastVerifySig || verifyRejectCount < 2)
@@ -695,9 +721,45 @@ class AgentEngine(
                     }
                     execAction = regrounded.action
                 }
+                // Keyboard Recovery: if a non-keyboard tap targets a button hidden behind an open IME window,
+                // dismiss the keyboard cleanly first and re-ground onto the newly revealed button bounds.
+                val targetElemPre = SmartBoundRetryPlanner.resolveElementForAction(execAction, combinedElems)
+                val (kbOpenPre, kbTopPre) = a11y.keyboardBoundsNorm()
+                if (execAction.action in setOf("tap", "long_press") &&
+                    InputAndKeyboardPolicy.needsKeyboardDismissForTap(
+                        tapX = execAction.x,
+                        tapY = execAction.y,
+                        keyboardVisible = kbOpenPre,
+                        keyboardTopNorm = kbTopPre,
+                        reason = execAction.reason,
+                        targetId = execAction.targetId,
+                        targetLabel = targetElemPre?.label.orEmpty()
+                    )
+                ) {
+                    log("⌨️ কীবোর্ড বাটন ঢেকে রেখেছে (y>=$kbTopPre) — কীবোর্ড নামিয়ে আবার টার্গেট নিচ্ছি")
+                    val preKbSnap = a11y.screenSnapshot()
+                    a11y.dismissKeyboard()
+                    waitForScreenSettle(a11y, preKbSnap, 700L)
+                    val afterKbElems = a11y.screenElements()
+                    val postKb = LiveRegrounder.reground(execAction, screenElems, afterKbElems)
+                    if (postKb.moved) {
+                        log("🎯 কীবোর্ড সরানোর পর নতুন অবস্থান: (${postKb.action.x},${postKb.action.y})")
+                    }
+                    execAction = postKb.action
+                }
                 // Approval gate — hit-test the REAL element label under the target.
                 val targetText = if (execAction.x in 0..1000 && execAction.y in 0..1000)
                     a11y.nodeTextAt(execAction.x * w / 1000, execAction.y * h / 1000) else ""
+                if (taskCounter.isTracking && taskCounter.isComplete &&
+                    execAction.action in setOf("tap", "enter") &&
+                    taskCounter.matchesTargetAction(execAction, targetText.ifBlank { targetElemPre?.label.orEmpty() }, targetElemPre?.context.orEmpty())
+                ) {
+                    history.add("TASK COUNTER REACHED (${taskCounter.completed}/${taskCounter.targetCount}): STOP adding extra items and return action=\"done\" immediately.")
+                    log("🔢 টাস্ক কাউন্টার পূর্ণ (${taskCounter.completed}/${taskCounter.targetCount}) — অতিরিক্ত ধাপ থামানো হলো")
+                    forcePlannerNext = true
+                    step++
+                    continue
+                }
                 val needsGate = settings.approveEveryTap && execAction.action in setOf("tap", "long_press", "type") ||
                     SafetyGate.needsApproval(execAction, goal, targetText) ||
                     (execAction.action == "type" && a11y.focusedIsPassword())
@@ -775,6 +837,50 @@ class AgentEngine(
                             if (tapped) finalChanged = waitForScreenSettle(a11y, beforeSnap, 900L)
                         } else {
                             log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
+                        }
+                        // Smart Bound Retry: climb clickable ancestor, then try safe interior/child points within bounds
+                        if (!finalChanged && execAction.action == "tap" && !stopRequested && !needsGate) {
+                            val ancestorClicked = a11y.clickAncestorAt(execAction.x * w / 1000, execAction.y * h / 1000)
+                            if (ancestorClicked) {
+                                log("🔁 ক্লিকেবল প্যারেন্ট কন্টেইনার দিয়ে আবার চেষ্টা")
+                                finalChanged = waitForScreenSettle(a11y, beforeSnap, 650L)
+                            }
+                        }
+                        if (!finalChanged && execAction.action == "tap" && !stopRequested && !needsGate) {
+                            val retryElems = a11y.screenElements().ifEmpty { combinedElems }
+                            val ownerEl = SmartBoundRetryPlanner.resolveElementForAction(execAction, retryElems)
+                                ?: targetElemPre
+                            val candidates = SmartBoundRetryPlanner.generateCandidates(
+                                action = execAction,
+                                targetElement = ownerEl,
+                                allElements = retryElems,
+                                maxCandidates = 2
+                            )
+                            for (cand in candidates) {
+                                if (stopRequested) break
+                                val candLabel = a11y.nodeTextAt(cand.x * w / 1000, cand.y * h / 1000)
+                                if (settings.approveEveryTap ||
+                                    SafetyGate.needsApproval(execAction.copy(x = cand.x, y = cand.y), goal, candLabel)
+                                ) {
+                                    continue
+                                }
+                                log("🎯 স্মার্ট বাউন্ড রিট্রাই: ${cand.strategy} (${cand.x},${cand.y})")
+                                val retried = awaitGesture { done ->
+                                    a11y.tap(
+                                        (cand.x.coerceIn(0, 1000) * w / 1000f),
+                                        (cand.y.coerceIn(0, 1000) * h / 1000f),
+                                        false,
+                                        done
+                                    )
+                                }
+                                if (retried) {
+                                    finalChanged = waitForScreenSettle(a11y, beforeSnap, 700L)
+                                    if (finalChanged) {
+                                        execAction = execAction.copy(x = cand.x, y = cand.y)
+                                        break
+                                    }
+                                }
+                            }
                         }
                     }
                     tapFinalChanged = finalChanged
@@ -859,6 +965,21 @@ class AgentEngine(
                 }
                 history.add("${execAction.action} ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
                 history.add(reflection.note)
+                if (taskCounter.recordAttempt(
+                        action = execAction,
+                        ok = ok,
+                        noChange = lastNoChange,
+                        targetLabel = resolvedLabel,
+                        targetContext = matchedEl?.context.orEmpty(),
+                        screenSig = screenSig
+                    )
+                ) {
+                    val cNote = taskCounter.historyNote()
+                    if (cNote.isNotBlank()) history.add(cNote)
+                    log("🔢 টাস্ক কাউন্টার: ${taskCounter.completed}/${taskCounter.targetCount} (${taskCounter.spec?.unitLabel})")
+                    uiStatus("ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}", showStop = true)
+                    notifyStep(step, 0, goal, "🔢 ${taskCounter.completed}/${taskCounter.targetCount} সম্পন্ন")
+                }
                 if (reflection.verdict == ReflectionVerdict.APP_SWITCHED) {
                     onLiveFrameEvent("অ্যাপ বদলেছে: ${afterPkg.substringAfterLast('.')}", false)
                 }
@@ -896,6 +1017,10 @@ class AgentEngine(
 
                     for ((bIdx, rawNext) in queuedFollowUps.withIndex()) {
                         if (stopRequested) break
+                        if (taskCounter.isTracking && taskCounter.isComplete) {
+                            log("🔢 লক্ষ্য ${taskCounter.completed}/${taskCounter.targetCount} পূর্ণ — ব্যাচ থামানো হলো")
+                            break
+                        }
                         val liveNow = a11y.screenElements()
                         val regroundedNext = if (rawNext.x in 0..1000 && rawNext.y in 0..1000 &&
                             rawNext.action in setOf("tap", "long_press", "type")
@@ -1037,6 +1162,19 @@ class AgentEngine(
                         }
                         history.add("${regroundedNext.action} ${regroundedNext.reason} [batch] -> ${if (bRes.ok) "ok" else "failed"}")
                         history.add(bReflect.note)
+                        if (taskCounter.recordAttempt(
+                                action = regroundedNext,
+                                ok = bRes.ok,
+                                noChange = bNoChange,
+                                targetLabel = bLabel,
+                                targetContext = bMatchedEl?.context.orEmpty(),
+                                screenSig = bBeforeScreenSig
+                            )
+                        ) {
+                            val cNote = taskCounter.historyNote()
+                            if (cNote.isNotBlank()) history.add(cNote)
+                            log("🔢 টাস্ক কাউন্টার: ${taskCounter.completed}/${taskCounter.targetCount} (${taskCounter.spec?.unitLabel})")
+                        }
                         lastNoChange = bNoChange
                         loopGuard.onStepResult(lastNoChange)
                         if (bReflect.verdict == ReflectionVerdict.NO_CHANGE) {
@@ -1310,19 +1448,47 @@ class AgentEngine(
                 if (action.text.isBlank()) {
                     log("⌨️ খালি লেখা — field মুছব না"); return ExecResult(false)
                 }
+                val tx = if (action.x in 0..1000) action.x * w / 1000 else -1
+                val ty = if (action.y in 0..1000) action.y * h / 1000 else -1
                 // Only tap first when the target really is an editable field —
                 // never let a "type" action press a Send/Submit button.
-                if (action.x in 0..1000 && action.y in 0..1000 &&
-                    a11y.isEditableAt((action.x * w / 1000), (action.y * h / 1000))
-                ) {
+                if (tx >= 0 && ty >= 0 && a11y.isEditableAt(tx, ty)) {
                     awaitGesture { done -> a11y.tap(px(action.x, w), px(action.y, h), false, done) }
-                    Thread.sleep(250)
+                    Thread.sleep(260)
                 }
                 if (a11y.focusedIsPassword()) {
                     log("🔒 Password field — নিজে লিখুন"); ExecResult(false)
                 } else {
-                    val viaIme = DivePilotImeService.instance?.commitAgentText(action.text) == true
-                    if (viaIme) ExecResult(true) else ExecResult(a11y.typeText(action.text))
+                    var attempt = a11y.clearInputAndType(action.text, tx, ty, preferIme = true)
+                    if (attempt.method == "blocked_sensitive") {
+                        log("🔒 Password field — নিজে লিখুন")
+                        return ExecResult(false)
+                    }
+                    val firstVerified = attempt.ok && (
+                        attempt.observedAfter.isEmpty() ||
+                            InputAndKeyboardPolicy.verifyTypedTextMatches(
+                                expected = action.text,
+                                observedBefore = attempt.observedBefore,
+                                observedAfter = attempt.observedAfter
+                            )
+                        )
+                    if (!firstVerified) {
+                        log("⌨️ কীবোর্ড রিকভারি — ইনপুট বক্স ক্লিয়ার করে আবার লেখার চেষ্টা করছি")
+                        if (tx >= 0 && ty >= 0) {
+                            awaitGesture { done -> a11y.tap(px(action.x, w), px(action.y, h), false, done) }
+                            Thread.sleep(320)
+                        }
+                        attempt = a11y.clearInputAndType(
+                            text = action.text,
+                            px = tx,
+                            py = ty,
+                            preferIme = (attempt.method != "ime_clear_commit")
+                        )
+                    }
+                    if (attempt.ok && attempt.observedBefore.isNotBlank()) {
+                        log("🧹 আগের লেখা ক্লিয়ার করে নতুন লেখা হয়েছে")
+                    }
+                    ExecResult(attempt.ok)
                 }
             }
             "swipe" -> ExecResult(awaitGesture { done ->

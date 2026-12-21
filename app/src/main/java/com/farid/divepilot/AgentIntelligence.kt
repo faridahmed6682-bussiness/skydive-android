@@ -753,3 +753,453 @@ object TapStrategy {
     fun preferTouchGesture(pkg: String, insideWebView: Boolean): Boolean =
         insideWebView || isBrowserPackage(pkg)
 }
+
+enum class CounterActionKind {
+    FOLLOW,
+    ADD_FRIEND,
+    LIKE,
+    SEND_MESSAGE,
+    COMMENT,
+    SUBSCRIBE,
+    DELETE,
+    GENERIC
+}
+
+data class CounterSpec(
+    val targetCount: Int,
+    val kind: CounterActionKind,
+    val unitLabel: String
+)
+
+/**
+ * Extracts explicit repeat counts from Bengali/English commands
+ * (e.g. "৫ জনকে ফলো করো", "like 5 posts", "৩টি মেসেজ পাঠাও") while ignoring
+ * times (7:30), phone numbers (017...), money (500 tk), and timers (5 min).
+ */
+object TaskGoalCounterParser {
+    private val wordNumbers = mapOf(
+        "দুই" to 2, "দুইটা" to 2, "দুটি" to 2, "দুজন" to 2, "দুইজন" to 2, "two" to 2,
+        "তিন" to 3, "তিনটা" to 3, "তিনটি" to 3, "তিনজন" to 3, "three" to 3,
+        "চার" to 4, "চারটা" to 4, "চারটি" to 4, "চারজন" to 4, "four" to 4,
+        "পাঁচ" to 5, "পাঁচটা" to 5, "পাঁচটি" to 5, "পাঁচজন" to 5, "five" to 5,
+        "ছয়" to 6, "ছয়" to 6, "ছয়টা" to 6, "ছয়টি" to 6, "ছয়জন" to 6, "six" to 6,
+        "সাত" to 7, "সাতটা" to 7, "সাতটি" to 7, "সাতজন" to 7, "seven" to 7,
+        "আট" to 8, "আটটা" to 8, "আটটি" to 8, "আটজন" to 8, "eight" to 8,
+        "নয়" to 9, "নয়" to 9, "নয়টা" to 9, "নয়টি" to 9, "নয়জন" to 9, "nine" to 9,
+        "দশ" to 10, "দশটা" to 10, "দশটি" to 10, "দশজন" to 10, "ten" to 10,
+        "বারো" to 12, "twelve" to 12,
+        "পনেরো" to 15, "পনের" to 15, "fifteen" to 15,
+        "বিশ" to 20, "twenty" to 20
+    )
+
+    private val excludedAfterNumberRe = Regex(
+        """^(?:টায়|টায়|টার|টা\s*বাজে|:\d+|মিনিট|মিন|সেকেন্ড|ঘণ্টা|ঘন্টা|দিন|টাকা|হাজার|লক্ষ|কোটি|am|pm|min|mins|minute|minutes|sec|secs|second|seconds|hr|hrs|hour|hours|day|days|tk|taka|bdt|usd|%\b)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val unitPattern =
+        """(?:জনকে|জন|টা|টি|খানা|বার|people|persons?|users?|friends?|profiles?|accounts?|posts?|videos?|reels?|items?|messages?|msgs?|comments?|likes?|follows?|pages?|chats?)"""
+
+    private val numThenUnitRe = Regex(
+        """(?<![:\d])(\d{1,3})\s*-?\s*($unitPattern)(?![a-z0-9\u0980-\u09FF])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val verbThenNumRe = Regex(
+        """(?<![a-z0-9])(follow|like|love|react|add|send|reply|comment|subscribe|delete|remove|ফলো|লাইক|অ্যাড|পাঠাও|পাঠা|কমেন্ট|সাবস্ক্রাইব|মুছ|ডিলিট)\s+(?:to\s+|at\s+|first\s+)?(\d{1,3})(?![:\d])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun normalizeDigits(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            append(
+                when (ch) {
+                    in '০'..'৯' -> ('0'.code + (ch.code - '০'.code)).toChar()
+                    else -> ch
+                }
+            )
+        }
+    }
+
+    private fun detectKind(lowGoal: String): Pair<CounterActionKind, String> = when {
+        "add friend" in lowGoal || "friend request" in lowGoal || "ফ্রেন্ড" in lowGoal || "রিকোয়েস্ট" in lowGoal || "রিকুয়েস্ট" in lowGoal ->
+            CounterActionKind.ADD_FRIEND to "ফ্রেন্ড রিকোয়েস্ট"
+        "follow" in lowGoal || "ফলো" in lowGoal ->
+            CounterActionKind.FOLLOW to "ফলো"
+        "like" in lowGoal || "react" in lowGoal || "লাইক" in lowGoal || "রিঅ্যাক্ট" in lowGoal ->
+            CounterActionKind.LIKE to "লাইক"
+        "comment" in lowGoal || "কমেন্ট" in lowGoal ->
+            CounterActionKind.COMMENT to "কমেন্ট"
+        "subscribe" in lowGoal || "সাবস্ক্রাইব" in lowGoal ->
+            CounterActionKind.SUBSCRIBE to "সাবস্ক্রাইব"
+        "delete" in lowGoal || "remove" in lowGoal || "মুছ" in lowGoal || "ডিলিট" in lowGoal ->
+            CounterActionKind.DELETE to "ডিলিট"
+        "send" in lowGoal || "message" in lowGoal || "reply" in lowGoal || "মেসেজ" in lowGoal || "রিপ্লাই" in lowGoal || "পাঠা" in lowGoal ->
+            CounterActionKind.SEND_MESSAGE to "মেসেজ"
+        else ->
+            CounterActionKind.GENERIC to "আইটেম"
+    }
+
+    fun parse(goal: String): CounterSpec? {
+        val norm = normalizeDigits(goal).trim()
+        if (norm.isBlank()) return null
+        val low = norm.lowercase()
+        // Skip time/alarm/timer/dial commands immediately
+        if (Regex("""\b(alarm|timer|dial|call)\b|এলার্ম|অ্যালার্ম|টাইমার|কল\s*কর""").containsMatchIn(low)) {
+            return null
+        }
+        val (kind, unitLabel) = detectKind(low)
+
+        for (m in numThenUnitRe.findAll(low)) {
+            val n = m.groupValues[1].toIntOrNull() ?: continue
+            val tail = low.substring(m.range.first + m.groupValues[1].length).trimStart()
+            if (excludedAfterNumberRe.containsMatchIn(tail)) continue
+            if (n in 2..100) return CounterSpec(n, kind, unitLabel)
+        }
+
+        for (m in verbThenNumRe.findAll(low)) {
+            val n = m.groupValues[2].toIntOrNull() ?: continue
+            val tail = low.substring(m.range.last + 1).trimStart()
+            if (excludedAfterNumberRe.containsMatchIn(tail)) continue
+            if (n in 2..100) return CounterSpec(n, kind, unitLabel)
+        }
+
+        val tokens = low.split(Regex("""[\s,।.!?]+""")).filter { it.isNotBlank() }
+        for (i in tokens.indices) {
+            val n = wordNumbers[tokens[i]] ?: continue
+            val nextTok = tokens.getOrNull(i + 1).orEmpty()
+            val prevTok = tokens.getOrNull(i - 1).orEmpty()
+            if (excludedAfterNumberRe.containsMatchIn(nextTok)) continue
+            val hasUnitOrVerb = nextTok.matches(Regex(unitPattern)) ||
+                kind != CounterActionKind.GENERIC ||
+                prevTok in setOf("follow", "like", "add", "send", "delete", "ফলো", "লাইক")
+            if (hasUnitOrVerb && n in 2..100) {
+                return CounterSpec(n, kind, unitLabel)
+            }
+        }
+        return null
+    }
+}
+
+/** Tracks counted goal progress across steps, resume checkpoints, and premature-done guards. */
+class TaskProgressCounter(val spec: CounterSpec?) {
+    var completed: Int = 0
+        private set
+    var prematureDoneRejects: Int = 0
+        private set
+    private val countedKeys = LinkedHashSet<String>()
+
+    val isTracking: Boolean get() = spec != null
+    val targetCount: Int get() = spec?.targetCount ?: 0
+    val remaining: Int get() = (targetCount - completed).coerceAtLeast(0)
+    val isComplete: Boolean get() = spec != null && completed >= spec.targetCount
+
+    fun restoreFromHistory(history: List<String>) {
+        if (spec == null) return
+        val re = Regex("""\[Counter:\s*(\d+)\s*/\s*(\d+)]""")
+        for (line in history) {
+            val m = re.find(line) ?: continue
+            val prevDone = m.groupValues[1].toIntOrNull() ?: continue
+            val prevTarget = m.groupValues[2].toIntOrNull() ?: continue
+            if (prevTarget == spec.targetCount && prevDone in completed..spec.targetCount) {
+                completed = prevDone
+            }
+        }
+    }
+
+    fun matchesTargetAction(
+        action: AgentAction,
+        targetLabel: String,
+        targetContext: String = ""
+    ): Boolean {
+        val s = spec ?: return false
+        if (action.action !in setOf("tap", "enter")) return false
+        if (action.action == "enter") {
+            return s.kind == CounterActionKind.SEND_MESSAGE || s.kind == CounterActionKind.COMMENT
+        }
+        val label = targetLabel.trim().lowercase()
+        val reason = action.reason.trim().lowercase()
+        val combined = "$label $reason ${targetContext.lowercase()}"
+
+        val navIgnore = setOf(
+            "search", "সার্চ", "people", "users", "accounts", "posts", "videos",
+            "home", "back", "close", "skip", "not now", "cancel", "allow", "dismiss", "menu"
+        )
+        if (label in navIgnore && s.kind != CounterActionKind.GENERIC) return false
+
+        return when (s.kind) {
+            CounterActionKind.FOLLOW ->
+                ("follow" in combined && "following" !in label && "unfollow" !in label) ||
+                    ("ফলো" in combined && "ফলোয়িং" !in label)
+            CounterActionKind.ADD_FRIEND ->
+                ("add friend" in combined || "ফ্রেন্ড" in combined || "রিকোয়েস্ট" in combined || label == "add") &&
+                    "requested" !in label && "cancel" !in label
+            CounterActionKind.LIKE ->
+                ("like" in combined || "love" in combined || "react" in combined || "লাইক" in combined || "পছন্দ" in combined) &&
+                    "unlike" !in label && "liked" !in label
+            CounterActionKind.SEND_MESSAGE ->
+                "send" in combined || "reply" in combined || "পাঠান" in combined || "সেন্ড" in combined
+            CounterActionKind.COMMENT ->
+                "post" in combined || "comment" in combined || "reply" in combined || "পাঠান" in combined || "কমেন্ট" in combined
+            CounterActionKind.SUBSCRIBE ->
+                ("subscribe" in combined || "সাবস্ক্রাইব" in combined) && "subscribed" !in label
+            CounterActionKind.DELETE ->
+                "delete" in combined || "remove" in combined || "মুছ" in combined || "ডিলিট" in combined
+            CounterActionKind.GENERIC ->
+                label !in navIgnore && label.isNotBlank()
+        }
+    }
+
+    fun recordAttempt(
+        action: AgentAction,
+        ok: Boolean,
+        noChange: Boolean,
+        targetLabel: String,
+        targetContext: String = "",
+        screenSig: String = ""
+    ): Boolean {
+        if (!isTracking || !ok || noChange || isComplete) return false
+        if (!matchesTargetAction(action, targetLabel, targetContext)) return false
+        val dedupKey = "${targetContext.trim().lowercase().take(28)}|${targetLabel.trim().lowercase().take(24)}|${screenSig.take(24)}|${action.x / 30},${action.y / 30}"
+        if (!countedKeys.add(dedupKey)) return false
+        completed++
+        return true
+    }
+
+    fun shouldRejectPrematureDone(maxRejects: Int = 3): Boolean {
+        if (!isTracking || isComplete) return false
+        if (prematureDoneRejects >= maxRejects) return false
+        prematureDoneRejects++
+        return true
+    }
+
+    fun promptBlock(): String {
+        val s = spec ?: return ""
+        return if (isComplete) {
+            "TASK COUNTER: $completed/${s.targetCount} ${s.unitLabel} COMPLETE! Do NOT perform another ${s.unitLabel} action — return action=\"done\" now.\n"
+        } else {
+            "TASK COUNTER: $completed/${s.targetCount} ${s.unitLabel} done ($remaining remaining). Keep going (scroll if needed) until $completed/${s.targetCount}, then return done.\n"
+        }
+    }
+
+    fun historyNote(): String =
+        if (spec != null) "[Counter: $completed/${spec.targetCount}]" else ""
+
+    companion object {
+        fun fromGoal(goal: String): TaskProgressCounter =
+            TaskProgressCounter(TaskGoalCounterParser.parse(goal))
+    }
+}
+
+/**
+ * Pure JVM-testable decision logic for Auto-Clear input verification and
+ * Soft-Keyboard overlap recovery.
+ */
+object InputAndKeyboardPolicy {
+    private val imeKeyWords = listOf(
+        "keyboard", "কীবোর্ড", "enter", "search key", "ime", "emoji", "backspace", "space"
+    )
+
+    /**
+     * True when a tap targets an area covered by an open soft keyboard (so tapping directly
+     * would press a random letter instead of the obscured button beneath it).
+     */
+    fun needsKeyboardDismissForTap(
+        tapX: Int,
+        tapY: Int,
+        keyboardVisible: Boolean,
+        keyboardTopNorm: Int,
+        reason: String = "",
+        targetId: String = "",
+        targetLabel: String = ""
+    ): Boolean {
+        if (!keyboardVisible || tapX !in 0..1000 || tapY !in 0..1000) return false
+        if (keyboardTopNorm !in 250..940) return false
+        if (tapY < keyboardTopNorm - 8) return false
+        if (targetId.startsWith("ime", ignoreCase = true)) return false
+        val meta = "${reason.lowercase()} ${targetLabel.lowercase()}"
+        if (imeKeyWords.any { it in meta }) return false
+        return true
+    }
+
+    /**
+     * Verifies that typing replaced stale content rather than leaving the box empty
+     * or appending new text onto leftover text.
+     */
+    fun verifyTypedTextMatches(
+        expected: String,
+        observedBefore: String?,
+        observedAfter: String?
+    ): Boolean {
+        val exp = expected.trim()
+        if (exp.isEmpty()) return false
+        val after = observedAfter?.trim().orEmpty()
+        if (after.isEmpty()) return false
+        if (after == exp) return true
+        val before = observedBefore?.trim().orEmpty()
+        if (before.isNotEmpty() && !before.equals(exp, ignoreCase = true) &&
+            !exp.contains(before, ignoreCase = true) &&
+            after.length > exp.length &&
+            (after.startsWith(before) || after.endsWith(before))
+        ) {
+            return false // stale text remained and new text appended/prepended
+        }
+        return after.contains(exp)
+    }
+}
+
+data class RetryPoint(val x: Int, val y: Int, val strategy: String)
+
+/**
+ * Computes safe interior & nested-child fallback coordinates inside an element's
+ * bounds when an initial center tap produces NO_CHANGE.
+ */
+object SmartBoundRetryPlanner {
+    private const val MIN_SEPARATION_SQ = 14 * 14
+
+    fun resolveElementForAction(
+        action: AgentAction,
+        elements: List<ScreenElement>
+    ): ScreenElement? {
+        if (action.targetId.isNotBlank()) {
+            val tid = action.targetId.trim()
+            val byId = elements.firstOrNull {
+                it.id.equals(tid, ignoreCase = true) ||
+                    (tid.all(Char::isDigit) && it.id.equals("e$tid", ignoreCase = true))
+            }
+            if (byId != null) return byId
+        }
+        if (action.x !in 0..1000 || action.y !in 0..1000) return null
+        return elements.minByOrNull { el ->
+            val dx = el.cx - action.x
+            val dy = el.cy - action.y
+            dx * dx + dy * dy
+        }?.takeIf { el ->
+            val dx = el.cx - action.x
+            val dy = el.cy - action.y
+            dx * dx + dy * dy <= 60 * 60
+        }
+    }
+
+    fun generateCandidates(
+        action: AgentAction,
+        targetElement: ScreenElement?,
+        allElements: List<ScreenElement>,
+        alreadyTried: Set<Pair<Int, Int>> = emptySet(),
+        maxCandidates: Int = 2
+    ): List<RetryPoint> {
+        if (action.action != "tap" || action.x !in 0..1000 || action.y !in 0..1000) {
+            return emptyList()
+        }
+        val candidates = ArrayList<RetryPoint>()
+        val tried = HashSet(alreadyTried).apply { add(action.x to action.y) }
+
+        fun farEnoughFromTried(px: Int, py: Int): Boolean =
+            tried.none { (tx, ty) ->
+                val dx = tx - px
+                val dy = ty - py
+                dx * dx + dy * dy < MIN_SEPARATION_SQ
+            }
+
+        fun landsInsideDifferentButton(px: Int, py: Int, owner: ScreenElement?): Boolean {
+            return allElements.any { el ->
+                if (owner != null && el.id == owner.id) return@any false
+                if (owner != null && owner.label.isNotBlank() && el.label.equals(owner.label, ignoreCase = true)) {
+                    return@any false
+                }
+                val inside = px in el.left..el.right && py in el.top..el.bottom
+                if (!inside) return@any false
+                if (owner != null) {
+                    val elArea = (el.right - el.left).coerceAtLeast(1) * (el.bottom - el.top).coerceAtLeast(1)
+                    val ownerArea = (owner.right - owner.left).coerceAtLeast(1) * (owner.bottom - owner.top).coerceAtLeast(1)
+                    // Allow tapping an inner child inside a large owner, block colliding with unrelated sibling/external button
+                    val contained = el.left >= owner.left - 8 && el.right <= owner.right + 8 &&
+                        el.top >= owner.top - 8 && el.bottom <= owner.bottom + 8 && elArea < ownerArea
+                    !contained
+                } else {
+                    el.kind == "button" || el.kind == "input"
+                }
+            }
+        }
+
+        if (targetElement != null &&
+            targetElement.right > targetElement.left + 10 &&
+            targetElement.bottom > targetElement.top + 10
+        ) {
+            val l = targetElement.left.coerceIn(0, 995)
+            val t = targetElement.top.coerceIn(0, 995)
+            val r = targetElement.right.coerceIn(l + 1, 1000)
+            val b = targetElement.bottom.coerceIn(t + 1, 1000)
+            val boxW = r - l
+            val boxH = b - t
+            val targetArea = boxW * boxH
+
+            // 1) Smaller clickable/labeled child elements inside this container
+            val nestedChildren = allElements.filter { el ->
+                el.id != targetElement.id &&
+                    el.cx in l..r && el.cy in t..b &&
+                    (el.kind == "button" || el.kind == "input" || el.label.isNotBlank()) &&
+                    ((el.right - el.left).coerceAtLeast(1) * (el.bottom - el.top).coerceAtLeast(1)) < (targetArea * 0.78)
+            }.sortedWith(
+                compareBy<ScreenElement> { if (it.kind == "button" || it.kind == "input") 0 else 1 }
+                    .thenBy { (it.right - it.left).coerceAtLeast(1) * (it.bottom - it.top).coerceAtLeast(1) }
+            )
+            for (child in nestedChildren) {
+                if (farEnoughFromTried(child.cx, child.cy)) {
+                    candidates.add(RetryPoint(child.cx, child.cy, "ভেতরের চাইল্ড বাটন (${child.label.ifBlank { child.id }.take(18)})"))
+                    tried.add(child.cx to child.cy)
+                    if (candidates.size >= maxCandidates) return candidates
+                }
+            }
+
+            // 2) Safe inset probes inside target bounds
+            val padX = (boxW * 0.16f).toInt().coerceIn(4, (boxW / 3).coerceAtLeast(4))
+            val padY = (boxH * 0.22f).toInt().coerceIn(4, (boxH / 3).coerceAtLeast(4))
+            val rawProbes = ArrayList<RetryPoint>()
+            if (targetElement.cy < 110) {
+                rawProbes.add(RetryPoint(targetElement.cx.coerceIn(l + padX, r - padX), (b - padY).coerceIn(t, b), "টপ-বার এড়িয়ে নিচের অংশ"))
+            } else if (targetElement.cy > 890) {
+                rawProbes.add(RetryPoint(targetElement.cx.coerceIn(l + padX, r - padX), (t + padY).coerceIn(t, b), "বটম-বার এড়িয়ে উপরের অংশ"))
+            }
+            if (boxW >= 240) {
+                rawProbes.add(RetryPoint((l + (boxW * 0.26f).toInt()).coerceIn(l + padX, r - padX), targetElement.cy.coerceIn(t, b), "বাউন্ডের বাম-তৃতীয়াংশ"))
+                rawProbes.add(RetryPoint((r - (boxW * 0.18f).toInt()).coerceIn(l + padX, r - padX), targetElement.cy.coerceIn(t, b), "বাউন্ডের ডান অংশ"))
+            }
+            if (boxH >= 90) {
+                rawProbes.add(RetryPoint(targetElement.cx.coerceIn(l, r), (t + (boxH * 0.30f).toInt()).coerceIn(t + padY, b - padY), "বাউন্ডের উপরের অংশ"))
+                rawProbes.add(RetryPoint(targetElement.cx.coerceIn(l, r), (b - (boxH * 0.30f).toInt()).coerceIn(t + padY, b - padY), "বাউন্ডের নিচের অংশ"))
+            }
+            if (rawProbes.isEmpty()) {
+                rawProbes.add(RetryPoint((l + padX).coerceIn(0, 1000), targetElement.cy.coerceIn(t, b), "বাউন্ডের বাম দিক"))
+                rawProbes.add(RetryPoint((r - padX).coerceIn(0, 1000), targetElement.cy.coerceIn(t, b), "বাউন্ডের ডান দিক"))
+            }
+
+            for (p in rawProbes) {
+                val px = p.x.coerceIn(l, r)
+                val py = p.y.coerceIn(t, b)
+                if (farEnoughFromTried(px, py) && !landsInsideDifferentButton(px, py, targetElement)) {
+                    candidates.add(p.copy(x = px, y = py))
+                    tried.add(px to py)
+                    if (candidates.size >= maxCandidates) return candidates
+                }
+            }
+        } else {
+            // Unmarked visual tap fallback: small safe radial nudges around the coordinate
+            val nudges = listOf(
+                RetryPoint(action.x, (action.y - 22).coerceIn(10, 990), "সামান্য উপরে রিট্রাই"),
+                RetryPoint(action.x, (action.y + 22).coerceIn(10, 990), "সামান্য নিচে রিট্রাই"),
+                RetryPoint((action.x - 24).coerceIn(10, 990), action.y, "সামান্য বামে রিট্রাই"),
+                RetryPoint((action.x + 24).coerceIn(10, 990), action.y, "সামান্য ডানে রিট্রাই")
+            )
+            for (p in nudges) {
+                if (farEnoughFromTried(p.x, p.y) && !landsInsideDifferentButton(p.x, p.y, null)) {
+                    candidates.add(p)
+                    tried.add(p.x to p.y)
+                    if (candidates.size >= maxCandidates) return candidates
+                }
+            }
+        }
+        return candidates
+    }
+}
+

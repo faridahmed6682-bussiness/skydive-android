@@ -126,6 +126,23 @@ object BenchmarkRunner {
         Case("SkillRegistry: bKash safety card") {
             val s = AppSkillRegistry.promptFor("com.bKash.customerapp", isStuck = false)
             s.contains("takeover") to "bkashCard=${s.isNotBlank()}"
+        },
+        Case("TaskCounter: ৫ জনকে ফলো parse & track") {
+            val c = TaskProgressCounter.fromGoal("৫ জনকে ফলো করো")
+            val ok = c.targetCount == 5 && c.recordAttempt(AgentAction("tap", 800, 300), ok = true, noChange = false, targetLabel = "Follow", targetContext = "Alice")
+            (ok && c.completed == 1 && c.remaining == 4) to "done=${c.completed}/${c.targetCount}"
+        },
+        Case("InputRecovery: Keyboard dismiss & clear verify") {
+            val dismiss = InputAndKeyboardPolicy.needsKeyboardDismissForTap(500, 820, keyboardVisible = true, keyboardTopNorm = 600, reason = "Next button")
+            val clean = InputAndKeyboardPolicy.verifyTypedTextMatches("cricket", "old query", "cricket")
+            val appended = !InputAndKeyboardPolicy.verifyTypedTextMatches("cricket", "old query", "old querycricket")
+            (dismiss && clean && appended) to "dismiss=$dismiss clean=$clean"
+        },
+        Case("SmartBoundRetry: Nested child & interior probes") {
+            val row = ScreenElement("e1", "text", "Card", 500, 400, 100, 320, 900, 480)
+            val child = ScreenElement("e2", "button", "Play", 220, 400, 140, 350, 300, 450)
+            val pts = SmartBoundRetryPlanner.generateCandidates(AgentAction("tap", 500, 400, targetId = "e1"), row, listOf(row, child))
+            (pts.isNotEmpty() && pts[0].x == 220 && pts[0].y == 400) to "pts=${pts.size}"
         }
     )
 
