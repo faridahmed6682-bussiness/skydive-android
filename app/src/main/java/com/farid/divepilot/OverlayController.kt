@@ -22,6 +22,24 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
 
+/** Pure JVM-testable helper to keep the floating AI reply strip visible on screen above or below the cursor bar. */
+object FloatingStripPositioner {
+    fun computeReplyStripY(
+        screenHeightPx: Int,
+        barBottomMarginPx: Int,
+        barHeightPx: Int,
+        stripHeightPx: Int,
+        gapPx: Int,
+        marginPx: Int
+    ): Int {
+        val maxY = (screenHeightPx - stripHeightPx - marginPx).coerceAtLeast(marginPx)
+        val aboveY = barBottomMarginPx + barHeightPx + gapPx
+        if (aboveY <= maxY) return aboveY.coerceAtLeast(marginPx)
+        val belowY = barBottomMarginPx - stripHeightPx - gapPx
+        return belowY.coerceIn(marginPx, maxY)
+    }
+}
+
 /**
  * Floating bubble (drag, tap = talk, long-press = STOP), slim interactive
  * status pill with inline STOP, target annotation ring, and styled approval card.
@@ -52,7 +70,7 @@ class OverlayController(private val context: Context) {
     var onCursorBackspace: (() -> Unit)? = null
     var onCursorEnter: (() -> Unit)? = null
     var onCursorAiReply: (() -> Unit)? = null
-    var onCursorAiChipSelected: ((reply: String, autoSend: Boolean, alreadyInserted: Boolean) -> Unit)? = null
+    var onCursorAiChipSelected: ((reply: String, autoSend: Boolean, alreadyInserted: Boolean, previousInserted: String) -> Unit)? = null
     var onCursorBarClose: (() -> Unit)? = null
 
     fun canDraw(): Boolean = AndroidSettings.canDrawOverlays(context)
@@ -816,6 +834,7 @@ class OverlayController(private val context: Context) {
             dragHandle.setOnTouchListener { _, e ->
                 when (e.action) {
                     MotionEvent.ACTION_DOWN -> {
+                        hideFloatingRepliesNow()
                         downX = e.rawX; downY = e.rawY; startX = p.x; startY = p.y; true
                     }
                     MotionEvent.ACTION_MOVE -> {
@@ -964,9 +983,10 @@ class OverlayController(private val context: Context) {
                 replies.forEachIndexed { idx, reply ->
                     lateinit var tv: TextView
                     tv = chip(reply, "#112238", "#E2E8F0") {
-                        val wasInserted = insertedText == reply
+                        val prev = insertedText
+                        val wasInserted = prev == reply
                         if (!wasInserted) {
-                            onCursorAiChipSelected?.invoke(reply, false, false)
+                            onCursorAiChipSelected?.invoke(reply, false, false, prev)
                             insertedText = reply
                         }
                         selectedIdx = idx
@@ -985,19 +1005,28 @@ class OverlayController(private val context: Context) {
                 if (replies.isNotEmpty()) {
                     row.addView(chip("📤 পাঠান", "#0D9488", "#042F2E") {
                         val chosen = replies.getOrNull(selectedIdx) ?: replies.first()
-                        onCursorAiChipSelected?.invoke(chosen, true, insertedText == chosen)
+                        onCursorAiChipSelected?.invoke(chosen, true, insertedText == chosen, insertedText)
                     })
                 }
                 row.addView(chip("×", "#1E293B", "#94A3B8") { hideFloatingRepliesNow() })
             }
 
             scroll.addView(row)
+            val dm = context.resources.displayMetrics
             val barBottomY = cursorBarParams?.y ?: dp(96)
             val barHeight = cursorBar?.height?.takeIf { it > 0 } ?: dp(56)
-            val maxW = (context.resources.displayMetrics.widthPixels - dp(20)).coerceAtLeast(dp(220))
+            val maxW = (dm.widthPixels - dp(20)).coerceAtLeast(dp(220))
+            val stripY = FloatingStripPositioner.computeReplyStripY(
+                screenHeightPx = dm.heightPixels,
+                barBottomMarginPx = barBottomY,
+                barHeightPx = barHeight,
+                stripHeightPx = dp(60),
+                gapPx = dp(8),
+                marginPx = dp(24)
+            )
             val rp = params(maxW, WindowManager.LayoutParams.WRAP_CONTENT, focusable = false).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                y = barBottomY + barHeight + dp(8)
+                y = stripY
             }
             try {
                 wm.addView(scroll, rp)

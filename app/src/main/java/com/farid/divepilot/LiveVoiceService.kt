@@ -52,8 +52,10 @@ class LiveVoiceService : Service() {
         private const val NOTIF_ID = 4202
         fun start(context: Context) {
             val intent = Intent(context, LiveVoiceService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
-            else context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+                else context.startService(intent)
+            } catch (_: Exception) {}
         }
         fun stop(context: Context) {
             context.stopService(Intent(context, LiveVoiceService::class.java))

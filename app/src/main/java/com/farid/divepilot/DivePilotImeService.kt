@@ -326,15 +326,9 @@ class DivePilotImeService : InputMethodService() {
                 val fg = if (isSelected) "#ECFEFF" else "#E2E8F0"
                 strip.addView(stripChip(label, bg, fg, maxWidthDp = 240) {
                     if (insertedAiReply != reply) {
-                        val ic = currentInputConnection
-                        if (ic != null && insertedAiReply.isNotEmpty()) {
-                            val before = ic.getTextBeforeCursor(insertedAiReply.length, 0)?.toString()
-                            if (before == insertedAiReply) {
-                                ic.deleteSurroundingText(insertedAiReply.length, 0)
-                            }
+                        if (commitAgentText(reply, insertedAiReply)) {
+                            insertedAiReply = reply
                         }
-                        commitTextDirect(reply)
-                        insertedAiReply = reply
                     }
                     selectedAiIdx = idx
                     rebuildSuggestionStrip()
@@ -343,7 +337,7 @@ class DivePilotImeService : InputMethodService() {
             strip.addView(stripChip("📤 পাঠান", "#0D9488", "#042F2E") {
                 val chosen = aiReplies.getOrNull(selectedAiIdx) ?: aiReplies.firstOrNull()
                 if (!chosen.isNullOrBlank() && insertedAiReply != chosen) {
-                    commitTextDirect(chosen)
+                    commitAgentText(chosen, insertedAiReply)
                 }
                 aiReplies = emptyList()
                 selectedAiIdx = 0
@@ -894,14 +888,21 @@ class DivePilotImeService : InputMethodService() {
         } catch (_: Exception) {}
     }
 
-    /** Direct Unicode/Bengali injection for DivePilot agent. Strictly blocked on password fields. */
-    fun commitAgentText(text: String): Boolean {
+    /** Direct Unicode/Bengali injection for DivePilot agent. Replaces [previousReply] if still before cursor. Strictly blocked on password fields. */
+    fun commitAgentText(text: String, previousReply: String = ""): Boolean {
         if (text.isEmpty()) return false
         val info = currentInputEditorInfo
         if (info != null && ImeInputHelper.isPasswordInputType(info.inputType)) return false
         val ic = currentInputConnection ?: return false
         return try {
             clearComposingOnly()
+            if (previousReply.isNotEmpty() && previousReply != text) {
+                val before = ic.getTextBeforeCursor(previousReply.length, 0)?.toString()
+                if (before == previousReply) {
+                    ic.deleteSurroundingText(previousReply.length, 0)
+                }
+            }
+            phoneticBuffer.clear()
             ic.commitText(text, 1)
         } catch (_: Exception) { false }
     }

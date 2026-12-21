@@ -43,7 +43,6 @@ class MainActivity : ComponentActivity() {
     @Volatile private var pendingCaptureAfterNotif = false
     @Volatile private var pendingVoiceAfterMic = false
     @Volatile private var isActivityResumed = false
-    @Volatile private var lastCursorHintMs = 0L
     @Volatile private var serverConnectRunning = false
 
     private val uiState = mutableStateOf(DivePilotUiState())
@@ -96,67 +95,25 @@ class MainActivity : ComponentActivity() {
 
         AgentService.onStopAll = { stopAllBackground(appCtx) }
         overlay.onStop = { stopAllBackground(appCtx) }
-        overlay.onBubbleTap = {
-            runOnUiThread {
-                if (engine.isRunning()) engine.stop()
-                else if (liveActive) {
-                    val m = live?.toggleMute() ?: false
-                    appendLog(if (m) "🔇 Live mic mute" else "🎙️ Live mic চালু")
-                    overlay.showStatus(if (m) "🔇 Mic mute" else "🎙️ Mic চালু", showStop = false)
-                } else startListening()
-            }
-        }
-        overlay.onCursorLeft = {
-            val ok = DivePilotImeService.instance?.moveCursor(-1) == true ||
-                PilotAccessibilityService.instance?.moveCursor(-1) == true
-            if (!ok) showCursorUnsupportedHint()
-        }
-        overlay.onCursorRight = {
-            val ok = DivePilotImeService.instance?.moveCursor(1) == true ||
-                PilotAccessibilityService.instance?.moveCursor(1) == true
-            if (!ok) showCursorUnsupportedHint()
-        }
-        overlay.onCursorBackspace = {
-            val ok = DivePilotImeService.instance?.deleteBack() == true ||
-                PilotAccessibilityService.instance?.deleteLastChar() == true
-            if (!ok) showCursorUnsupportedHint()
-        }
-        overlay.onCursorEnter = {
-            val ok = PilotAccessibilityService.instance?.enter() == true ||
-                DivePilotImeService.instance?.performEnterOrSearch() == true
-            if (!ok) showCursorUnsupportedHint()
-        }
-        overlay.onCursorAiReply = {
-            fetchFloatingBarReplies()
-        }
-        overlay.onCursorAiChipSelected = { reply, autoSend, alreadyInserted ->
-            if (autoSend) overlay.hideFloatingReplies()
-            val a11y = PilotAccessibilityService.instance
-            if (a11y?.focusedIsPassword() == true) {
-                overlay.hideFloatingReplies()
-                toast("🔒 পাসওয়ার্ড ফিল্ডে লেখা যাবে না")
-            } else {
-                val ok = if (alreadyInserted) true
-                else DivePilotImeService.instance?.commitAgentText(reply) == true ||
-                    a11y?.typeText(reply) == true
-                if (!ok) {
-                    toast("আগে মেসেজ লেখার বক্সে ট্যাপ করুন")
-                } else if (autoSend && !SafetyGate.needsApproval(AgentAction("type", text = reply), reply)) {
-                    window.decorView.postDelayed({
-                        val svc = PilotAccessibilityService.instance
-                        if (svc != null) {
-                            svc.clickSendOrEnter { DivePilotImeService.instance?.performEnterOrSearch() == true }
-                        } else {
-                            DivePilotImeService.instance?.performEnterOrSearch()
-                        }
-                    }, 90L)
+        bindOverlayCallbacks(
+            appCtx = appCtx,
+            overlay = overlay,
+            onUiCursorBarClosed = {
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) updateState { it.copy(showCursorBar = false) }
+                }
+            },
+            onBubbleAction = {
+                runOnUiThread {
+                    if (engine.isRunning()) engine.stop()
+                    else if (liveActive) {
+                        val m = live?.toggleMute() ?: false
+                        appendLog(if (m) "🔇 Live mic mute" else "🎙️ Live mic চালু")
+                        overlay.showStatus(if (m) "🔇 Mic mute" else "🎙️ Mic চালু", showStop = false)
+                    } else startListening()
                 }
             }
-        }
-        overlay.onCursorBarClose = {
-            settings.showCursorBar = false
-            runOnUiThread { updateState { it.copy(showCursorBar = false) } }
-        }
+        )
 
         val liveClient = retainedLive ?: GeminiLiveClient(
             applicationContext,
@@ -284,27 +241,27 @@ class MainActivity : ComponentActivity() {
         live?.onStopTask = { retainedEngine?.stop() }
         live?.onTraining = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলুন" }
 
-        overlay.onBubbleTap = null
-        overlay.onCursorLeft = null
-        overlay.onCursorRight = null
-        overlay.onCursorBackspace = null
-        overlay.onCursorEnter = null
-        overlay.onCursorAiReply = null
-        overlay.onCursorAiChipSelected = null
-        overlay.onCursorBarClose = null
-
         val sessionActive = engine.isRunning() || liveActive || live?.isActive() == true || trainingActive
         if (isFinishing && !sessionActive) {
             live?.stop(); LiveVoiceService.stop(appCtx)
             engine.stop(clearCheckpoint = false)
             AgentService.stop(appCtx)
             overlay.hideBubble()
+            overlay.onBubbleTap = null
+            overlay.onCursorLeft = null
+            overlay.onCursorRight = null
+            overlay.onCursorBackspace = null
+            overlay.onCursorEnter = null
+            overlay.onCursorAiReply = null
+            overlay.onCursorAiChipSelected = null
+            overlay.onCursorBarClose = null
             AgentService.onStopAll = null
             overlay.onStop = null
             retainedLive = null; retainedEngine = null; retainedOverlay = null
         } else {
             AgentService.onStopAll = { stopAllBackground(appCtx) }
             overlay.onStop = { stopAllBackground(appCtx) }
+            bindOverlayCallbacks(appCtx = appCtx, overlay = overlay)
         }
         recognizer?.destroy()
         tts?.shutdown()
@@ -973,40 +930,8 @@ class MainActivity : ComponentActivity() {
         return host !in setOf("localhost", "127.0.0.1", "10.0.2.2")
     }
 
-    private fun showCursorUnsupportedHint() {
-        val now = System.currentTimeMillis()
-        if (now - lastCursorHintMs < 4000L) return
-        lastCursorHintMs = now
-        val msg = if (DivePilotImeService.instance == null) {
-            "এই টেক্সট বক্সে কার্সর কাজ করতে Setup থেকে DivePilot Keyboard বাছুন"
-        } else {
-            "কোনো টেক্সট বক্স ফোকাস করা নেই"
-        }
-        toast(msg)
-    }
-
     private fun fetchFloatingBarReplies() {
-        val a11y = PilotAccessibilityService.instance
-        if (a11y == null) {
-            overlay.showFloatingReplies(emptyList(), statusNote = "⚠️ আগে Accessibility চালু করুন")
-            return
-        }
-        if (a11y.focusedIsPassword()) {
-            overlay.showFloatingReplies(emptyList(), statusNote = "🔒 পাসওয়ার্ড ফিল্ড — AI রিপ্লাই বন্ধ")
-            return
-        }
-        overlay.showFloatingReplies(emptyList(), loading = true)
-        Thread {
-            val elems = try { a11y.screenElements() } catch (_: Exception) { emptyList() }
-            val digest = ChatContextAnalyzer.extractThread(elems)
-            val replies = try {
-                ModelClient.generateChatReplies(settings.lanes(), digest)
-            } catch (_: Exception) {
-                ChatContextAnalyzer.offlineFallbackReplies(digest)
-            }
-            if (isDestroyed || isFinishing) return@Thread
-            overlay.showFloatingReplies(replies)
-        }.apply { name = "divepilot-bar-reply"; start() }
+        fetchFloatingBarRepliesAsync(applicationContext, overlay)
     }
 
     private fun startListening() {
@@ -1097,6 +1022,137 @@ class MainActivity : ComponentActivity() {
         @Volatile private var trainingActive: Boolean = false
         private val trainingGen = AtomicInteger(0)
         private val logBuffer = ArrayList<String>()
+
+        @Volatile private var lastCursorHintMs = 0L
+
+        private fun showCursorUnsupportedHintBg(appCtx: android.content.Context) {
+            val now = System.currentTimeMillis()
+            if (now - lastCursorHintMs < 4000L) return
+            lastCursorHintMs = now
+            val msg = if (DivePilotImeService.instance == null) {
+                "এই টেক্সট বক্সে কার্সর কাজ করতে Setup থেকে DivePilot Keyboard বাছুন"
+            } else {
+                "কোনো টেক্সট বক্স ফোকাস করা নেই"
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        private fun fetchFloatingBarRepliesAsync(
+            appCtx: android.content.Context,
+            overlay: OverlayController
+        ) {
+            val a11y = PilotAccessibilityService.instance
+            if (a11y == null) {
+                overlay.showFloatingReplies(emptyList(), statusNote = "⚠️ আগে Accessibility চালু করুন")
+                return
+            }
+            if (a11y.focusedIsPassword()) {
+                overlay.showFloatingReplies(emptyList(), statusNote = "🔒 পাসওয়ার্ড ফিল্ড — AI রিপ্লাই বন্ধ")
+                return
+            }
+            overlay.showFloatingReplies(emptyList(), loading = true)
+            Thread {
+                val elems = try { a11y.screenElements() } catch (_: Exception) { emptyList() }
+                val digest = ChatContextAnalyzer.extractThread(elems)
+                val replies = try {
+                    ModelClient.generateChatReplies(Settings(appCtx).lanes(), digest)
+                } catch (_: Exception) {
+                    ChatContextAnalyzer.offlineFallbackReplies(digest)
+                }
+                overlay.showFloatingReplies(replies)
+            }.apply { name = "divepilot-bar-reply"; start() }
+        }
+
+        /**
+         * Bind floating bubble & cursor-bar callbacks using [appCtx] so floating controls
+         * continue working even if MainActivity is destroyed in the background.
+         */
+        fun bindOverlayCallbacks(
+            appCtx: android.content.Context,
+            overlay: OverlayController,
+            onUiCursorBarClosed: (() -> Unit)? = null,
+            onBubbleAction: (() -> Unit)? = null
+        ) {
+            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+            overlay.onBubbleTap = onBubbleAction ?: {
+                mainHandler.post {
+                    val eng = retainedEngine
+                    val lv = retainedLive
+                    if (eng?.isRunning() == true) {
+                        eng.stop()
+                    } else if (lv?.isActive() == true) {
+                        val m = lv.toggleMute()
+                        overlay.showStatus(if (m) "🔇 Mic mute" else "🎙️ Mic চালু", showStop = false)
+                    } else {
+                        try {
+                            appCtx.startActivity(
+                                Intent(appCtx, MainActivity::class.java).apply {
+                                    action = ACTION_QUICK_VOICE
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                }
+                            )
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+            overlay.onCursorLeft = {
+                val ok = DivePilotImeService.instance?.moveCursor(-1) == true ||
+                    PilotAccessibilityService.instance?.moveCursor(-1) == true
+                if (!ok) showCursorUnsupportedHintBg(appCtx)
+            }
+            overlay.onCursorRight = {
+                val ok = DivePilotImeService.instance?.moveCursor(1) == true ||
+                    PilotAccessibilityService.instance?.moveCursor(1) == true
+                if (!ok) showCursorUnsupportedHintBg(appCtx)
+            }
+            overlay.onCursorBackspace = {
+                val ok = DivePilotImeService.instance?.deleteBack() == true ||
+                    PilotAccessibilityService.instance?.deleteLastChar() == true
+                if (!ok) showCursorUnsupportedHintBg(appCtx)
+            }
+            overlay.onCursorEnter = {
+                val ok = PilotAccessibilityService.instance?.enter() == true ||
+                    DivePilotImeService.instance?.performEnterOrSearch() == true
+                if (!ok) showCursorUnsupportedHintBg(appCtx)
+            }
+            overlay.onCursorAiReply = {
+                fetchFloatingBarRepliesAsync(appCtx, overlay)
+            }
+            overlay.onCursorAiChipSelected = { reply, autoSend, alreadyInserted, previousInserted ->
+                if (autoSend) overlay.hideFloatingReplies()
+                val a11y = PilotAccessibilityService.instance
+                if (a11y?.focusedIsPassword() == true) {
+                    overlay.hideFloatingReplies()
+                    mainHandler.post {
+                        Toast.makeText(appCtx, "🔒 পাসওয়ার্ড ফিল্ডে লেখা যাবে না", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    val ok = if (alreadyInserted) true
+                    else DivePilotImeService.instance?.commitAgentText(reply, previousInserted) == true ||
+                        a11y?.typeText(reply) == true
+                    if (!ok) {
+                        mainHandler.post {
+                            Toast.makeText(appCtx, "আগে মেসেজ লেখার বক্সে ট্যাপ করুন", Toast.LENGTH_SHORT).show()
+                        }
+                    } else if (autoSend && !SafetyGate.needsApproval(AgentAction("type", text = reply), reply)) {
+                        mainHandler.postDelayed({
+                            val svc = PilotAccessibilityService.instance
+                            if (svc != null) {
+                                svc.clickSendOrEnter { DivePilotImeService.instance?.performEnterOrSearch() == true }
+                            } else {
+                                DivePilotImeService.instance?.performEnterOrSearch()
+                            }
+                        }, 90L)
+                    }
+                }
+            }
+            overlay.onCursorBarClose = {
+                Settings(appCtx).showCursorBar = false
+                onUiCursorBarClosed?.invoke()
+            }
+        }
 
         private fun maybeStopAgentServiceBackground(appCtx: android.content.Context) {
             val engRunning = retainedEngine?.isRunning() == true

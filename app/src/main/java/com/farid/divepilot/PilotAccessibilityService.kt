@@ -300,16 +300,20 @@ class PilotAccessibilityService : AccessibilityService() {
         return if (node.isVisibleToUser && (hasClickAction(node) || node.isEditable)) node else null
     }
 
+    private fun isEditableOrSettable(node: AccessibilityNodeInfo): Boolean =
+        node.isEditable || node.actionList.any {
+            it.id == AccessibilityNodeInfo.ACTION_SET_TEXT || it.id == AccessibilityNodeInfo.ACTION_PASTE
+        }
+
     /** Set text on the focused editable node; falls back to clipboard ACTION_PASTE,
-     *  then click-then-set on any visible editable node. */
+     *  then click-then-set on any visible editable node across active and popup windows. */
     fun typeText(text: String): Boolean {
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && focused.isEditable) {
+        if (focused != null && isEditableOrSettable(focused)) {
             if (isSensitiveField(focused)) return false
             if (setTextOrPaste(focused, text)) return true
         }
-        val root = rootInActiveWindow ?: return false
-        val editable = findEditable(root) ?: return false
+        val editable = candidateRoots().firstNotNullOfOrNull { findEditable(it) } ?: return false
         if (isSensitiveField(editable)) return false
         editable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
@@ -325,13 +329,21 @@ class PilotAccessibilityService : AccessibilityService() {
             val cm = getSystemService(android.content.ClipboardManager::class.java) ?: return false
             val previous = cm.primaryClip
             cm.setPrimaryClip(android.content.ClipData.newPlainText("divepilot", text))
+            val existingLen = node.text?.length ?: 0
+            if (existingLen > 0) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingLen)
+                }
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+            }
             val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 try {
                     if (previous != null) cm.setPrimaryClip(previous)
                     else if (android.os.Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip()
                 } catch (_: Exception) {}
-            }, 250L)
+            }, 350L)
             pasted
         } catch (_: Exception) {
             false
@@ -339,7 +351,7 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     private fun findEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isEditable && node.isVisibleToUser) return node
+        if (isEditableOrSettable(node) && node.isVisibleToUser) return node
         for (i in 0 until node.childCount) {
             node.getChild(i)?.let { child -> findEditable(child)?.let { return it } }
         }

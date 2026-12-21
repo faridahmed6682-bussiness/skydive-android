@@ -190,6 +190,7 @@ class AgentEngine(
             var lastNoChange = false
             var consecutiveNoChange = 0
             var noCaptureNeedShotCount = 0
+            var redundantNeedShotCount = 0
             var step = resumeStep
             while (!stopRequested) {
                 currentStep = step
@@ -396,12 +397,18 @@ class AgentEngine(
                             continue
                         }
                     } else {
-                        history.add("screenshot was already attached; pick the best visible action")
+                        redundantNeedShotCount++
+                        if (redundantNeedShotCount >= 4) {
+                            fail("মডেল স্ক্রিন থেকে পরবর্তী ধাপ বের করতে পারছে না — অন্য মডেল বা স্ক্রিন দেখুন")
+                            return
+                        }
+                        history.add("screenshot was already attached; pick the best visible action now (do not return need_screenshot again)")
                         step++
                         continue
                     }
                 }
                 noCaptureNeedShotCount = 0
+                redundantNeedShotCount = 0
                 when (loopGuard.evaluate(action, screenSig, lastNoChange)) {
                     LoopVerdict.WARN_SWITCH_STRATEGY -> {
                         history.add("LOOP: same action repeated and screen did not change. " +
@@ -607,6 +614,8 @@ class AgentEngine(
                     }
                 } else if (ok && execAction.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
                     waitForScreenChange(a11y, beforeText, 450L)
+                } else if (ok && execAction.action == "type") {
+                    waitForScreenChange(a11y, beforeText, 350L)
                 }
                 // Mobile-Agent-E style zero-LLM self-reflection on before vs after screen delta.
                 val afterPkg = PilotAccessibilityService.currentPackage
