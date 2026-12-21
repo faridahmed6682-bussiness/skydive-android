@@ -692,7 +692,7 @@ Rules:
 - Use {in:context} to pick the RIGHT duplicate button (e.g. correct video/chat/row).
 - NO step limit — finish every sub-step autonomously. Pick best match if multiple. type only into focused field.
 - If [Chat Context] present, match conversation language (Bangla or English) & tone, then tap Send.
-- Never enter password/OTP/PIN; takeover ONLY for login/OTP/CAPTCHA/payment. sensitive=true ONLY for pay/money/delete/uninstall/password/OTP.
+- Never enter password/OTP/PIN; takeover ONLY for login/OTP/CAPTCHA/payment. sensitive=true ONLY for pay/money/delete/uninstall/password/OTP (never for routine message send/reply/like/post).
 - done ONLY when every goal requirement is visibly complete. need_screenshot only in text-only mode.$chunkCompact
 """.trimIndent() else """
 You are DivePilot, a highly accurate autonomous Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:

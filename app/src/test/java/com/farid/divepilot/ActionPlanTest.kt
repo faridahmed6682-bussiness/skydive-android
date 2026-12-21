@@ -1880,10 +1880,19 @@ class FreeTierRoutingAndServicesTest {
         TranscribeProtocol.mergeTranscriptChunk(segs, "play music")
         assertEquals("Open YouTube play music", segs.joinToString(" "))
 
-        // Decision Guard skips routine safe navigation taps and checks risky/sensitive actions
+        // Decision Guard skips routine safe navigation taps and message sending, and checks payment/delete/OTP actions
         assertFalse(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "Tap People tab"), "Find friends", "People"))
-        assertTrue(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "Proceed"), "Pay bill", "Confirm"))
-        assertTrue(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "টাকা পাঠাও"), "bKash", "Send"))
+        assertFalse(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "Send message"), "Rahim কে মেসেজ পাঠাও", "Send"))
+        assertFalse(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "মেসেজ পাঠান"), "Send hi to Karim", "পাঠান"))
+        assertFalse(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "Tap send"), "Tell him I paid the bill", "Send"))
+        assertFalse(DecisionProtocol.shouldCheckSafety(AgentAction("type", text = "I paid 500", reason = "Message input"), "Send message", "Message"))
+        assertFalse(SafetyGate.needsApproval(AgentAction("tap", reason = "মেসেজ পাঠান"), "Rahim কে মেসেজ পাঠাও", "পাঠান"))
+        assertFalse(SafetyGate.needsApproval(AgentAction("tap", reason = "Send message"), "Message Karim", "Send"))
+        assertTrue(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "Confirm payment"), "Pay bill", "Pay now"))
+        assertTrue(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "টাকা পাঠাও"), "bKash", "Send money"))
+        assertTrue(DecisionProtocol.shouldCheckSafety(AgentAction("tap", reason = "Delete chat"), "Delete", "Delete"))
+        assertTrue(DecisionProtocol.isRoutineMessageSend("Send message"))
+        assertFalse(DecisionProtocol.isRoutineMessageSend("Send money"))
     }
 }
 

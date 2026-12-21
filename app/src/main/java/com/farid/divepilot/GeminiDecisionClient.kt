@@ -34,20 +34,36 @@ object DecisionProtocol {
     const val CLEARLY_NOT_DONE_THRESHOLD = 0.15
 
     private val candidateRiskRegex = Regex(
-        """(pay|buy|order|purchase|checkout|send|transfer|confirm|submit|delete|remove|uninstall|reset|erase|clear|logout|sign\s*out|password|passcode|otp|pin|cvv|card|bank|bkash|nagad|rocket|wallet|bill|fee|charge|subscribe|cancel|block|report|টাকা|পেমেন্ট|অর্ডার|কিন|পাঠা|ডিলিট|মুছ|রিমুভ|পাসওয়ার্ড|পাসওয়ার্ড|পিন|ওটিপি|কোড|বাতিল|কনফার্ম|সাবমিট|বিল|লগআউট|ব্যাংক|অ্যাকাউন্ট|বিকাশ|নগদ|রকেট|ট্রান্সফার)""",
+        """(pay|payment|buy|order|purchase|checkout|send\s+money|transfer|delete|remove|uninstall|reset|erase|clear\s+(?:all|data|history|chat)|logout|sign\s*out|password|passcode|otp|pin|cvv|card\s+number|bank|bkash|nagad|rocket|wallet|bill|fee|charge|subscribe|withdraw|recharge|টাকা\s*পাঠা|পেমেন্ট|অর্ডার|কিন|ডিলিট|মুছ|রিমুভ|পাসওয়ার্ড|পাসওয়ার্ড|পিন|ওটিপি|লগআউট|ব্যাংক|বিকাশ|নগদ|রকেট|ট্রান্সফার|রিচার্জ)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val routineMessageSendRegex = Regex(
+        """\b(send(\s+(a\s+)?(message|msg|text|reply|chat|photo|video|voice|audio|link|friend\s+request))?|reply|message)\b|মেসেজ\s*পাঠা|বার্তা\s*পাঠা|পাঠান|রিপ্লাই""",
         RegexOption.IGNORE_CASE
     )
 
     /**
-     * Avoids paying a network round-trip on obvious safe navigation taps (e.g. Search, People, Home, Next).
-     * Runs Gemini Decisions API safety guard only when labels/reasons hint at irreversible or sensitive actions.
+     * Avoids paying a network round-trip or interrupting routine taps (Search, People, Next, Send message).
+     * Runs Gemini Decisions API safety guard only when labels/reasons hint at payment, delete, or OTP/password risk.
      */
     fun shouldCheckSafety(action: AgentAction, goal: String, targetText: String): Boolean {
         if (action.action !in setOf("tap", "long_press", "type", "enter")) return false
         if (action.sensitive) return true
-        val combined = "$targetText ${action.reason} ${action.text} $goal"
-        return candidateRiskRegex.containsMatchIn(combined)
+        val targetAndAction = "$targetText ${action.reason}".trim()
+        val hasRealRisk = candidateRiskRegex.containsMatchIn(targetAndAction) ||
+            candidateRiskRegex.containsMatchIn(action.text)
+        if (!hasRealRisk) return false
+        // Explicitly never gate plain message send taps unless a real payment/delete/OTP/password keyword matched above.
+        if (action.action == "type" && !Regex("""(password|passcode|otp|pin|cvv|পাসওয়ার্ড|পাসওয়ার্ড|ওটিপি|পিন|কোড)""", RegexOption.IGNORE_CASE).containsMatchIn(targetAndAction)) {
+            return false
+        }
+        return true
     }
+
+    /** True if the label/reason clearly represents routine chat/SMS sending without payment/delete/OTP risk. */
+    fun isRoutineMessageSend(label: String): Boolean =
+        routineMessageSendRegex.containsMatchIn(label) && !candidateRiskRegex.containsMatchIn(label)
 
     fun esc(s: String): String = buildString(s.length + 8) {
         for (c in s) when (c) {
@@ -76,7 +92,7 @@ object DecisionProtocol {
             if (targetText.isNotBlank()) append("Target UI label: ").append(targetText.take(120)).append('\n')
             if (screenSnippet.isNotBlank()) append("Screen summary:\n").append(screenSnippet.take(1200))
         }
-        return """{"model":"${esc(model)}","input":"${esc(inputText)}","questions":{"is_risky_action":{"type":"noul","instructions":"Will executing this planned action likely spend money, submit a payment or order, permanently delete data/account/messages, send an OTP or password, or transfer funds? Reply true only for real payment, delete, or OTP/password risk."}}}"""
+        return """{"model":"${esc(model)}","input":"${esc(inputText)}","questions":{"is_risky_action":{"type":"noul","instructions":"Will executing this planned action likely spend money, submit a payment or order, permanently delete data/account/messages, enter/send an OTP or password, or transfer funds? Reply FALSE for routine chat/SMS/WhatsApp/Messenger message sending, replying, liking, posting, or navigation. Reply TRUE only for real payment, delete, or OTP/password risk."}}}"""
     }
 
     fun buildDonePayload(
