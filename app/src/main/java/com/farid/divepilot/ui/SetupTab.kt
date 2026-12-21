@@ -249,12 +249,12 @@ fun SetupTab(
                     )
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("DivePilot Agent Keyboard (ঐচ্ছিক IME)", style = MaterialTheme.typography.titleSmall)
+                        Text("DivePilot Keyboard (বাংলা / EN + AI চ্যাট)", style = MaterialTheme.typography.titleSmall)
                         Text(
                             text = when {
-                                state.imeSelected -> "সক্রিয় — ← → কার্সর, Mic ও সরাসরি বাংলা/Unicode টাইপিং চালু"
-                                state.imeEnabled -> "চালু আছে — ব্যবহার করতে 'কীবোর্ড বাছুন' চাপুন"
-                                else -> "Gboard-এর বিকল্প নয়; কঠিন অ্যাপে নির্ভুল টাইপিং ও কার্সর তীরের জন্য ঐচ্ছিক"
+                                state.imeSelected -> "সক্রিয় — বাংলা Phonetic, সরাসরি বাংলা, English ও এক-ট্যাপ AI রিপ্লাই চালু"
+                                state.imeEnabled -> "চালু আছে — চ্যাট করতে 'কীবোর্ড বাছুন' চাপুন"
+                                else -> "সম্পূর্ণ বাংলা-ইংলিশ কীবোর্ড + আগের ও চলমান মেসেজ বুঝে অটো AI রিপ্লাই"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = PilotMuted

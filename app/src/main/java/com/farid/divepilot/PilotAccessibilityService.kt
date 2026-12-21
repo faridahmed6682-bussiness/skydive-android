@@ -124,11 +124,33 @@ class PilotAccessibilityService : AccessibilityService() {
         return roots
     }
 
+    private fun hasClickAction(node: AccessibilityNodeInfo): Boolean =
+        node.isClickable || node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+
+    private fun isWebViewNode(node: AccessibilityNodeInfo): Boolean =
+        node.className?.toString()?.contains("WebView", ignoreCase = true) == true
+
+    /** True when the target point lies inside a WebView container (e.g. Chrome/Custom Tab page). */
+    fun isInsideWebViewAt(px: Int, py: Int): Boolean {
+        fun walk(node: AccessibilityNodeInfo): Boolean {
+            val bounds = android.graphics.Rect()
+            node.getBoundsInScreen(bounds)
+            if (!bounds.contains(px, py)) return false
+            if (node.isVisibleToUser && isWebViewNode(node)) return true
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                if (walk(child)) return true
+            }
+            return false
+        }
+        return candidateRoots().any { walk(it) }
+    }
+
     /** Accessibility click on the real clickable node under a point across active and popup windows. */
     fun clickAt(px: Int, py: Int): Boolean {
         for (root in candidateRoots()) {
             val node = deepestAt(root, px, py) ?: continue
-            if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            if (hasClickAction(node) && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
         }
         return false
     }
@@ -236,13 +258,23 @@ class PilotAccessibilityService : AccessibilityService() {
         val bounds = android.graphics.Rect()
         node.getBoundsInScreen(bounds)
         if (!bounds.contains(px, py)) return null
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            deepestAt(child, px, py)?.let {
-                if (it.isVisibleToUser && (it.isClickable || it.isEditable)) return it
+            val cand = deepestAt(child, px, py) ?: continue
+            if (cand.isVisibleToUser && (hasClickAction(cand) || cand.isEditable)) {
+                val cb = android.graphics.Rect()
+                cand.getBoundsInScreen(cb)
+                val area = cb.width().toLong().coerceAtLeast(1L) * cb.height().toLong().coerceAtLeast(1L)
+                if (area <= bestArea) {
+                    best = cand
+                    bestArea = area
+                }
             }
         }
-        return if (node.isVisibleToUser && (node.isClickable || node.isEditable)) node else null
+        if (best != null) return best
+        return if (node.isVisibleToUser && (hasClickAction(node) || node.isEditable)) node else null
     }
 
     /** Set text on the focused editable node; falls back to clipboard ACTION_PASTE,
@@ -343,13 +375,30 @@ class PilotAccessibilityService : AccessibilityService() {
         return flags.joinToString(",")
     }
 
+    private fun firstDescendantLabel(node: AccessibilityNodeInfo, depth: Int = 0): String {
+        if (depth > 2 || node.isPassword) return ""
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            if (child.isPassword) continue
+            val direct = listOfNotNull(
+                child.text?.toString()?.trim(),
+                child.contentDescription?.toString()?.trim(),
+                nodeHint(child)?.trim()
+            ).firstOrNull { !it.isNullOrEmpty() }
+            if (!direct.isNullOrEmpty()) return direct
+            val nested = firstDescendantLabel(child, depth + 1)
+            if (nested.isNotEmpty()) return nested
+        }
+        return ""
+    }
+
     private fun collect(
         node: AccessibilityNodeInfo, out: MutableList<ScreenElement>, seen: MutableSet<String>,
         limit: Int, screenW: Int, screenH: Int
     ) {
         if (out.size >= limit) return
         if (!node.isPassword) {
-            val label = listOfNotNull(
+            val directLabel = listOfNotNull(
                 node.text?.toString()?.trim(),
                 node.contentDescription?.toString()?.trim(),
                 nodeHint(node)?.trim()
@@ -358,11 +407,19 @@ class PilotAccessibilityService : AccessibilityService() {
             val state = nodeState(node)
             val bounds = android.graphics.Rect()
             node.getBoundsInScreen(bounds)
+            val hasClick = hasClickAction(node)
+            val hugeContainer = bounds.width() > screenW * 0.85 && bounds.height() > screenH * 0.80
+            val clickable = hasClick && !(hugeContainer && directLabel.isEmpty() && resId.isEmpty())
+            val label = if (directLabel.isNotEmpty() || (!clickable && !node.isEditable)) {
+                directLabel
+            } else {
+                firstDescendantLabel(node)
+            }
             val visible = node.isVisibleToUser &&
                 bounds.width() > 0 && bounds.height() > 0 &&
                 bounds.right > 0 && bounds.bottom > 0 &&
                 bounds.left < screenW && bounds.top < screenH
-            if (visible && (label.isNotEmpty() || node.isClickable || node.isEditable)) {
+            if (visible && (label.isNotEmpty() || clickable || node.isEditable)) {
                 val left = (bounds.left * 1000 / screenW).coerceIn(0, 1000)
                 val top = (bounds.top * 1000 / screenH).coerceIn(0, 1000)
                 val right = (bounds.right * 1000 / screenW).coerceIn(0, 1000)
@@ -371,7 +428,7 @@ class PilotAccessibilityService : AccessibilityService() {
                 val cy = (bounds.centerY() * 1000 / screenH).coerceIn(0, 1000)
                 val kind = when {
                     node.isEditable -> "input"
-                    node.isClickable -> "button"
+                    clickable -> "button"
                     else -> "text"
                 }
                 val sig = "$kind|$cx|$cy|$label|$resId"

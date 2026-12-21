@@ -577,7 +577,7 @@ object ModelClient {
 DivePilot Android agent. Reply ONE JSON only (no prose/fence):
 {"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
 Elements: "id kind x,y label" (b=button,i=input,t=text,v=visual,o=ocr). Prefer "id" over x,y. Screenshot boxes: cyan/amber=e#, green=v#, violet=o#.
-Rules: type only into focused field. [Reflection] NO_CHANGE=>try other element/scroll/back. Never enter password/OTP/PIN; use takeover for login/OTP/CAPTCHA/payment. sensitive=true ONLY for pay/money/delete/uninstall/password/OTP. done only when visibly complete; keep reason brief Bengali only for done/ask/takeover/tap. need_screenshot only in text-only mode if visual info needed.
+Rules: type only into focused field. If [Chat Context] present, reply matching previous & incoming messages in exact language (Bangla or English) and tone. [Reflection] NO_CHANGE=>try other element/scroll/back. Never enter password/OTP/PIN; use takeover for login/OTP/CAPTCHA/payment. sensitive=true ONLY for pay/money/delete/uninstall/password/OTP. done only when visibly complete; keep reason brief Bengali only for done/ask/takeover/tap. need_screenshot only in text-only mode if visual info needed.
 """.trimIndent() else """
 You are DivePilot, an Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:
 {"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","subgoal":"optional active sub-goal","sensitive":false,"confidence":0.9}
@@ -585,6 +585,7 @@ Rules:
 - Screen elements look like [e1 button @ x,y] Label #resourceId (state). Visual fallback elements (OmniParser) look like [v1 button @ x,y] label. On-device OCR fallback elements look like [o1 text @ x,y] text #ocr. PREFER returning "id":"e1", "id":"v1", or "id":"o1"; fallback to x,y only for unmarked targets.
 - When a screenshot is attached, cyan/amber numbered boxes match e# IDs (badge "3" = "e3"), green boxes match v# visual IDs, and violet boxes match o# OCR text IDs.
 - Pay attention to [Reflection] notes in history — if NO_CHANGE happened, try a DIFFERENT control, scroll, or back instead of repeating the same tap.
+- When chatting/replying or when [Chat Context] is shown, carefully read previous messages and the other person's latest/running messages, and type your reply in NATURAL BANGLA or NATURAL ENGLISH matching the conversation's language and formality (আপনি/তুমি/তুই/casual/formal).
 - type: first tap the field in an earlier step; when focused, use type with text. Include id or x,y of the field if listed.
 - swipe: x,y start, x2,y2 end. scroll_down/scroll_up need no coordinates.
 - done: goal achieved; reason says what was achieved in Bengali.
@@ -754,5 +755,84 @@ Rules:
             recordFailure(lane, code, retryMs)
             return "❌ HTTP $code (${elapsed}ms) — ${text.take(160)}"
         }
+    }
+
+    /** Generate 3 short context-aware chat replies matching previous & running messages and language (Bangla/English). */
+    fun generateChatReplies(lanes: List<ModelLane>, digest: ChatThreadDigest): List<String> {
+        if (lanes.isEmpty()) return ChatContextAnalyzer.offlineFallbackReplies(digest)
+        val now = System.currentTimeMillis()
+        val ordered = lanes.sortedWith(
+            compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
+                .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
+                .thenBy { it.priority }
+                .thenBy { FailoverPolicy.verifiedRank(laneId(it) in verifiedLanes) }
+                .thenBy { FailoverPolicy.quotaRank(keyQuotaMap[keyId(it)], now) }
+                .thenBy { keyLastUsedSeq[keyId(it)] ?: 0L }
+                .thenBy { laneScore(laneId(it)) }
+        )
+        val sys = """
+            You are a smart phone keyboard assistant generating 3 short, natural chat reply suggestions.
+            Read [Chat Context] carefully: follow the previous messages, respond directly to the other party's running/latest messages, and strictly match the conversation language (Bangla script OR English) and formality/tone (আপনি/তুমি/casual/formal).
+            If the user already has a draft, continue or refine it naturally.
+            Reply ONLY with a JSON array of 3 strings, e.g. ["reply 1","reply 2","reply 3"]. No prose, no markdown fences.
+        """.trimIndent()
+        val prompt = ChatContextAnalyzer.toPromptBlock(digest)
+        val bodyJson = JSONObject().apply {
+            put("temperature", 0.5)
+            put("max_tokens", 180)
+            put("messages", JSONArray().apply {
+                put(JSONObject().apply { put("role", "system"); put("content", sys) })
+                put(JSONObject().apply { put("role", "user"); put("content", prompt) })
+            })
+        }
+        var attempts = 0
+        for (lane in ordered) {
+            if (attempts >= 6) break
+            attempts++
+            keyLastUsedSeq[keyId(lane)] = roundRobinSeq.incrementAndGet()
+            val t0 = System.currentTimeMillis()
+            try {
+                val payload = JSONObject(bodyJson.toString()).put("model", lane.model)
+                val reqBuilder = Request.Builder()
+                    .url(FailoverPolicy.chatCompletionsUrl(lane.baseUrl))
+                    .post(payload.toString().toRequestBody(jsonMediaType))
+                    .header("X-Title", "DivePilot")
+                FailoverPolicy.requestHeaders(lane.apiKey, lane.pairingId)
+                    .forEach { (k, v) -> reqBuilder.header(k, v) }
+                val client = if (lane.pairingId.isNotBlank()) testHttpClient else fastHttpClient
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    val rawText = resp.body?.string() ?: ""
+                    recordQuota(lane, resp.headers)
+                    if (resp.code !in 200..299) {
+                        val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
+                            ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
+                        recordFailure(lane, resp.code, retryMs)
+                        return@use
+                    }
+                    val root = JSONObject(rawText)
+                    val choices = root.optJSONArray("choices") ?: return@use
+                    if (choices.length() == 0) return@use
+                    val msg = choices.getJSONObject(0).optJSONObject("message") ?: return@use
+                    val content = when (val c = msg.opt("content")) {
+                        is String -> c
+                        is JSONArray -> buildString {
+                            for (i in 0 until c.length()) {
+                                append(c.optJSONObject(i)?.optString("text", "").orEmpty())
+                            }
+                        }
+                        else -> ""
+                    }
+                    val replies = ChatContextAnalyzer.parseRepliesResponse(content)
+                    if (replies.isNotEmpty()) {
+                        clearFailureOnSuccess(lane)
+                        recordLatency(laneId(lane), System.currentTimeMillis() - t0)
+                        return replies
+                    }
+                }
+            } catch (_: Exception) {
+                recordFailure(lane, 0)
+            }
+        }
+        return ChatContextAnalyzer.offlineFallbackReplies(digest)
     }
 }

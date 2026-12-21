@@ -188,10 +188,12 @@ object AppSkillRegistry {
             name = "Chrome",
             playbook = listOf(
                 "Tap #url_bar to enter a URL or query, then press enter.",
-                "Wait briefly after enter for pages to finish rendering."
+                "On web pages, tap the specific link/button element ID (e#) or exact centre directly; avoid broad page containers.",
+                "Wait briefly after enter or link tap for pages to finish rendering."
             ),
             recoveryTips = listOf(
-                "If a cookie banner or consent popup blocks content, scroll or dismiss 'Close'/'Reject'."
+                "If a cookie banner or consent popup blocks content, scroll or dismiss 'Close'/'Reject'.",
+                "If a web tap did not navigate, scroll slightly so the link sits cleanly away from headers/bars and tap again."
             )
         ),
         AppSkill(
@@ -469,4 +471,34 @@ object TreePolicy {
         if (explicitRequested) return true
         return consecutiveNoChange >= 2 || isStuck
     }
+}
+
+/**
+ * Decides tap execution order per app/container:
+ * Browsers (Chrome, Samsung Internet, Brave, Firefox, Edge, WebViews) frequently report
+ * ACTION_CLICK=true on outer DOM wrappers without triggering JS/link navigation, so real touch
+ * gestures must run first; native UI nodes still run ACTION_CLICK first and fall back to touch.
+ */
+object TapStrategy {
+    private val browserPrefixes = listOf(
+        "com.android.chrome",
+        "com.chrome.",
+        "com.sec.android.app.sbrowser",
+        "org.mozilla.",
+        "com.brave.browser",
+        "com.microsoft.emmx",
+        "com.opera.",
+        "com.duckduckgo.mobile.android",
+        "com.kiwibrowser.browser",
+        "com.vivaldi.browser",
+        "com.UCMobile"
+    )
+
+    fun isBrowserPackage(pkg: String): Boolean {
+        val low = pkg.trim().lowercase()
+        return low.isNotEmpty() && browserPrefixes.any { low.startsWith(it) }
+    }
+
+    fun preferTouchGesture(pkg: String, insideWebView: Boolean): Boolean =
+        insideWebView || isBrowserPackage(pkg)
 }

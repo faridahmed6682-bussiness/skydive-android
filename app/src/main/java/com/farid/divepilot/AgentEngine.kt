@@ -309,6 +309,9 @@ class AgentEngine(
                 }
                 if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
                 val skillBlock = AppSkillRegistry.promptFor(beforePkg, isStuck = loopGuard.isStuck || lastNoChange)
+                val chatBlock = if (ChatContextAnalyzer.isChatGoal(goal, beforePkg, screenElems)) {
+                    ChatContextAnalyzer.toPromptBlock(ChatContextAnalyzer.extractThread(screenElems))
+                } else ""
                 var usedLane = ""
                 var usedMs = 0L
                 val rawAction = try {
@@ -317,6 +320,7 @@ class AgentEngine(
                         "Pkg: $beforePkg\n" +
                             plan.promptBlock() +
                             skillBlock +
+                            chatBlock +
                             (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
                             learnedText(
                                 goalQuery = plan.activeSubgoal ?: goal,
@@ -540,8 +544,22 @@ class AgentEngine(
                             log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
                             if (clicked) finalChanged = waitForScreenChange(a11y, beforeText, 500L)
+                        } else if (!needsGate && !SafetyGate.needsApproval(execAction, goal, targetText)) {
+                            // Custom views / embedded WebViews sometimes return ACTION_CLICK=true
+                            // without triggering listeners; retry once with a real touch gesture.
+                            val tapped = awaitGesture { done ->
+                                a11y.tap(
+                                    (execAction.x.coerceIn(0, 1000) * w / 1000f),
+                                    (execAction.y.coerceIn(0, 1000) * h / 1000f),
+                                    execAction.action == "long_press",
+                                    done
+                                )
+                            }
+                            log(if (tapped) "🔁 Node click-এ বদলায়নি — touch gesture দিয়ে আবার চেষ্টা"
+                                else "⚠️ Tap-এ screen বদলায়নি")
+                            if (tapped) finalChanged = waitForScreenChange(a11y, beforeText, 500L)
                         } else {
-                            // Node click already ran; avoid double-tapping slow-loading screens.
+                            // Gated action: avoid double-tapping sensitive/payment controls.
                             log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
                         }
                     }
@@ -839,12 +857,21 @@ class AgentEngine(
         return when (action.action) {
             "tap", "long_press" -> {
                 if (action.x !in 0..1000 || action.y !in 0..1000) ExecResult(false)
-                else if (action.action == "tap" &&
-                    a11y.clickAt(action.x * w / 1000, action.y * h / 1000)
-                ) ExecResult(true, viaNodeClick = true)
-                else ExecResult(awaitGesture { done ->
-                    a11y.tap(px(action.x, w), px(action.y, h), action.action == "long_press", done)
-                })
+                else {
+                    val tx = action.x * w / 1000
+                    val ty = action.y * h / 1000
+                    val touchFirst = action.action == "long_press" || TapStrategy.preferTouchGesture(
+                        PilotAccessibilityService.currentPackage,
+                        a11y.isInsideWebViewAt(tx, ty)
+                    )
+                    if (!touchFirst && a11y.clickAt(tx, ty)) {
+                        ExecResult(true, viaNodeClick = true)
+                    } else {
+                        ExecResult(awaitGesture { done ->
+                            a11y.tap(px(action.x, w), px(action.y, h), action.action == "long_press", done)
+                        })
+                    }
+                }
             }
             "type" -> {
                 if (action.text.isBlank()) {

@@ -942,6 +942,58 @@ class GeminiKeyResolverTest {
         assertEquals(1, result.duplicateCount)
         assertEquals(2, result.unrecognizedCount)
     }
+
+    @Test fun browserAndWebViewPreferTouchGesture() {
+        assertTrue(TapStrategy.isBrowserPackage("com.android.chrome"))
+        assertTrue(TapStrategy.isBrowserPackage("com.brave.browser"))
+        assertTrue(TapStrategy.isBrowserPackage("com.sec.android.app.sbrowser"))
+        assertFalse(TapStrategy.isBrowserPackage("com.whatsapp"))
+        assertTrue(TapStrategy.preferTouchGesture("com.android.chrome", insideWebView = false))
+        assertTrue(TapStrategy.preferTouchGesture("com.example.shop", insideWebView = true))
+        assertFalse(TapStrategy.preferTouchGesture("com.android.settings", insideWebView = false))
+    }
+
+    @Test fun banglaPhoneticTransliteratesChatWords() {
+        assertEquals("আমি", BanglaPhonetic.transliterate("ami"))
+        assertEquals("কেমন?", BanglaPhonetic.transliterate("kemon?"))
+        assertEquals("ভালো", BanglaPhonetic.transliterate("valo"))
+        assertEquals("ধন্যবাদ", BanglaPhonetic.transliterate("dhonnobad"))
+        val cands = BanglaPhonetic.candidates("acho")
+        assertTrue("আছো" in cands)
+        assertTrue("acho" in cands)
+    }
+
+    @Test fun chatContextAnalyzerDetectsThreadAndBanglaVsEnglish() {
+        val banglaThread = listOf(
+            ScreenElement("e1", "text", "আসসালামু আলাইকুম", 250, 250, 40, 220, 460, 280),
+            ScreenElement("e2", "text", "ওয়ালাইকুম সালাম, কেমন আছেন?", 760, 340, 520, 310, 960, 370),
+            ScreenElement("e3", "text", "ভালো আছি। কালকে কি অফিসে আসবেন?", 300, 460, 40, 420, 620, 500),
+            ScreenElement("e4", "input", "Message", 420, 910, 80, 880, 760, 940)
+        )
+        val bnDigest = ChatContextAnalyzer.extractThread(banglaThread)
+        assertEquals(ChatLang.BANGLA, bnDigest.language)
+        assertTrue(bnDigest.usesBanglaScript)
+        assertEquals(ChatTone.FORMAL, bnDigest.tone)
+        assertEquals(2, bnDigest.previousMessages.size)
+        assertEquals(1, bnDigest.runningIncoming.size)
+        assertTrue(bnDigest.runningIncoming[0].text.contains("অফিসে আসবেন"))
+        assertTrue(ChatContextAnalyzer.toPromptBlock(bnDigest).contains("BANGLA"))
+
+        val englishThread = listOf(
+            ScreenElement("e1", "text", "Hey, are we still meeting today?", 280, 300, 40, 270, 580, 330),
+            ScreenElement("e2", "text", "Yes! Let me know when you leave.", 760, 400, 500, 370, 960, 430),
+            ScreenElement("e3", "text", "Just left home, see you in 15 mins", 300, 520, 40, 490, 600, 550),
+            ScreenElement("e4", "input", "Type a message", 420, 910, 80, 880, 760, 940)
+        )
+        val enDigest = ChatContextAnalyzer.extractThread(englishThread)
+        assertEquals(ChatLang.ENGLISH, enDigest.language)
+        assertEquals(1, enDigest.runningIncoming.size)
+        assertTrue(ChatContextAnalyzer.offlineFallbackReplies(enDigest).all { it.any { c -> c in 'a'..'z' } })
+
+        val parsed = ChatContextAnalyzer.parseRepliesResponse("""["হ্যাঁ অবশ্যই আসব","কালকে ১১টায় থাকব","হয়তো একটু দেরি হতে পারে"]""")
+        assertEquals(3, parsed.size)
+        assertEquals("হ্যাঁ অবশ্যই আসব", parsed[0])
+    }
 }
 
 
