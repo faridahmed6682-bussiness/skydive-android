@@ -367,6 +367,97 @@ object SafetyGate {
     }
 }
 
+data class ZoomCropRect(val left: Int, val top: Int, val width: Int, val height: Int)
+
+/** Pure JVM-testable crop-and-remap math for zoomed visual grounding on tiny buttons/icons. */
+object ZoomCropHelper {
+    fun computeCropRect(
+        cxNorm: Int,
+        cyNorm: Int,
+        imgW: Int,
+        imgH: Int,
+        halfSpanNorm: Int = 160
+    ): ZoomCropRect? {
+        if (imgW < 20 || imgH < 20) return null
+        val span = halfSpanNorm.coerceIn(80, 350)
+        val cx = cxNorm.coerceIn(0, 1000)
+        val cy = cyNorm.coerceIn(0, 1000)
+        val cropW = (imgW * (span * 2) / 1000).coerceIn(16, imgW)
+        val cropH = (imgH * (span * 2) / 1000).coerceIn(16, imgH)
+        val left = (cx * imgW / 1000 - cropW / 2).coerceIn(0, imgW - cropW)
+        val top = (cy * imgH / 1000 - cropH / 2).coerceIn(0, imgH - cropH)
+        return ZoomCropRect(left, top, cropW, cropH)
+    }
+
+    /** Map a 0..1000 coordinate inside [crop] back to full-screen 0..1000 coordinates. */
+    fun mapCropPointToScreen(
+        crop: ZoomCropRect,
+        localXNorm: Int,
+        localYNorm: Int,
+        imgW: Int,
+        imgH: Int
+    ): Pair<Int, Int> {
+        if (imgW <= 0 || imgH <= 0) return 500 to 500
+        val px = crop.left + crop.width * localXNorm.coerceIn(0, 1000) / 1000f
+        val py = crop.top + crop.height * localYNorm.coerceIn(0, 1000) / 1000f
+        val sx = (px * 1000f / imgW).toInt().coerceIn(0, 1000)
+        val sy = (py * 1000f / imgH).toInt().coerceIn(0, 1000)
+        return sx to sy
+    }
+
+    /** True when screen has many elements or several tiny buttons/icons needing sharper 1280px detail. */
+    fun isDenseOrTinyScreen(elements: List<ScreenElement>): Boolean {
+        if (elements.size >= 45) return true
+        val tinyCount = elements.count { el ->
+            (el.kind == "button" || el.id.startsWith("o") || el.id.startsWith("v")) &&
+                ((el.right - el.left) in 1..85 || (el.bottom - el.top) in 1..42)
+        }
+        return tinyCount >= 6
+    }
+}
+
+/**
+ * Pure JVM-testable guard confirming a queued list-action button (e.g. Add Friend / Follow / Like)
+ * is still anchored at roughly the same place after an in-place button-state update.
+ */
+object ListBatchSafety {
+    fun isTargetStillAnchored(
+        prevAction: AgentAction,
+        nextAction: AgentAction,
+        originalElems: List<ScreenElement>,
+        liveElems: List<ScreenElement>,
+        maxDriftNorm: Int = 45
+    ): Boolean {
+        if (nextAction.x !in 0..1000 || nextAction.y !in 0..1000) return false
+        if (prevAction.targetId.isNotBlank() && prevAction.targetId.equals(nextAction.targetId, ignoreCase = true)) {
+            return false
+        }
+        val orig = if (nextAction.targetId.isNotBlank()) {
+            originalElems.firstOrNull { it.id.equals(nextAction.targetId, ignoreCase = true) }
+        } else null
+        val dxPrev = prevAction.x - nextAction.x
+        val dyPrev = prevAction.y - nextAction.y
+        if (prevAction.x in 0..1000 && prevAction.y in 0..1000 && dxPrev * dxPrev + dyPrev * dyPrev <= 20 * 20) {
+            return false
+        }
+        val expectedX = orig?.cx ?: nextAction.x
+        val expectedY = orig?.cy ?: nextAction.y
+        val nearLive = liveElems.any { el ->
+            val dx = kotlin.math.abs(el.cx - expectedX)
+            val dy = kotlin.math.abs(el.cy - expectedY)
+            if (dx > maxDriftNorm || dy > maxDriftNorm) return@any false
+            if (orig != null && orig.resId.isNotBlank() && el.resId.isNotBlank()) {
+                return@any el.resId.equals(orig.resId, ignoreCase = true)
+            }
+            if (orig != null && orig.label.isNotBlank() && el.label.isNotBlank()) {
+                return@any el.label.equals(orig.label, ignoreCase = true)
+            }
+            el.kind == "button" || el.kind == "text"
+        }
+        return nearLive
+    }
+}
+
 /**
  * Pure JVM-testable abort-on-change guard for Action Chunking.
  * Ensures chained follow-up steps only run when safe and grounded on the expected screen.
@@ -382,7 +473,8 @@ object BatchSafetyGuard {
         pkgChanged: Boolean,
         prevNeedsGate: Boolean,
         nextNeedsGate: Boolean,
-        steeringPending: Boolean = false
+        steeringPending: Boolean = false,
+        smallLayoutChangeOnly: Boolean = false
     ): Boolean {
         if (!prevOk || pkgChanged || prevNeedsGate || nextNeedsGate || steeringPending) return false
         if (next.action !in safeChainableActions) return false
@@ -394,8 +486,15 @@ object BatchSafetyGuard {
             prev.action == "tap" && next.action == "type" -> true
             // After typing text, submitting via enter or tapping a verified button on the same app is safe.
             prev.action == "type" && (next.action == "enter" || next.action == "tap") -> true
-            // Two consecutive taps only proceed if the first did not change the screen layout.
-            prev.action == "tap" && next.action == "tap" -> !screenChanged
+            // Two consecutive taps proceed if screen didn't change OR only an in-place button state toggled
+            // (e.g. "Add Friend" -> "Requested") on a distinct target ID.
+            prev.action == "tap" && next.action == "tap" ->
+                !screenChanged || (
+                    smallLayoutChangeOnly &&
+                        prev.targetId.isNotBlank() &&
+                        next.targetId.isNotBlank() &&
+                        !prev.targetId.equals(next.targetId, ignoreCase = true)
+                    )
             else -> false
         }
     }

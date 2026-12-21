@@ -344,7 +344,7 @@ class AgentEngine(
                         if (extraElems.isNotEmpty()) combinedElems = screenElems + extraElems
                     }
                     val maxDetailShot = !settings.tokenSaverEnabled || loopGuard.isStuck || lastNoChange ||
-                        usedPlannerThisStep || step == resumeStep
+                        usedPlannerThisStep || step == resumeStep || ModelClient.shouldUseHighDetail(combinedElems)
                     b64 = ModelClient.screenshotBase64(
                         bitmap,
                         if (blackFrame) emptyList() else combinedElems,
@@ -374,7 +374,11 @@ class AgentEngine(
                     history to 0L
                 }
                 if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
-                val skillBlock = AppSkillRegistry.promptFor(beforePkg, isStuck = loopGuard.isStuck || lastNoChange)
+                val skillBlock = AppSkillRegistry.promptFor(
+                    beforePkg,
+                    isStuck = loopGuard.isStuck || lastNoChange,
+                    goal = goal
+                ) + skillPackStore.promptBlock(beforePkg, plan.activeSubgoal ?: goal)
                 val chatBlock = if (ChatContextAnalyzer.isChatGoal(goal, beforePkg, screenElems)) {
                     ChatContextAnalyzer.toPromptBlock(ChatContextAnalyzer.extractThread(screenElems))
                 } else ""
@@ -432,15 +436,34 @@ class AgentEngine(
                 if (settings.groundingEnabled && settings.groundingBaseUrl.isNotBlank() &&
                     GroundingClient.shouldGround(action, lastNoChange)
                 ) {
-                    val shot = cleanJpegForGrounding ?: run {
-                        val cap = CaptureService.instance
+                    val useZoomCrop = lastNoChange && action.x in 0..1000 && action.y in 0..1000
+                    val cap = CaptureService.instance
+                    var zoomCropInfo: ZoomCropRect? = null
+                    var zoomImgW = 0
+                    var zoomImgH = 0
+                    val shot = if (useZoomCrop && cap != null && !blackFrame) {
+                        val needHide = !stealth() || settings.showBubble
+                        if (needHide) overlay.prepareForCapture()
+                        val bmp = cap.captureBitmap()
+                        if (needHide) overlay.restoreAfterCapture()
+                        if (bmp != null) {
+                            zoomImgW = bmp.width
+                            zoomImgH = bmp.height
+                            val cropped = ModelClient.croppedZoomBase64(bmp, action.x, action.y)
+                            bmp.recycle()
+                            if (cropped != null) {
+                                zoomCropInfo = cropped.first
+                                cropped.second
+                            } else null
+                        } else null
+                    } else cleanJpegForGrounding ?: run {
                         if (cap != null && !blackFrame) {
                             val needHide = !stealth() || settings.showBubble
                             if (needHide) overlay.prepareForCapture()
                             val bmp = cap.captureBitmap()
                             if (needHide) overlay.restoreAfterCapture()
                             if (bmp != null) {
-                                val j = ModelClient.screenshotBase64(bmp, emptyList())
+                                val j = ModelClient.screenshotBase64(bmp, emptyList(), maxDetail = true)
                                 bmp.recycle()
                                 j
                             } else null
@@ -456,8 +479,14 @@ class AgentEngine(
                             cleanJpegBase64 = shot
                         )
                         if (grounded != null) {
-                            log("🎯 Grounding: (${action.x},${action.y}) → (${grounded.x},${grounded.y}) [${grounded.elapsedMs}ms]")
-                            action = action.copy(x = grounded.x, y = grounded.y, targetId = "")
+                            val (finalX, finalY) = if (zoomCropInfo != null && zoomImgW > 0 && zoomImgH > 0) {
+                                ZoomCropHelper.mapCropPointToScreen(
+                                    zoomCropInfo, grounded.x, grounded.y, zoomImgW, zoomImgH
+                                )
+                            } else grounded.x to grounded.y
+                            val tag = if (zoomCropInfo != null) "Zoom-Crop Grounding" else "Grounding"
+                            log("🎯 $tag: (${action.x},${action.y}) → ($finalX,$finalY) [${grounded.elapsedMs}ms]")
+                            action = action.copy(x = finalX, y = finalY, targetId = "")
                             visuallyGrounded = true
                         }
                     }
@@ -588,6 +617,16 @@ class AgentEngine(
                             macroStore.saveOrUpdate(saved)
                             log("⚡ Macro সেভ হয়েছে (${saved.steps.size} ধাপ) — পরেরবার LLM ছাড়াই চলবে!")
                         }
+                        val cleanWorkflowSteps = macroRecorder?.cleanStepsIfUntainted().orEmpty()
+                        val learnedRules = SkillLearner.extractFromCleanSteps(cleanWorkflowSteps, goal)
+                        if (learnedRules.isNotEmpty()) {
+                            val newCount = skillPackStore.recordLearned(learnedRules)
+                            val label = learnedRules.first().rule
+                            log(
+                                if (newCount > 0) "🧩 নতুন স্কিল শেখা হলো: $label"
+                                else "🧩 স্কিল নিশ্চিত হলো (${learnedRules.size}টি)"
+                            )
+                        }
                         val stats = TokenTracker.snapshot()
                         if (stats.lastTaskCalls > 0) {
                             log("📊 Token: ${stats.lastTaskTotalTokens} used • ~${stats.lastTaskSavedTokens} saved (${stats.lastTaskSavedPercent}%)")
@@ -664,8 +703,8 @@ class AgentEngine(
                     execAction.action in setOf("tap", "long_press", "type")
                 ) {
                     val label = if (needsGate || settings.debugOverlay) execAction.reason.take(40) else ""
-                    overlay.animatePointer(execAction.x * w / 1000, execAction.y * h / 1000, label)
-                    Thread.sleep(if (needsGate) 85 else 95)
+                    val glideMs = overlay.animatePointer(execAction.x * w / 1000, execAction.y * h / 1000, label)
+                    if (glideMs > 0L) Thread.sleep((glideMs + 15L).coerceAtMost(330L))
                 }
                 if (needsGate) {
                     val approved = awaitApproval(execAction, targetText)
@@ -685,7 +724,10 @@ class AgentEngine(
                 if (stopRequested) return
                 if (!stealth() && execAction.action in setOf("tap", "long_press", "type") &&
                     execAction.x in 0..1000 && execAction.y in 0..1000
-                ) overlay.pointerClick(execAction.x * w / 1000, execAction.y * h / 1000)
+                ) {
+                    overlay.pointerClick(execAction.x * w / 1000, execAction.y * h / 1000)
+                    Thread.sleep(45)
+                }
                 if (!stealth() && (execAction.action == "swipe" || execAction.action.startsWith("scroll"))) {
                     val sx = if (execAction.action == "swipe") execAction.x * w / 1000 else w / 2
                     val sy = if (execAction.action == "swipe") execAction.y * h / 1000
@@ -693,9 +735,10 @@ class AgentEngine(
                     val ex = if (execAction.action == "swipe") execAction.x2 * w / 1000 else w / 2
                     val ey = if (execAction.action == "swipe") execAction.y2 * h / 1000
                         else if (execAction.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
-                    overlay.animatePointer(sx, sy)
-                    Thread.sleep(60)
-                    overlay.animatePointer(ex, ey)
+                    val startGlideMs = overlay.animatePointer(sx, sy)
+                    if (startGlideMs > 0L) Thread.sleep((startGlideMs + 10L).coerceAtMost(280L))
+                    val sweepMs = overlay.animatePointer(ex, ey)
+                    if (sweepMs > 0L) Thread.sleep((sweepMs + 10L).coerceAtMost(280L))
                 }
                 val beforeSnap = a11y.screenSnapshot()
                 val res = execute(execAction, a11y, w, h)
@@ -843,6 +886,7 @@ class AgentEngine(
                     var prevOkForBatch = ok
                     var prevGateForBatch = needsGate
                     var prevChangedForBatch = reflection.verdict != ReflectionVerdict.NO_CHANGE
+                    var prevVerdictForBatch = reflection.verdict
                     var prevPkgChangedForBatch = reflection.packageChanged
                     var prevElemsForBatch = afterElems
                     var prevPkgForBatch = afterPkg
@@ -863,7 +907,16 @@ class AgentEngine(
                             SafetyGate.needsApproval(regroundedNext, goal, nextTargetText) ||
                             (regroundedNext.action == "type" && a11y.focusedIsPassword())
 
-                        val allowed = BatchSafetyGuard.canChainNext(
+                        val smallChangeOnly = prevVerdictForBatch == ReflectionVerdict.SMALL_CHANGE ||
+                            prevVerdictForBatch == ReflectionVerdict.NO_CHANGE
+                        val listAnchored = if (prevActionForBatch.action == "tap" &&
+                            regroundedNext.action == "tap" && prevChangedForBatch
+                        ) {
+                            ListBatchSafety.isTargetStillAnchored(
+                                prevActionForBatch, regroundedNext, combinedElems, liveNow
+                            )
+                        } else true
+                        val allowed = listAnchored && BatchSafetyGuard.canChainNext(
                             prev = prevActionForBatch,
                             next = regroundedNext,
                             prevOk = prevOkForBatch,
@@ -871,13 +924,15 @@ class AgentEngine(
                             pkgChanged = prevPkgChangedForBatch,
                             prevNeedsGate = prevGateForBatch,
                             nextNeedsGate = nextNeedsGate,
-                            steeringPending = pendingSteering.isNotEmpty()
+                            steeringPending = pendingSteering.isNotEmpty(),
+                            smallLayoutChangeOnly = smallChangeOnly
                         )
                         if (!allowed) {
                             val why = when {
                                 pendingSteering.isNotEmpty() -> "নতুন ভয়েস নির্দেশ এসেছে"
                                 nextNeedsGate -> "সংবেদনশীল ধাপ"
                                 prevPkgChangedForBatch -> "অ্যাপ বদলে গেছে"
+                                !listAnchored -> "বাটনটি সরে গেছে"
                                 else -> "স্ক্রিন বদলেছে"
                             }
                             log("🛑 Batch থামানো হলো ($why) — আবার স্ক্রিন দেখে নিচ্ছি")
@@ -894,6 +949,14 @@ class AgentEngine(
                         currentStep = step
                         TokenTracker.recordZeroLlmHit(900L)
                         log("⚡ Batch (${bIdx + 2}/$totalInBatch): ${describe(regroundedNext)} [0 extra LLM]")
+                        if (!stealth() && regroundedNext.x in 0..1000 && regroundedNext.y in 0..1000 &&
+                            regroundedNext.action in setOf("tap", "long_press", "type")
+                        ) {
+                            val glideMs = overlay.animatePointer(regroundedNext.x * w / 1000, regroundedNext.y * h / 1000)
+                            if (glideMs > 0L) Thread.sleep((glideMs + 10L).coerceAtMost(310L))
+                            overlay.pointerClick(regroundedNext.x * w / 1000, regroundedNext.y * h / 1000)
+                            Thread.sleep(35)
+                        }
                         val bBeforeScreenSig = TrainingContext.signature(prevElemsForBatch)
                         val snapBefore = a11y.screenSnapshot()
                         val bRes = execute(regroundedNext, a11y, w, h)
@@ -985,6 +1048,7 @@ class AgentEngine(
                         prevOkForBatch = bRes.ok
                         prevGateForBatch = nextNeedsGate
                         prevChangedForBatch = bReflect.verdict != ReflectionVerdict.NO_CHANGE
+                        prevVerdictForBatch = bReflect.verdict
                         prevPkgChangedForBatch = bReflect.packageChanged
                         prevElemsForBatch = bAfterElems
                         prevPkgForBatch = bAfterPkg
@@ -1077,6 +1141,7 @@ class AgentEngine(
 
     private val trainingStore by lazy { TrainingStore.get(context) }
     private val macroStore by lazy { MacroStore.get(context) }
+    private val skillPackStore by lazy { SkillPackStore.get(context) }
 
     /** Replay a previously learned non-sensitive macro with live element matching & full safety gating. */
     private fun replayMacro(macro: SavedMacro, goal: String): Boolean {
@@ -1107,9 +1172,10 @@ class AgentEngine(
                 action.action in setOf("tap", "long_press", "type")
             ) {
                 val label = if (settings.debugOverlay) step.targetLabel.take(30) else ""
-                overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, label)
-                Thread.sleep(30)
+                val glideMs = overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, label)
+                if (glideMs > 0L) Thread.sleep((glideMs + 10L).coerceAtMost(240L))
                 overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
+                Thread.sleep(30)
             }
             val before = a11y.screenText()
             notifyStep(idx + 1, macro.steps.size, goal, "⚡ ${step.targetLabel.ifBlank { step.action }}")

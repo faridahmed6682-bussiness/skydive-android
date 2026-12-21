@@ -331,6 +331,8 @@ class MacroRecorder(private val goal: String) {
 
     fun stepCount(): Int = steps.size
 
+    fun cleanStepsIfUntainted(): List<MacroStep> = if (tainted) emptyList() else steps.toList()
+
     fun buildIfSafe(durationMs: Long): SavedMacro? {
         if (tainted || steps.size < 2 || steps.size > 15) return null
         val norm = MacroMatcher.normalizeGoal(goal)

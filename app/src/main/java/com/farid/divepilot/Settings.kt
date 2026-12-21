@@ -388,6 +388,9 @@ class Settings(context: Context) {
     var githubRepo: String
         get() = prefs.getString("githubRepo", "") ?: ""
         set(v) = prefs.edit().putString("githubRepo", v.trim()).apply()
+    var skillPackUrl: String
+        get() = prefs.getString("skillPackUrl", "") ?: ""
+        set(v) = prefs.edit().putString("skillPackUrl", v.trim()).apply()
     fun saveGithubToken(t: String) { saveEncrypted("githubTokenEnc", t) }
     fun githubToken(): String = readEncrypted("githubTokenEnc")
     fun hasGithubToken(): Boolean = githubToken().isNotBlank()

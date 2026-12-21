@@ -215,10 +215,22 @@ object AppSkillRegistry {
             pkgPrefix = "com.facebook.katana",
             name = "Facebook",
             playbook = listOf(
-                "Prefer top search magnifying glass; feed layouts shift dynamically."
+                "Prefer top search icon; feed layouts shift dynamically.",
+                "When searching people/names/friends, tap the 'People' tab to show only profiles, then tap 'Add Friend' directly from the list (open profiles only if extra verification is needed)."
             ),
             recoveryTips = listOf(
                 "If feed stops responding, scroll down slightly or use Back to exit Reels/overlays."
+            )
+        ),
+        AppSkill(
+            pkgPrefix = "com.instagram.android",
+            name = "Instagram",
+            playbook = listOf(
+                "Tap bottom Search tab -> search bar -> enter.",
+                "When searching people/accounts, tap the 'Accounts' tab first, then tap 'Follow' directly from results when clearly matched."
+            ),
+            recoveryTips = listOf(
+                "Use Back to exit Reels/Stories overlays or popups."
             )
         ),
         AppSkill(
@@ -286,17 +298,34 @@ object AppSkillRegistry {
         )
     )
 
+    private val universalCore = listOf(
+        "After searching in any app, tap the relevant filter tab first (People/Users/Accounts for people, Videos/Reels for video, Shop/Products for items, Places for maps) before scrolling mixed results.",
+        "On lists with clear name/context and action buttons (Add Friend/Follow/Like/Subscribe), tap buttons directly without opening each profile unless extra profile verification is required.",
+        "Dismiss promo/cookie/rating popups (Not now/Skip/Close) immediately when blocking content."
+    )
+
     fun find(pkg: String): AppSkill? =
         if (pkg.isBlank()) null else skills.firstOrNull { pkg.startsWith(it.pkgPrefix) }
 
-    fun promptFor(pkg: String, isStuck: Boolean): String {
-        val skill = find(pkg) ?: return ""
+    fun promptFor(pkg: String, isStuck: Boolean, goal: String = ""): String {
+        val skill = find(pkg)
+        val lowGoal = goal.lowercase()
+        val showSearchCore = lowGoal.isBlank() || listOf(
+            "search", "find", "friend", "request", "follow", "add", "video", "buy", "order",
+            "সার্চ", "খুঁজ", "ফ্রেন্ড", "রিকোয়েস্ট", "ফলো", "ভিডিও", "কিনুন", "আইডি", "মেয়ে", "ছেলে"
+        ).any { it in lowGoal }
         return buildString {
-            append("App skill card (${skill.name}):\n")
-            skill.playbook.forEach { append("- ").append(it).append('\n') }
-            if (isStuck && skill.recoveryTips.isNotEmpty()) {
-                append("RECOVERY (previous step stalled):\n")
-                skill.recoveryTips.forEach { append("- ").append(it).append('\n') }
+            if (showSearchCore || isStuck) {
+                append("Core workflow:\n")
+                universalCore.take(if (isStuck) 3 else 2).forEach { append("- ").append(it).append('\n') }
+            }
+            if (skill != null) {
+                append("App skill card (${skill.name}):\n")
+                skill.playbook.forEach { append("- ").append(it).append('\n') }
+                if (isStuck && skill.recoveryTips.isNotEmpty()) {
+                    append("RECOVERY (previous step stalled):\n")
+                    skill.recoveryTips.forEach { append("- ").append(it).append('\n') }
+                }
             }
         }
     }

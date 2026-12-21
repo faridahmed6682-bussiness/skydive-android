@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudUpload
@@ -70,8 +71,12 @@ fun ActivityTab(
 ) {
     var search by remember { mutableStateOf("") }
     var githubExpanded by remember { mutableStateOf(false) }
+    var skillsExpanded by remember { mutableStateOf(false) }
     var benchExpanded by remember { mutableStateOf(false) }
     var repo by remember(state.githubRepo) { mutableStateOf(state.githubRepo) }
+    var skillPackInput by remember(state.skillPackUrl) { mutableStateOf(state.skillPackUrl) }
+    var customPkg by remember { mutableStateOf("*") }
+    var customRule by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
 
     val filteredSpots = remember(state.learnedSpots, search) {
@@ -257,6 +262,169 @@ fun ActivityTab(
                                     .height(48.dp)
                                     .testTag("clear_macros_button")
                             ) { Text("সব Macro মুছুন") }
+                        }
+                    }
+                }
+            }
+        }
+
+        // External Skill Pack & Custom/Learned Rules Card (Skydive-style lightweight retrieval)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.customRulesCount + state.remoteRulesCount + state.learnedRulesCount > 0)
+                        PilotCyan.copy(alpha = 0.45f) else CockpitBorder
+                ),
+                shape = MaterialTheme.shapes.large
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { skillsExpanded = !skillsExpanded }
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = PilotCyan,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("স্কিল প্যাক ও কাস্টম নিয়ম", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "${state.customRulesCount} কাস্টম • ${state.remoteRulesCount} রিমোট • ${state.learnedRulesCount} শেখা",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PilotMuted
+                            )
+                        }
+                        Icon(
+                            imageVector = if (skillsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = PilotMuted
+                        )
+                    }
+                    AnimatedVisibility(visible = skillsExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "GitHub/HTTPS থেকে হাজারো অ্যাপের স্কিল বাইরে রেখেই ক্যাশ করুন। কাজ চলাকালীন কেবল প্রাসঙ্গিক সেরা ৫টি নিয়মই এআই-কে পাঠানো হয়।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PilotMuted
+                            )
+                            OutlinedTextField(
+                                value = skillPackInput,
+                                onValueChange = { skillPackInput = it },
+                                label = { Text("GitHub owner/repo বা HTTPS JSON URL") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("skill_pack_url_input")
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { actions.onSyncSkillPack(skillPackInput) },
+                                    enabled = !state.syncingSkills,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("sync_skill_pack_button")
+                                ) {
+                                    Text(if (state.syncingSkills) "সিঙ্ক হচ্ছে…" else "রিমোট সিঙ্ক")
+                                }
+                                if (state.remoteRulesCount > 0) {
+                                    OutlinedButton(
+                                        onClick = actions.onClearRemoteSkills,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("clear_remote_skills_button")
+                                    ) { Text("ক্যাশ মুছুন") }
+                                }
+                            }
+                            OutlinedTextField(
+                                value = customPkg,
+                                onValueChange = { customPkg = it },
+                                label = { Text("অ্যাপ package (সব অ্যাপের জন্য *)") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("custom_skill_pkg_input")
+                            )
+                            OutlinedTextField(
+                                value = customRule,
+                                onValueChange = { customRule = it },
+                                label = { Text("কাস্টম নিয়ম (যেমন: সার্চের পর People ট্যাবে যাও)") },
+                                maxLines = 2,
+                                colors = fieldColors,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("custom_skill_rule_input")
+                            )
+                            Button(
+                                onClick = {
+                                    if (customRule.isNotBlank()) {
+                                        actions.onAddCustomSkill(customPkg, customRule)
+                                        customRule = ""
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("add_custom_skill_button")
+                            ) {
+                                Text("কাস্টম নিয়ম যোগ করুন")
+                            }
+                            val visibleRules = remember(state.skillRules) { state.skillRules.take(8) }
+                            visibleRules.forEach { rule ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = CockpitSurfaceHigh,
+                                    border = BorderStroke(1.dp, CockpitBorder)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = rule.rule,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${rule.pkgPrefix} • ${rule.source}" +
+                                                    (if (rule.source == "learned") " ×${rule.successCount}" else ""),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = PilotMuted
+                                            )
+                                        }
+                                        IconButton(onClick = { actions.onDeleteSkillRule(rule) }) {
+                                            Icon(
+                                                Icons.Rounded.DeleteOutline,
+                                                contentDescription = "নিয়ম মুছুন",
+                                                tint = PilotMuted,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

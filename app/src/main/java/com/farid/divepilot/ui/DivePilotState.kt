@@ -4,6 +4,7 @@ import com.farid.divepilot.BenchmarkReport
 import com.farid.divepilot.LaneHealth
 import com.farid.divepilot.LearnedSpot
 import com.farid.divepilot.SavedMacro
+import com.farid.divepilot.SkillRule
 import com.farid.divepilot.TaskCheckpoint
 import com.farid.divepilot.TokenStats
 
@@ -37,6 +38,8 @@ data class DivePilotUiState(
     val model: String = "",
     val liveModel: String = "",
     val githubRepo: String = "",
+    val skillPackUrl: String = "",
+    val syncingSkills: Boolean = false,
 
     val liveActive: Boolean = false,
     val liveStatusLabel: String = "fallback recognizer/TTS",
@@ -77,6 +80,10 @@ data class DivePilotUiState(
     val trainingSummary: String = "",
     val learnedSpots: List<LearnedSpot> = emptyList(),
     val savedMacros: List<SavedMacro> = emptyList(),
+    val skillRules: List<SkillRule> = emptyList(),
+    val customRulesCount: Int = 0,
+    val remoteRulesCount: Int = 0,
+    val learnedRulesCount: Int = 0,
     val benchmarkReport: BenchmarkReport? = null,
     val runningBenchmark: Boolean = false,
     val logs: List<String> = emptyList()
@@ -138,6 +145,10 @@ class DivePilotActions(
     val onToggleMacro: (SavedMacro, Boolean) -> Unit,
     val onDeleteMacro: (SavedMacro) -> Unit,
     val onClearMacros: () -> Unit,
+    val onSyncSkillPack: (urlOrRepo: String) -> Unit,
+    val onAddCustomSkill: (pkgPrefix: String, ruleText: String) -> Unit,
+    val onDeleteSkillRule: (SkillRule) -> Unit,
+    val onClearRemoteSkills: () -> Unit,
     val onRunBenchmark: () -> Unit,
     val onUploadGithub: (repo: String, token: String) -> Unit,
     val onClearLogs: () -> Unit

@@ -27,20 +27,21 @@ object OcrBoxMapper {
         imageWidth: Int,
         imageHeight: Int,
         existingElements: List<ScreenElement> = emptyList(),
-        maxItems: Int = 35
+        maxItems: Int = 60
     ): List<ScreenElement> {
         if (imageWidth <= 0 || imageHeight <= 0 || lines.isEmpty()) return emptyList()
         val out = ArrayList<ScreenElement>()
         val seenKeys = HashSet<String>()
+        val allowedSingleGlyphs = setOf("+", "×", "x", "X", "?", "!")
         for (line in lines) {
             if (out.size >= maxItems) break
             val clean = line.text.trim().replace(Regex("\\s+"), " ")
-            if (clean.length < 2) continue
+            if (clean.length < 2 && clean !in allowedSingleGlyphs) continue
             val l = (line.leftPx * 1000 / imageWidth).coerceIn(0, 1000)
             val t = (line.topPx * 1000 / imageHeight).coerceIn(0, 1000)
             val r = (line.rightPx * 1000 / imageWidth).coerceIn(0, 1000)
             val b = (line.bottomPx * 1000 / imageHeight).coerceIn(0, 1000)
-            if (r - l < 12 || b - t < 10) continue
+            if (r - l < 6 || b - t < 6) continue
             val cx = (l + r) / 2
             val cy = (t + b) / 2
             val dedupeKey = "${clean.lowercase()}|${cx / 40}|${cy / 40}"

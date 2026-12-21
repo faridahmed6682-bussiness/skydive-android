@@ -535,8 +535,8 @@ object ModelClient {
         marks: List<ScreenElement> = emptyList(),
         maxDetail: Boolean = false
     ): String {
-        val maxW = if (maxDetail) 960 else 720
-        val quality = if (maxDetail) 78 else 72
+        val maxW = if (maxDetail) 1280 else 720
+        val quality = if (maxDetail) 82 else 72
         val scaled = if (bitmap.width > maxW) {
             val h = (bitmap.height.toFloat() * maxW / bitmap.width).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(bitmap, maxW, h, true)
@@ -548,6 +548,39 @@ object ModelClient {
         if (scaled !== bitmap) scaled.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
+
+    /** Produce a zoomed clean JPEG crop around a normalized (0..1000) point for tiny-button grounding retries. */
+    fun croppedZoomBase64(
+        bitmap: Bitmap,
+        cxNorm: Int,
+        cyNorm: Int,
+        halfSpanNorm: Int = 160
+    ): Pair<ZoomCropRect, String>? {
+        val crop = ZoomCropHelper.computeCropRect(cxNorm, cyNorm, bitmap.width, bitmap.height, halfSpanNorm)
+            ?: return null
+        val cropped = try {
+            Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width, crop.height)
+        } catch (_: Exception) {
+            return null
+        }
+        val targetW = 720
+        val scaled = if (cropped.width < targetW && cropped.width > 0) {
+            val h = (cropped.height.toFloat() * targetW / cropped.width).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(cropped, targetW, h, true)
+        } else if (cropped.width > 960) {
+            val h = (cropped.height.toFloat() * 960 / cropped.width).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(cropped, 960, h, true)
+        } else cropped
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 86, out)
+        if (scaled !== cropped) scaled.recycle()
+        cropped.recycle()
+        return crop to Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    /** True when the screen contains many dense or tiny interactive targets needing sharper 1280px detail. */
+    fun shouldUseHighDetail(elements: List<ScreenElement>): Boolean =
+        ZoomCropHelper.isDenseOrTinyScreen(elements)
 
     /** Lightweight JPEG frame (~512px, q=55) for on-demand Gemini Live Vision without wasting quota. */
     fun compactScreenshotBase64(bitmap: Bitmap): String {
@@ -589,34 +622,36 @@ object ModelClient {
         val canvas = Canvas(canvasBmp)
         val w = canvasBmp.width.toFloat()
         val h = canvasBmp.height.toFloat()
-        val scale = (w / 540f).coerceIn(1f, 2f)
+        val scale = (w / 620f).coerceIn(0.9f, 2f)
         val interactive = elements.filter {
             it.kind == "button" || it.kind == "input" || it.id.startsWith("v") || it.id.startsWith("o")
-        }.take(70).ifEmpty { elements.take(40) }
+        }.take(110).ifEmpty { elements.take(60) }
         val btnStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D922D3EE"); style = Paint.Style.STROKE; strokeWidth = 2f * scale
+            color = Color.parseColor("#D922D3EE"); style = Paint.Style.STROKE; strokeWidth = 1.8f * scale
         }
         val inpStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D9F59E0B"); style = Paint.Style.STROKE; strokeWidth = 2.2f * scale
+            color = Color.parseColor("#D9F59E0B"); style = Paint.Style.STROKE; strokeWidth = 2f * scale
         }
         val visualStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D934D399"); style = Paint.Style.STROKE; strokeWidth = 2f * scale
+            color = Color.parseColor("#D934D399"); style = Paint.Style.STROKE; strokeWidth = 1.8f * scale
         }
         val ocrStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D9A78BFA"); style = Paint.Style.STROKE; strokeWidth = 2f * scale
+            color = Color.parseColor("#D9A78BFA"); style = Paint.Style.STROKE; strokeWidth = 1.6f * scale
         }
         val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#E6070D18"); style = Paint.Style.FILL
         }
         val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE; textSize = 15f * scale; isFakeBoldText = true
+            color = Color.WHITE; textSize = 12f * scale; isFakeBoldText = true
         }
         for (el in interactive) {
             val l = el.left * w / 1000f
             val t = el.top * h / 1000f
             val r = el.right * w / 1000f
             val b = el.bottom * h / 1000f
-            if (r - l < 4f || b - t < 4f) continue
+            val boxW = r - l
+            val boxH = b - t
+            if (boxW < 2f || boxH < 2f) continue
             val isVisual = el.id.startsWith("v")
             val isOcr = el.id.startsWith("o")
             val paint = when {
@@ -628,20 +663,26 @@ object ModelClient {
             canvas.drawRect(l, t, r, b, paint)
             val num = if (isVisual || isOcr) el.id else el.id.removePrefix("e")
             val tw = badgeText.measureText(num)
-            val padX = 4.5f * scale
+            val padX = 3.8f * scale
             val bw = tw + padX * 2
-            val bh = 18.5f * scale
+            val bh = 15f * scale
+            val isTiny = boxW < bw * 1.45f || boxH < bh * 1.35f
             val bx = l.coerceIn(0f, (w - bw).coerceAtLeast(0f))
-            val by = t.coerceIn(0f, (h - bh).coerceAtLeast(0f))
-            canvas.drawRoundRect(RectF(bx, by, bx + bw, by + bh), 4f * scale, 4f * scale, badgeBg)
-            canvas.drawText(num, bx + padX, by + bh - 4.5f * scale, badgeText)
+            // Keep tiny icon/text boxes readable by placing the badge just above the box when room allows.
+            val by = if (isTiny && t - bh >= 0f) {
+                t - bh
+            } else {
+                t.coerceIn(0f, (h - bh).coerceAtLeast(0f))
+            }
+            canvas.drawRoundRect(RectF(bx, by, bx + bw, by + bh), 3.5f * scale, 3.5f * scale, badgeBg)
+            canvas.drawText(num, bx + padX, by + bh - 3.6f * scale, badgeText)
         }
         return canvasBmp
     }
 
     private fun systemPrompt(compact: Boolean, allowChunking: Boolean = false): String {
-        val chunkCompact = if (allowChunking) "\n- Action Chunking: when 2-3 steps are 100% certain on the same screen (e.g. tap input -> type -> enter), include optional \"next_steps\":[{...},{...}]. NEVER batch sensitive/delete/pay/OTP/password/scroll-then-tap." else ""
-        val chunkFull = if (allowChunking) "\n- Action Chunking (optional): when 2-3 follow-up actions are certain on the current screen (e.g. tap search box -> type query -> enter), you may include \"next_steps\":[{...},{...}] (max 2 extra steps). Abort-on-change runs automatically. NEVER batch sensitive, payment, delete, password/OTP, or scroll-before-tap actions." else ""
+        val chunkCompact = if (allowChunking) "\n- Action Chunking: when 2-5 steps are certain on the current screen (e.g. tap input -> type -> enter, OR tapping multiple visible list buttons like Add Friend / Follow / Like / checkboxes using their distinct \"id\"s), include optional \"next_steps\":[{...},...]. Prefer tapping directly from the list instead of opening each profile unless checking profile details is required. NEVER batch sensitive/delete/pay/OTP/password/scroll-then-tap." else ""
+        val chunkFull = if (allowChunking) "\n- Action Chunking (optional): when 2-5 follow-up actions are certain on the current screen (e.g. tap search box -> type query -> enter, OR clicking multiple visible Add Friend / Follow / Like / checkbox buttons using distinct element \"id\"s), include \"next_steps\":[{...},...] (max 4 extra steps). On list screens, tap action buttons directly without opening each profile unless profile verification (e.g. gender/bio/mutuals) is needed. Abort-on-navigation/popup runs automatically. NEVER batch sensitive, payment, delete, password/OTP, or scroll-before-tap actions." else ""
         return (if (compact) """
 DivePilot Android agent. Reply ONE JSON only (no prose/fence):
 {"observe":"what is visible & if last step worked","thought":"why this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
@@ -731,9 +772,9 @@ Rules:
             put("model", model)
             put("temperature", 0)
             put("max_tokens", when {
-                jpegBase64 == null && tokenSaver -> 280
-                tokenSaver -> 380
-                else -> 512
+                jpegBase64 == null && tokenSaver -> if (allowChunking) 380 else 280
+                tokenSaver -> if (allowChunking) 480 else 380
+                else -> 580
             })
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
@@ -805,7 +846,7 @@ Rules:
                     val verbosePromptTok = TokenTracker.estimateTokens(systemPrompt(false))
                     TokenTracker.recordSaved((verbosePromptTok - TokenTracker.estimateTokens(sys)).coerceAtLeast(0L))
                 }
-                val batch = if (allowChunking) ActionParser.parseBatch(content, maxSteps = 3)
+                val batch = if (allowChunking) ActionParser.parseBatch(content, maxSteps = 5)
                     else listOfNotNull(ActionParser.parse(content))
                 if (batch.isEmpty()) {
                     throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")

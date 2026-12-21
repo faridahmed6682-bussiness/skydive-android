@@ -34,6 +34,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var engine: AgentEngine
     lateinit var trainingStore: TrainingStore
     private lateinit var macroStore: MacroStore
+    private lateinit var skillPackStore: SkillPackStore
 
     private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
@@ -63,6 +64,7 @@ class MainActivity : ComponentActivity() {
         else connectServerFreeLane(manual = false)
         trainingStore = TrainingStore.get(this)
         macroStore = MacroStore.get(this)
+        skillPackStore = SkillPackStore.get(this)
 
         val appCtx = applicationContext
         overlay = retainedOverlay ?: OverlayController(appCtx)
@@ -584,6 +586,41 @@ class MainActivity : ComponentActivity() {
             appendLog("🗑️ সব Macro মোছা হয়েছে")
             refreshAllState()
         },
+        onSyncSkillPack = { rawUrl ->
+            settings.skillPackUrl = rawUrl.trim()
+            if (settings.skillPackUrl.isBlank()) {
+                toast("GitHub repo (owner/repo) বা HTTPS URL দিন")
+            } else {
+                updateState { it.copy(syncingSkills = true) }
+                appendLog("⬇️ রিমোট স্কিল প্যাক সিঙ্ক হচ্ছে…")
+                Thread {
+                    val result = skillPackStore.syncFromRemote(settings.skillPackUrl)
+                    runOnUiThread {
+                        updateState { it.copy(syncingSkills = false) }
+                        appendLog(result)
+                        refreshAllState()
+                    }
+                }.start()
+            }
+        },
+        onAddCustomSkill = { pkgPrefix, ruleText ->
+            val saved = skillPackStore.addCustom(pkgPrefix, ruleText)
+            if (saved == null) {
+                toast("নিরাপদ ৬-১৮০ অক্ষরের নিয়ম লিখুন (পাসওয়ার্ড/OTP নয়)")
+            } else {
+                appendLog("🧩 কাস্টম স্কিল সেভ হয়েছে (${saved.pkgPrefix}): ${saved.rule}")
+                refreshAllState()
+            }
+        },
+        onDeleteSkillRule = { rule ->
+            skillPackStore.remove(rule.id)
+            refreshAllState()
+        },
+        onClearRemoteSkills = {
+            skillPackStore.clearRemote()
+            appendLog("🗑️ রিমোট স্কিল ক্যাশ মোছা হয়েছে")
+            refreshAllState()
+        },
         onRunBenchmark = {
             updateState { it.copy(runningBenchmark = true) }
             Thread {
@@ -649,6 +686,7 @@ class MainActivity : ComponentActivity() {
                 model = settings.model,
                 liveModel = settings.liveModel,
                 githubRepo = settings.githubRepo,
+                skillPackUrl = settings.skillPackUrl,
                 liveActive = liveActive,
                 running = engine.isRunning(),
                 approveEveryTap = settings.approveEveryTap,
@@ -678,6 +716,10 @@ class MainActivity : ComponentActivity() {
                 trainingSummary = trainingStore.summary(),
                 learnedSpots = trainingStore.allSpots(),
                 savedMacros = macroStore.all(),
+                skillRules = skillPackStore.all(),
+                customRulesCount = skillPackStore.counts().first,
+                remoteRulesCount = skillPackStore.counts().second,
+                learnedRulesCount = skillPackStore.counts().third,
                 logs = logBuffer.toList()
             )
         }
