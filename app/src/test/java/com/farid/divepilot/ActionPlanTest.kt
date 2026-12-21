@@ -1230,6 +1230,119 @@ class GeminiKeyResolverTest {
         assertTrue(video.contains("\"mimeType\":\"image/jpeg\""))
         assertTrue(video.contains("\"data\":\"AAAA\""))
     }
+
+    @Test fun macroRecorderSkipsNoChangeCutsDetoursAndPreservesTaint() {
+        val rec = MacroRecorder("ভিডিও সার্চ করো")
+        // Valid first tap on home -> search
+        assertEquals(0, rec.record(
+            AgentAction("tap", 900, 80), "com.example.app", "Search", "btn_search",
+            gatedOrSensitive = false, ok = true, noChange = false,
+            beforeScreenSig = "home|tabs", afterScreenSig = "search|box", afterPkg = "com.example.app"
+        ))
+        // Dead click (NO_CHANGE) must be skipped completely
+        assertEquals(0, rec.record(
+            AgentAction("tap", 100, 100), "com.example.app", "Empty", "",
+            gatedOrSensitive = false, ok = true, noChange = true,
+            beforeScreenSig = "search|box", afterScreenSig = "search|box", afterPkg = "com.example.app"
+        ))
+        // Wrong tap detour: search -> ad -> ad_detail -> back to search
+        rec.record(
+            AgentAction("tap", 500, 400), "com.example.app", "WrongAd", "ad_card",
+            gatedOrSensitive = false, ok = true, noChange = false,
+            beforeScreenSig = "search|box", afterScreenSig = "ad|promo", afterPkg = "com.example.app"
+        )
+        rec.record(
+            AgentAction("tap", 500, 600), "com.example.app", "AdDetails", "ad_more",
+            gatedOrSensitive = false, ok = true, noChange = false,
+            beforeScreenSig = "ad|promo", afterScreenSig = "ad|details", afterPkg = "com.example.app"
+        )
+        val pruned = rec.record(
+            AgentAction("back"), "com.example.app", "", "",
+            gatedOrSensitive = false, ok = true, noChange = false,
+            beforeScreenSig = "ad|details", afterScreenSig = "search|box", afterPkg = "com.example.app"
+        )
+        assertEquals(2, pruned)
+        // Correct tap after returning to search
+        rec.record(
+            AgentAction("tap", 400, 300), "com.example.app", "Result", "item_ok",
+            gatedOrSensitive = false, ok = true, noChange = false,
+            beforeScreenSig = "search|box", afterScreenSig = "player|video", afterPkg = "com.example.app"
+        )
+        val saved = rec.buildIfSafe(1200L)
+        assertNotNull(saved)
+        assertEquals(2, saved!!.steps.size)
+        assertEquals("Search", saved.steps[0].targetLabel)
+        assertEquals("Result", saved.steps[1].targetLabel)
+
+        // Sensitive step with NO_CHANGE still taints the entire macro
+        val tainted = MacroRecorder("নিরাপদ নয়")
+        tainted.record(AgentAction("tap", 100, 100), "com.example.app", "Open", "", false, true)
+        tainted.record(AgentAction("tap", 200, 200), "com.example.app", "Confirm", "", true, true, noChange = true)
+        tainted.record(AgentAction("scroll_down"), "com.example.app", "", "", false, true)
+        assertNull(tainted.buildIfSafe(500L))
+
+        // Transitioning into a sensitive finance app also taints the macro
+        val bankRedirect = MacroRecorder("পেমেন্ট খোলো")
+        bankRedirect.record(
+            AgentAction("tap", 300, 300), "com.example.shop", "Pay", "",
+            gatedOrSensitive = false, ok = true, noChange = false,
+            beforeScreenSig = "checkout", afterScreenSig = "pin", afterPkg = "com.bKash.customerapp"
+        )
+        bankRedirect.record(AgentAction("scroll_down"), "com.example.shop", "", "", false, true)
+        assertNull(bankRedirect.buildIfSafe(400L))
+
+        // Back-pruned trace that temporarily exceeded 15 steps still saves if final clean count <= 15
+        val longWithDetour = MacroRecorder("লম্বা পরিষ্কার কাজ")
+        repeat(14) { i ->
+            longWithDetour.record(
+                AgentAction("tap", 100 + i, 200), "com.example.app", "Step$i", "s$i",
+                gatedOrSensitive = false, ok = true, noChange = false,
+                beforeScreenSig = "scr_$i", afterScreenSig = "scr_${i + 1}", afterPkg = "com.example.app"
+            )
+        }
+        // Add a 2-step detour (total temporarily 16 > 15) then Back to scr_14
+        longWithDetour.record(
+            AgentAction("tap", 500, 500), "com.example.app", "Detour1", "d1",
+            false, true, false, "scr_14", "detour_a", "com.example.app"
+        )
+        longWithDetour.record(
+            AgentAction("tap", 500, 600), "com.example.app", "Detour2", "d2",
+            false, true, false, "detour_a", "detour_b", "com.example.app"
+        )
+        assertEquals(2, longWithDetour.record(
+            AgentAction("back"), "com.example.app", "", "",
+            false, true, false, "detour_b", "scr_14", "com.example.app"
+        ))
+        assertEquals(14, longWithDetour.stepCount())
+        assertNotNull(longWithDetour.buildIfSafe(2000L))
+    }
+
+    @Test fun pendingSpotBufferPrunesDetoursAndIgnoresUnsafeSpots() {
+        val buf = PendingSpotBuffer()
+        buf.recordCandidate(PendingLearnedSpot("com.example.app", "Search", 900, 80, "btn_search", "home|tabs"))
+        // Unsafe / invalid candidates ignored
+        buf.recordCandidate(PendingLearnedSpot("com.farid.divepilot", "Start", 500, 500, "", "main"))
+        buf.recordCandidate(PendingLearnedSpot("com.example.app", "OTP 123456", 500, 500, "", "login"))
+        buf.recordCandidate(PendingLearnedSpot("com.example.app", "OutOfBounds", 1200, 500, "", "home|tabs"))
+        assertEquals(1, buf.size())
+
+        // Wrong detour on search -> ad -> back to search
+        buf.recordCandidate(PendingLearnedSpot("com.example.app", "WrongAd", 500, 400, "ad", "search|box"))
+        buf.recordCandidate(PendingLearnedSpot("com.example.app", "AdDetails", 500, 600, "ad2", "ad|promo"))
+        assertEquals(3, buf.size())
+
+        assertEquals(2, buf.pruneBackTo("search|box", "com.example.app"))
+        assertEquals(1, buf.size())
+        assertEquals("Search", buf.items()[0].label)
+
+        // Different screen with no match leaves buffer untouched
+        assertEquals(0, buf.pruneBackTo("unknown|screen", "com.example.app"))
+        assertEquals(1, buf.size())
+
+        // Clear removes everything (e.g., cancelled/failed task)
+        buf.clear()
+        assertEquals(0, buf.size())
+    }
 }
 
 

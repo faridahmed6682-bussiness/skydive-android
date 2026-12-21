@@ -20,6 +20,77 @@ data class LearnedSpot(
     var failCount: Int = 0
 )
 
+data class PendingLearnedSpot(
+    val pkg: String,
+    val label: String,
+    val x: Int,
+    val y: Int,
+    val resId: String = "",
+    val screenSig: String = ""
+)
+
+/**
+ * Buffers candidate successful UI spots during an active task so failed/NO_CHANGE clicks
+ * and wrong-tap -> Back detours are removed before committing on verified completion.
+ */
+class PendingSpotBuffer {
+    private val candidates = ArrayList<PendingLearnedSpot>()
+
+    fun recordCandidate(spot: PendingLearnedSpot) {
+        if (spot.pkg.isBlank() || spot.pkg == "com.farid.divepilot") return
+        if (!TrainingPrivacy.isSafeLabel(spot.label)) return
+        if (spot.x !in 0..1000 || spot.y !in 0..1000) return
+        candidates.add(spot)
+    }
+
+    /** Removes candidates added on or after a screen signature that Back returned to. */
+    fun pruneBackTo(targetScreenSig: String, pkg: String = "", maxLookback: Int = 5): Int {
+        if (targetScreenSig.isBlank() || candidates.isEmpty()) return 0
+        val start = (candidates.size - maxLookback).coerceAtLeast(0)
+        var matchIdx = -1
+        for (i in candidates.size - 1 downTo start) {
+            val c = candidates[i]
+            val samePkg = pkg.isBlank() || c.pkg.isBlank() || c.pkg == pkg
+            if (samePkg && c.screenSig.isNotBlank() &&
+                c.screenSig.equals(targetScreenSig, ignoreCase = true)
+            ) {
+                matchIdx = i
+                break
+            }
+        }
+        if (matchIdx < 0) return 0
+        val removed = candidates.size - matchIdx
+        while (candidates.size > matchIdx) {
+            candidates.removeAt(candidates.size - 1)
+        }
+        return removed
+    }
+
+    fun items(): List<PendingLearnedSpot> = candidates.toList()
+
+    fun size(): Int = candidates.size
+
+    fun clear() {
+        candidates.clear()
+    }
+
+    fun commitTo(store: TrainingStore): Int {
+        val toSave = candidates.toList()
+        candidates.clear()
+        for (s in toSave) {
+            store.record(
+                pkg = s.pkg,
+                label = s.label,
+                x = s.x,
+                y = s.y,
+                resId = s.resId,
+                screenSig = s.screenSig
+            )
+        }
+        return toSave.size
+    }
+}
+
 /** Privacy filter: never record secrets/private text. Pure + testable. */
 object TrainingPrivacy {
     private val blocked = listOf(

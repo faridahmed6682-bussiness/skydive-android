@@ -242,37 +242,73 @@ object MacroCodec {
 /** Collects safe steps during an active agent run and decides whether the trace is safe to save. */
 class MacroRecorder(private val goal: String) {
     private val steps = ArrayList<MacroStep>()
+    private val stepScreenSigs = ArrayList<String>()
+    private val stepPkgs = ArrayList<String>()
     private var tainted = false
     private val sensitivePackages = listOf("bkash", "nagad", "rocket", "bank", "wallet", "pay")
     private val recordableActions = setOf(
         "tap", "long_press", "type", "enter", "swipe", "scroll_down", "scroll_up", "back", "home"
     )
 
+    /**
+     * Records a step if safe and effective.
+     * Skips NO_CHANGE / failed steps, and auto-cuts `wrong click -> Back` detours when Back
+     * returns to a recent step's exact screen signature.
+     * @return number of detour steps pruned (0 if none).
+     */
     fun record(
         action: AgentAction,
         pkg: String,
         targetLabel: String,
         resId: String,
         gatedOrSensitive: Boolean,
-        ok: Boolean
-    ) {
-        if (tainted || !ok) {
-            if (gatedOrSensitive || action.sensitive) tainted = true
-            return
-        }
+        ok: Boolean,
+        noChange: Boolean = false,
+        beforeScreenSig: String = "",
+        afterScreenSig: String = "",
+        afterPkg: String = ""
+    ): Int {
         if (gatedOrSensitive || action.sensitive || action.action in setOf("takeover", "ask")) {
             tainted = true
-            return
+            return 0
         }
         val lowPkg = pkg.lowercase()
-        if (sensitivePackages.any { it in lowPkg }) {
+        val lowAfterPkg = afterPkg.lowercase()
+        if (sensitivePackages.any { it in lowPkg } ||
+            (lowAfterPkg.isNotBlank() && sensitivePackages.any { it in lowAfterPkg })
+        ) {
             tainted = true
-            return
+            return 0
         }
-        if (action.action !in recordableActions) return
+        if (tainted || !ok || noChange) return 0
+        if (action.action !in recordableActions) return 0
         if (action.action == "type" && !TrainingPrivacy.isSafeLabel(action.text)) {
             tainted = true
-            return
+            return 0
+        }
+        // Auto-cut wrong-path -> Back detours when Back brings us back to a recent exact screen.
+        if (action.action == "back" && afterScreenSig.isNotBlank() && steps.isNotEmpty()) {
+            val start = (steps.size - 5).coerceAtLeast(0)
+            var matchIdx = -1
+            for (i in steps.size - 1 downTo start) {
+                val samePkg = afterPkg.isBlank() || stepPkgs[i].isBlank() || stepPkgs[i] == afterPkg
+                if (samePkg && stepScreenSigs[i].isNotBlank() &&
+                    stepScreenSigs[i].equals(afterScreenSig, ignoreCase = true)
+                ) {
+                    matchIdx = i
+                    break
+                }
+            }
+            if (matchIdx >= 0) {
+                val pruned = steps.size - matchIdx
+                while (steps.size > matchIdx) {
+                    val last = steps.size - 1
+                    steps.removeAt(last)
+                    stepScreenSigs.removeAt(last)
+                    stepPkgs.removeAt(last)
+                }
+                return pruned
+            }
         }
         val safeLabel = if (TrainingPrivacy.isSafeLabel(targetLabel)) targetLabel.trim() else ""
         steps.add(
@@ -288,11 +324,15 @@ class MacroRecorder(private val goal: String) {
                 pkg = pkg
             )
         )
-        if (steps.size > 15) tainted = true
+        stepScreenSigs.add(beforeScreenSig)
+        stepPkgs.add(pkg)
+        return 0
     }
 
+    fun stepCount(): Int = steps.size
+
     fun buildIfSafe(durationMs: Long): SavedMacro? {
-        if (tainted || steps.size < 2) return null
+        if (tainted || steps.size < 2 || steps.size > 15) return null
         val norm = MacroMatcher.normalizeGoal(goal)
         if (norm.length < 4) return null
         return SavedMacro(

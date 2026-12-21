@@ -227,6 +227,7 @@ class AgentEngine(
             notifyStep(resumeStep, 0, goal, plan.activeSubgoal?.take(28) ?: "ভাবছি…")
             val loopGuard = ActionLoopGuard()
             val blacklist = FailedActionBlacklist()
+            val pendingSpots = PendingSpotBuffer()
             var forceScreenshot = false
             var forcePlannerNext = false
             var lastNoChange = false
@@ -579,6 +580,10 @@ class AgentEngine(
                             }
                         }
                         outcome = "done"
+                        val learnedCount = pendingSpots.commitTo(trainingStore)
+                        if (learnedCount > 0) {
+                            log("🧠 Verifier নিশ্চিত করেছে — $learnedCount টি পরিষ্কার UI ধাপ ট্রেনিং ডাটায় সেভ হলো")
+                        }
                         macroRecorder?.buildIfSafe(System.currentTimeMillis() - runStartMs)?.let { saved ->
                             macroStore.saveOrUpdate(saved)
                             log("⚡ Macro সেভ হয়েছে (${saved.steps.size} ধাপ) — পরেরবার LLM ছাড়াই চলবে!")
@@ -702,6 +707,7 @@ class AgentEngine(
                     execAction.action == "type" -> 900L
                     else -> 1400L
                 }
+                var tapFinalChanged = false
                 if (ok && execAction.action in setOf("tap", "long_press")) {
                     var finalChanged = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs)
                     if (!finalChanged && beforeSnap.isNotBlank()) {
@@ -726,39 +732,7 @@ class AgentEngine(
                             log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
                         }
                     }
-                    // Passive auto-learn: record successful non-sensitive UI spots and prune repeated misses.
-                    if (!execAction.sensitive && execAction.x in 0..1000 && execAction.y in 0..1000 &&
-                        !a11y.focusedIsPassword()
-                    ) {
-                        val matched = screenElems.firstOrNull {
-                            action.targetId.isNotBlank() &&
-                                (it.id.equals(action.targetId, ignoreCase = true) ||
-                                    it.id.removePrefix("e") == action.targetId.removePrefix("e"))
-                        } ?: screenElems.minByOrNull { el ->
-                            val dx = el.cx - action.x
-                            val dy = el.cy - action.y
-                            dx * dx + dy * dy
-                        }?.takeIf { el ->
-                            val dx = el.cx - action.x
-                            val dy = el.cy - action.y
-                            dx * dx + dy * dy <= 60 * 60
-                        }
-                        if (matched == null || !matched.state.contains("password", ignoreCase = true)) {
-                            val nodeLabel = a11y.nodeTextAt(execAction.x * w / 1000, execAction.y * h / 1000)
-                            val learnedLabel = matched?.label?.takeIf { it.isNotBlank() } ?: nodeLabel
-                            if (learnedLabel.isNotBlank()) {
-                                trainingStore.recordOutcome(
-                                    pkg = PilotAccessibilityService.currentPackage,
-                                    label = learnedLabel,
-                                    resId = matched?.resId.orEmpty(),
-                                    screenSig = screenSig,
-                                    x = execAction.x,
-                                    y = execAction.y,
-                                    succeeded = finalChanged
-                                )
-                            }
-                        }
-                    }
+                    tapFinalChanged = finalChanged
                 } else if (ok && execAction.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
                     waitForScreenSettle(a11y, beforeSnap, settleBudgetMs)
                 } else if (ok && execAction.action == "type") {
@@ -767,6 +741,7 @@ class AgentEngine(
                 // Mobile-Agent-E style zero-LLM self-reflection on before vs after screen delta.
                 val afterPkg = PilotAccessibilityService.currentPackage
                 val afterElems = a11y.screenElements()
+                val afterScreenSig = TrainingContext.signature(afterElems)
                 val reflection = ActionReflector.reflect(execAction, beforePkg, afterPkg, screenElems, afterElems, ok)
                 lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
                 loopGuard.onStepResult(lastNoChange)
@@ -776,16 +751,67 @@ class AgentEngine(
                     plan = plan.advance()
                 }
                 val matchedEl = combinedElems.firstOrNull {
-                    action.targetId.isNotBlank() && it.id.equals(action.targetId, ignoreCase = true)
+                    action.targetId.isNotBlank() &&
+                        (it.id.equals(action.targetId, ignoreCase = true) ||
+                            it.id.removePrefix("e") == action.targetId.removePrefix("e"))
+                } ?: screenElems.minByOrNull { el ->
+                    val dx = el.cx - action.x
+                    val dy = el.cy - action.y
+                    dx * dx + dy * dy
+                }?.takeIf { el ->
+                    val dx = el.cx - action.x
+                    val dy = el.cy - action.y
+                    dx * dx + dy * dy <= 60 * 60
                 }
-                macroRecorder?.record(
+                val resolvedLabel = matchedEl?.label?.ifBlank { targetText } ?: targetText
+                val stepGatedOrSensitive = needsGate || execAction.sensitive || a11y.focusedIsPassword() ||
+                    (matchedEl?.state?.contains("password", ignoreCase = true) == true)
+                // Passive auto-learn: buffer successful taps until Verifier confirms done; prune broken spots immediately.
+                if (execAction.action in setOf("tap", "long_press") && !stepGatedOrSensitive &&
+                    execAction.x in 0..1000 && execAction.y in 0..1000 && resolvedLabel.isNotBlank()
+                ) {
+                    val spotSucceeded = ok && tapFinalChanged && !lastNoChange
+                    if (spotSucceeded) {
+                        pendingSpots.recordCandidate(
+                            PendingLearnedSpot(
+                                pkg = beforePkg,
+                                label = resolvedLabel,
+                                x = execAction.x,
+                                y = execAction.y,
+                                resId = matchedEl?.resId.orEmpty(),
+                                screenSig = screenSig
+                            )
+                        )
+                    } else {
+                        trainingStore.recordOutcome(
+                            pkg = beforePkg,
+                            label = resolvedLabel,
+                            resId = matchedEl?.resId.orEmpty(),
+                            screenSig = screenSig,
+                            x = execAction.x,
+                            y = execAction.y,
+                            succeeded = false
+                        )
+                    }
+                }
+                val prunedSteps = macroRecorder?.record(
                     action = execAction,
                     pkg = beforePkg,
-                    targetLabel = matchedEl?.label?.ifBlank { targetText } ?: targetText,
+                    targetLabel = resolvedLabel,
                     resId = matchedEl?.resId.orEmpty(),
-                    gatedOrSensitive = needsGate || a11y.focusedIsPassword(),
-                    ok = ok
-                )
+                    gatedOrSensitive = stepGatedOrSensitive,
+                    ok = ok,
+                    noChange = lastNoChange,
+                    beforeScreenSig = screenSig,
+                    afterScreenSig = afterScreenSig,
+                    afterPkg = afterPkg
+                ) ?: 0
+                val prunedSpots = if (execAction.action == "back" && ok && !lastNoChange && afterScreenSig.isNotBlank()) {
+                    pendingSpots.pruneBackTo(afterScreenSig, afterPkg)
+                } else 0
+                if (prunedSteps > 0 || prunedSpots > 0) {
+                    log("🧹 ভুল পথ (${maxOf(prunedSteps, prunedSpots)} ধাপ) ট্রেনিং ও ম্যাক্রো থেকে বাদ দেওয়া হলো")
+                }
                 history.add("${execAction.action} ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
                 history.add(reflection.note)
                 if (reflection.verdict == ReflectionVerdict.APP_SWITCHED) {
@@ -868,6 +894,7 @@ class AgentEngine(
                         currentStep = step
                         TokenTracker.recordZeroLlmHit(900L)
                         log("⚡ Batch (${bIdx + 2}/$totalInBatch): ${describe(regroundedNext)} [0 extra LLM]")
+                        val bBeforeScreenSig = TrainingContext.signature(prevElemsForBatch)
                         val snapBefore = a11y.screenSnapshot()
                         val bRes = execute(regroundedNext, a11y, w, h)
                         val bWaitMs = when (regroundedNext.action) {
@@ -875,19 +902,81 @@ class AgentEngine(
                             "type" -> 700L
                             else -> 1200L
                         }
-                        if (bRes.ok) waitForScreenSettle(a11y, snapBefore, bWaitMs)
+                        val bChanged = if (bRes.ok) waitForScreenSettle(a11y, snapBefore, bWaitMs) else false
                         val bAfterPkg = PilotAccessibilityService.currentPackage
                         val bAfterElems = a11y.screenElements()
+                        val bAfterScreenSig = TrainingContext.signature(bAfterElems)
                         val bReflect = ActionReflector.reflect(
                             regroundedNext, prevPkgForBatch, bAfterPkg, prevElemsForBatch, bAfterElems, bRes.ok
                         )
+                        val bNoChange = bReflect.verdict == ReflectionVerdict.NO_CHANGE
+                        val bMatchedEl = prevElemsForBatch.firstOrNull {
+                            regroundedNext.targetId.isNotBlank() &&
+                                (it.id.equals(regroundedNext.targetId, ignoreCase = true) ||
+                                    it.id.removePrefix("e") == regroundedNext.targetId.removePrefix("e"))
+                        } ?: prevElemsForBatch.minByOrNull { el ->
+                            val dx = el.cx - regroundedNext.x
+                            val dy = el.cy - regroundedNext.y
+                            dx * dx + dy * dy
+                        }?.takeIf { el ->
+                            val dx = el.cx - regroundedNext.x
+                            val dy = el.cy - regroundedNext.y
+                            dx * dx + dy * dy <= 60 * 60
+                        }
+                        val bLabel = bMatchedEl?.label?.ifBlank { nextTargetText } ?: nextTargetText
+                        val bSensitive = nextNeedsGate || regroundedNext.sensitive || a11y.focusedIsPassword() ||
+                            (bMatchedEl?.state?.contains("password", ignoreCase = true) == true)
+                        if (regroundedNext.action in setOf("tap", "long_press") && !bSensitive &&
+                            regroundedNext.x in 0..1000 && regroundedNext.y in 0..1000 && bLabel.isNotBlank()
+                        ) {
+                            if (bRes.ok && bChanged && !bNoChange) {
+                                pendingSpots.recordCandidate(
+                                    PendingLearnedSpot(
+                                        pkg = prevPkgForBatch,
+                                        label = bLabel,
+                                        x = regroundedNext.x,
+                                        y = regroundedNext.y,
+                                        resId = bMatchedEl?.resId.orEmpty(),
+                                        screenSig = bBeforeScreenSig
+                                    )
+                                )
+                            } else {
+                                trainingStore.recordOutcome(
+                                    pkg = prevPkgForBatch,
+                                    label = bLabel,
+                                    resId = bMatchedEl?.resId.orEmpty(),
+                                    screenSig = bBeforeScreenSig,
+                                    x = regroundedNext.x,
+                                    y = regroundedNext.y,
+                                    succeeded = false
+                                )
+                            }
+                        }
+                        val bPrunedSteps = macroRecorder?.record(
+                            action = regroundedNext,
+                            pkg = prevPkgForBatch,
+                            targetLabel = bLabel,
+                            resId = bMatchedEl?.resId.orEmpty(),
+                            gatedOrSensitive = bSensitive,
+                            ok = bRes.ok,
+                            noChange = bNoChange,
+                            beforeScreenSig = bBeforeScreenSig,
+                            afterScreenSig = bAfterScreenSig,
+                            afterPkg = bAfterPkg
+                        ) ?: 0
+                        val bPrunedSpots = if (regroundedNext.action == "back" && bRes.ok && !bNoChange && bAfterScreenSig.isNotBlank()) {
+                            pendingSpots.pruneBackTo(bAfterScreenSig, bAfterPkg)
+                        } else 0
+                        if (bPrunedSteps > 0 || bPrunedSpots > 0) {
+                            log("🧹 ভুল পথ (${maxOf(bPrunedSteps, bPrunedSpots)} ধাপ) ট্রেনিং ও ম্যাক্রো থেকে বাদ দেওয়া হলো")
+                        }
                         history.add("${regroundedNext.action} ${regroundedNext.reason} [batch] -> ${if (bRes.ok) "ok" else "failed"}")
                         history.add(bReflect.note)
-                        lastNoChange = bReflect.verdict == ReflectionVerdict.NO_CHANGE
+                        lastNoChange = bNoChange
                         loopGuard.onStepResult(lastNoChange)
                         if (bReflect.verdict == ReflectionVerdict.NO_CHANGE) {
                             consecutiveNoChange++
-                            blacklist.recordFailure(TrainingContext.signature(prevElemsForBatch), regroundedNext, nextTargetText)
+                            blacklist.recordFailure(bBeforeScreenSig, regroundedNext, bLabel)
                         } else {
                             consecutiveNoChange = 0
                         }
