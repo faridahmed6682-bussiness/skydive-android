@@ -1707,10 +1707,15 @@ class AccuracyUpgradesTest {
         assertEquals(3, likeEn!!.targetCount)
         assertEquals(CounterActionKind.LIKE, likeEn.kind)
 
-        val wordBn = TaskGoalCounterParser.parse("তিন জনকে ফ্রেন্ড রিকোয়েস্ট পাঠাও")
+        val wordBn = TaskGoalCounterParser.parse("তিনজনকে ফ্রেন্ড রিকোয়েস্ট পাঠাও")
         assertNotNull(wordBn)
         assertEquals(3, wordBn!!.targetCount)
         assertEquals(CounterActionKind.ADD_FRIEND, wordBn.kind)
+
+        val possessiveBn = TaskGoalCounterParser.parse("৫ জনের পোস্টে লাইক দাও")
+        assertNotNull(possessiveBn)
+        assertEquals(5, possessiveBn!!.targetCount)
+        assertEquals(CounterActionKind.LIKE, possessiveBn.kind)
 
         // Must ignore non-repetition numbers (alarms, timers, money, single opens)
         assertNull(TaskGoalCounterParser.parse("set alarm 7:30 am"))
@@ -1724,8 +1729,9 @@ class AccuracyUpgradesTest {
         assertTrue(counter.isTracking)
         assertFalse(counter.isComplete)
 
-        // Search or scroll must NOT increment counter
+        // Search, scroll, or opening a profile ("Alice") must NOT prematurely increment counter
         assertFalse(counter.recordAttempt(AgentAction("tap", 900, 80, reason = "Search"), true, false, "Search", screenSig = "s1"))
+        assertFalse(counter.recordAttempt(AgentAction("tap", 400, 300, reason = "Open Alice profile to follow"), true, false, "Alice", screenSig = "s1"))
         assertFalse(counter.recordAttempt(AgentAction("scroll_down"), true, false, "", screenSig = "s1"))
 
         // Successful Follow taps increment cleanly (and duplicate on same card/sig doesn't double-count)

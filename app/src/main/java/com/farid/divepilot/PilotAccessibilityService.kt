@@ -185,10 +185,10 @@ class PilotAccessibilityService : AccessibilityService() {
         if (screenH <= 0) return false to 1000
         try {
             windows?.forEach { win ->
-                if (win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                if (win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && win.root != null) {
                     val b = android.graphics.Rect()
                     win.getBoundsInScreen(b)
-                    if (b.height() > screenH / 8 && b.top < screenH) {
+                    if (!b.isEmpty && b.height() > screenH / 6 && b.top in 0 until screenH) {
                         val topNorm = (b.top * 1000 / screenH).coerceIn(0, 1000)
                         return true to topNorm
                     }
@@ -425,8 +425,12 @@ class PilotAccessibilityService : AccessibilityService() {
             Thread.sleep(90)
             val afterNode = resolveTargetEditableNode(px, py)
             val after = readNonSensitiveInputText(afterNode)
-            if (InputAndKeyboardPolicy.verifyTypedTextMatches(text, before, after) || after.isEmpty()) {
-                // Note: in some custom/WebView boxes `after` stays unreadable via a11y even when IME committed.
+            val verified = if (afterNode == null || (after.isEmpty() && !afterNode.isEditable)) {
+                true // Opaque/non-editable custom view (e.g. WebView/Canvas) doesn't expose text back
+            } else {
+                InputAndKeyboardPolicy.verifyTypedTextMatches(text, before, after)
+            }
+            if (verified) {
                 return TypeAttemptResult(true, before, after, cleared || true, "ime_clear_commit")
             }
         }

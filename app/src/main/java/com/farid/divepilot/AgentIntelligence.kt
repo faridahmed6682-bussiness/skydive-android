@@ -778,15 +778,15 @@ data class CounterSpec(
  */
 object TaskGoalCounterParser {
     private val wordNumbers = mapOf(
-        "দুই" to 2, "দুইটা" to 2, "দুটি" to 2, "দুজন" to 2, "দুইজন" to 2, "two" to 2,
-        "তিন" to 3, "তিনটা" to 3, "তিনটি" to 3, "তিনজন" to 3, "three" to 3,
-        "চার" to 4, "চারটা" to 4, "চারটি" to 4, "চারজন" to 4, "four" to 4,
-        "পাঁচ" to 5, "পাঁচটা" to 5, "পাঁচটি" to 5, "পাঁচজন" to 5, "five" to 5,
-        "ছয়" to 6, "ছয়" to 6, "ছয়টা" to 6, "ছয়টি" to 6, "ছয়জন" to 6, "six" to 6,
-        "সাত" to 7, "সাতটা" to 7, "সাতটি" to 7, "সাতজন" to 7, "seven" to 7,
-        "আট" to 8, "আটটা" to 8, "আটটি" to 8, "আটজন" to 8, "eight" to 8,
-        "নয়" to 9, "নয়" to 9, "নয়টা" to 9, "নয়টি" to 9, "নয়জন" to 9, "nine" to 9,
-        "দশ" to 10, "দশটা" to 10, "দশটি" to 10, "দশজন" to 10, "ten" to 10,
+        "দুই" to 2, "দুইটা" to 2, "দুটি" to 2, "দুজন" to 2, "দুইজন" to 2, "দুজনকে" to 2, "দুইজনকে" to 2, "two" to 2,
+        "তিন" to 3, "তিনটা" to 3, "তিনটি" to 3, "তিনজন" to 3, "তিনজনকে" to 3, "three" to 3,
+        "চার" to 4, "চারটা" to 4, "চারটি" to 4, "চারজন" to 4, "চারজনকে" to 4, "four" to 4,
+        "পাঁচ" to 5, "পাঁচটা" to 5, "পাঁচটি" to 5, "পাঁচজন" to 5, "পাঁচজনকে" to 5, "five" to 5,
+        "ছয়" to 6, "ছয়" to 6, "ছয়টা" to 6, "ছয়টি" to 6, "ছয়জন" to 6, "ছয়জন" to 6, "ছয়জনকে" to 6, "ছয়জনকে" to 6, "six" to 6,
+        "সাত" to 7, "সাতটা" to 7, "সাতটি" to 7, "সাতজন" to 7, "সাতজনকে" to 7, "seven" to 7,
+        "আট" to 8, "আটটা" to 8, "আটটি" to 8, "আটজন" to 8, "আটজনকে" to 8, "eight" to 8,
+        "নয়" to 9, "নয়" to 9, "নয়টা" to 9, "নয়টি" to 9, "নয়জন" to 9, "নয়জন" to 9, "নয়জনকে" to 9, "নয়জনকে" to 9, "nine" to 9,
+        "দশ" to 10, "দশটা" to 10, "দশটি" to 10, "দশজন" to 10, "দশজনকে" to 10, "ten" to 10,
         "বারো" to 12, "twelve" to 12,
         "পনেরো" to 15, "পনের" to 15, "fifteen" to 15,
         "বিশ" to 20, "twenty" to 20
@@ -798,7 +798,7 @@ object TaskGoalCounterParser {
     )
 
     private val unitPattern =
-        """(?:জনকে|জন|টা|টি|খানা|বার|people|persons?|users?|friends?|profiles?|accounts?|posts?|videos?|reels?|items?|messages?|msgs?|comments?|likes?|follows?|pages?|chats?)"""
+        """(?:জনকে|জনের|জন|টা|টি|খানা|বার|people|persons?|users?|friends?|profiles?|accounts?|posts?|videos?|reels?|items?|messages?|msgs?|comments?|likes?|follows?|pages?|chats?)"""
 
     private val numThenUnitRe = Regex(
         """(?<![:\d])(\d{1,3})\s*-?\s*($unitPattern)(?![a-z0-9\u0980-\u09FF])""",
@@ -919,34 +919,39 @@ class TaskProgressCounter(val spec: CounterSpec?) {
         }
         val label = targetLabel.trim().lowercase()
         val reason = action.reason.trim().lowercase()
-        val combined = "$label $reason ${targetContext.lowercase()}"
+        // Use label directly when present; only fall back to reason for unlabeled icon buttons
+        // so tapping "Alice" with reason "open profile to follow" doesn't pre-count before tapping Follow.
+        val signal = if (label.isNotBlank()) label else reason
 
         val navIgnore = setOf(
             "search", "সার্চ", "people", "users", "accounts", "posts", "videos",
             "home", "back", "close", "skip", "not now", "cancel", "allow", "dismiss", "menu"
         )
         if (label in navIgnore && s.kind != CounterActionKind.GENERIC) return false
+        if (label.isBlank() && ("profile" in reason || "প্রোফাইল" in reason || "open" in reason || "খুল" in reason)) {
+            return false
+        }
 
         return when (s.kind) {
             CounterActionKind.FOLLOW ->
-                ("follow" in combined && "following" !in label && "unfollow" !in label) ||
-                    ("ফলো" in combined && "ফলোয়িং" !in label)
+                ("follow" in signal && "following" !in signal && "unfollow" !in signal) ||
+                    ("ফলো" in signal && "ফলোয়িং" !in signal)
             CounterActionKind.ADD_FRIEND ->
-                ("add friend" in combined || "ফ্রেন্ড" in combined || "রিকোয়েস্ট" in combined || label == "add") &&
-                    "requested" !in label && "cancel" !in label
+                ("add friend" in signal || "ফ্রেন্ড" in signal || "রিকোয়েস্ট" in signal || signal == "add") &&
+                    "requested" !in signal && "cancel" !in signal
             CounterActionKind.LIKE ->
-                ("like" in combined || "love" in combined || "react" in combined || "লাইক" in combined || "পছন্দ" in combined) &&
-                    "unlike" !in label && "liked" !in label
+                ("like" in signal || "love" in signal || "react" in signal || "লাইক" in signal || "পছন্দ" in signal) &&
+                    "unlike" !in signal && "liked" !in signal
             CounterActionKind.SEND_MESSAGE ->
-                "send" in combined || "reply" in combined || "পাঠান" in combined || "সেন্ড" in combined
+                "send" in signal || "reply" in signal || "পাঠান" in signal || "সেন্ড" in signal
             CounterActionKind.COMMENT ->
-                "post" in combined || "comment" in combined || "reply" in combined || "পাঠান" in combined || "কমেন্ট" in combined
+                "post" in signal || "comment" in signal || "reply" in signal || "পাঠান" in signal || "কমেন্ট" in signal
             CounterActionKind.SUBSCRIBE ->
-                ("subscribe" in combined || "সাবস্ক্রাইব" in combined) && "subscribed" !in label
+                ("subscribe" in signal || "সাবস্ক্রাইব" in signal) && "subscribed" !in signal
             CounterActionKind.DELETE ->
-                "delete" in combined || "remove" in combined || "মুছ" in combined || "ডিলিট" in combined
+                "delete" in signal || "remove" in signal || "মুছ" in signal || "ডিলিট" in signal
             CounterActionKind.GENERIC ->
-                label !in navIgnore && label.isNotBlank()
+                label !in navIgnore && (label.isNotBlank() || targetContext.isNotBlank())
         }
     }
 
