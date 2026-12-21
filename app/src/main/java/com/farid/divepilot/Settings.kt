@@ -194,6 +194,10 @@ object TierLaneSelector {
         return isGeminiDirect && "gemma-4" in m
     }
 
+    /** True for ultra-fast Groq Cloud LPU lanes (~0.3–0.8s on compact Accessibility Tree prompts). */
+    fun isFastGroqLane(baseUrl: String): Boolean =
+        baseUrl.contains("api.groq.com", ignoreCase = true)
+
     fun selectWorkerLanes(
         allLanes: List<ModelLane>,
         preferredModel: String = "",
@@ -213,11 +217,15 @@ object TierLaneSelector {
                 .thenBy { if (it.priority >= 200) 1 else 0 }
                 .thenBy {
                     val lowTpm = isLowTpmModel(it.model, it.baseUrl)
-                    when {
-                        heavyPayload && lowTpm -> 1
-                        !heavyPayload && lowTpm -> 0
-                        heavyPayload && !lowTpm -> 0
-                        else -> 1
+                    val fastGroq = isFastGroqLane(it.baseUrl)
+                    if (heavyPayload) {
+                        if (lowTpm) 1 else 0
+                    } else {
+                        when {
+                            fastGroq -> 0
+                            lowTpm -> 1
+                            else -> 2
+                        }
                     }
                 }
                 .thenBy { workerSpeedRank(it.model) }

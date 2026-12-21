@@ -1795,20 +1795,31 @@ class AccuracyUpgradesTest {
 class FreeTierRoutingAndServicesTest {
     @Test fun payloadAwareWorkerRoutingSeparatesGemmaAndFlashLite() {
         val gemBase = "https://generativelanguage.googleapis.com/v1beta/openai"
+        val groqBase = "https://api.groq.com/openai/v1"
         val flashLite = ModelLane("Gemini 3.5 Lite", gemBase, "gemini-3.5-flash-lite", "k1", vision = true, priority = 5)
         val gemma26b = ModelLane("Gemma 4 26B", gemBase, "gemma-4-26b-a4b-it", "k1", vision = true, priority = 5)
-        val all = listOf(flashLite, gemma26b)
+        val groqScout = ModelLane("Groq Scout", groqBase, "meta-llama/llama-4-scout-17b-16e-instruct", "g1", vision = true, priority = 15)
+        val groqQwen = ModelLane("Groq Qwen", groqBase, "qwen/qwen3.8-27b", "g1", vision = true, priority = 15)
+        val allNoGroq = listOf(flashLite, gemma26b)
+        val allWithGroq = listOf(flashLite, gemma26b, groqQwen, groqScout)
 
-        // Compact text-only step -> prefer 14.4K RPD Gemma 4 26B
-        val compactOrder = TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 800)
+        // Compact text-only step with Groq -> Groq Scout -> Groq Qwen -> Gemma 4 26B -> Flash-Lite
+        val groqCompact = TierLaneSelector.selectWorkerLanes(allWithGroq, requireVision = false, hasImage = false, estimatedChars = 800)
+        assertEquals(
+            listOf("meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3.8-27b", "gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"),
+            groqCompact.map { it.model }
+        )
+
+        // Compact text-only step without Groq -> prefer 14.4K RPD Gemma 4 26B
+        val compactOrder = TierLaneSelector.selectWorkerLanes(allNoGroq, requireVision = false, hasImage = false, estimatedChars = 800)
         assertEquals("gemma-4-26b-a4b-it", compactOrder.first().model)
 
-        // Screenshot step -> prefer 250K TPM Flash-Lite
-        val imageOrder = TierLaneSelector.selectWorkerLanes(all, requireVision = true, hasImage = true, estimatedChars = 800)
+        // Screenshot step -> prefer 250K TPM Flash-Lite even when Groq is available
+        val imageOrder = TierLaneSelector.selectWorkerLanes(allWithGroq, requireVision = true, hasImage = true, estimatedChars = 800)
         assertEquals("gemini-3.5-flash-lite", imageOrder.first().model)
 
         // Heavy text context (>10K chars) -> prefer 250K TPM Flash-Lite
-        val heavyTextOrder = TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 14_000)
+        val heavyTextOrder = TierLaneSelector.selectWorkerLanes(allWithGroq, requireVision = false, hasImage = false, estimatedChars = 14_000)
         assertEquals("gemini-3.5-flash-lite", heavyTextOrder.first().model)
     }
 
