@@ -993,7 +993,46 @@ class SkillPackStore(context: Context) {
         )
     }
 
+    /**
+     * Resolves a safe Tier-0 deeplink shortcut for direct ACTION_VIEW execution
+     * (bypasses 2-4 UI clicks on supported apps). Never allows unsafe URI schemes.
+     */
+    @Synchronized fun tryMatchDeeplink(pkg: String, goal: String): Pair<SkillRule, String>? {
+        val lowPkg = pkg.trim().lowercase()
+        if (lowPkg.isBlank() || goal.isBlank()) return null
+        val goalTokens = SkillRetriever.expandGoalTokens(goal)
+        if (goalTokens.isEmpty()) return null
+        var best: Pair<SkillRule, Float>? = null
+        for ((prefix, list) in tier0Buckets) {
+            if (prefix == "*" || !lowPkg.startsWith(prefix, ignoreCase = true)) continue
+            for (r in list) {
+                if (!r.enabled || r.isQuarantined || r.deeplink.isBlank()) continue
+                if (!SkillPackCodec.isSafeDeeplink(r.deeplink)) continue
+                if (!SkydiveActionCache.isSafeToCache(goal, r.selectorLabel, r.selectorResId, sensitive = false)) continue
+                val matched = r.intentTags.count { it !in SkillRetriever.noiseTags && it in goalTokens }
+                if (matched == 0) continue
+                val score = matched * 4f + r.successCount.coerceAtMost(4) * 0.5f - r.failCount * 3f
+                if (best == null || score > best.second) best = r to score
+            }
+        }
+        val winner = best ?: return null
+        if (winner.second < 4f) return null
+        val rule = winner.first
+        val query = extractSearchQuery(goal)
+        val hasQueryParamTarget = rule.deeplink.contains("results") && "search_query=" !in rule.deeplink
+        val uri = if (query.isNotBlank() && hasQueryParamTarget) {
+            val enc = java.net.URLEncoder.encode(query, "UTF-8")
+            val sep = if ('?' in rule.deeplink) "&" else "?"
+            "${rule.deeplink}${sep}search_query=$enc"
+        } else {
+            rule.deeplink
+        }
+        return if (SkillPackCodec.isSafeDeeplink(uri)) rule to uri else null
+    }
+
     /** Runtime health loop: auto-promotes working skills and quarantines broken ones (failCount >= 2). */
+    @Volatile private var healthDirty = false
+
     @Synchronized fun recordSkillOutcome(skillId: String, succeeded: Boolean) {
         val existing = rules[skillId] ?: return
         val updated = if (succeeded) {
@@ -1009,9 +1048,17 @@ class SkillPackStore(context: Context) {
             )
         }
         rules[skillId] = updated
+        healthDirty = true
         if (!succeeded && updated.isQuarantined) {
             rebuildIndex()
         }
+    }
+
+    /** Flushes pending skill promotion/quarantine counts once per task (zero per-tap disk I/O). */
+    @Synchronized fun flushHealthIfDirty() {
+        if (!healthDirty) return
+        persist()
+        healthDirty = false
     }
 
     @Synchronized fun all(): List<SkillRule> =
@@ -1409,6 +1456,71 @@ class SkillPackStore(context: Context) {
         const val MAX_LOAD_RULES = 36_000
         const val MAX_PACK_FILES = 24
         const val FAILED_RETRY_COOLDOWN_MS = 10 * 60_000L
+
+        private val appLeadRe = Regex(
+            """(?i)^\s*(?:please\s+)?(?:youtube|yt|facebook|fb|instagram|ig|tiktok|whatsapp|google|maps|chrome|daraz|spotify|reddit|twitter|telegram)\s*(?:এ|তে|-এ|-তে|on|in)?\s+"""
+        )
+        private val searchLeadRe = Regex(
+            """(?i)^\s*(?:please\s+)?(?:search(?:\s+for)?|find|সার্চ\s+করো|সার্চ|খোঁজো|খুজো)\s+"""
+        )
+        private val searchTrailRe = Regex(
+            """(?i)\s*(?:লিখে\s*সার্চ\s*করো|সার্চ\s*করো|সার্চ\s*কর|খোঁজো|খুজো|দেখাও|search\s*করো|search)\s*$"""
+        )
+
+        private val compoundClauseRe = Regex(
+            """(?i)\b(and\s+play|and\s+open|then\s+|first\s+video|second\s+video|subscribe|download|like\s+it|comment)\b|তারপর|এরপর|প্রথম\s+ভিডিও|করে\s+প্লে|করে\s+চালা|করে\s+লাইক|সাবস্ক্রাইব"""
+        )
+
+        /** Extracts clean search query text when a user command requests a single search phrase. */
+        fun extractSearchQuery(goal: String): String {
+            val low = goal.lowercase()
+            if (listOf("search", "find", "সার্চ", "খোঁজো", "খুজো").none { it in low }) return ""
+            if (compoundClauseRe.containsMatchIn(low)) return ""
+            val cleaned = goal.trim()
+                .replace(appLeadRe, "")
+                .replace(searchLeadRe, "")
+                .replace(searchTrailRe, "")
+                .trim(' ', '"', '\'', '।', '.', ',', '-')
+            if (cleaned.length < 2 || cleaned.length > 64) return ""
+            if (cleaned.lowercase() == low.trim()) return ""
+            return cleaned
+        }
+
+        /**
+         * Builds a composite 0-LLM search sequence (tap search -> type query -> enter)
+         * when a Tier-0 search rule matches a live element and the user gave a clear query.
+         * Leaves x/y/targetId empty on the type step when the tapped target is a button icon
+         * so typing targets the newly opened focused EditText instead of the old icon corner.
+         */
+        fun buildCompositeSearchBatch(
+            rule: SkillRule,
+            tapAction: AgentAction,
+            goal: String
+        ): List<AgentAction> {
+            val isSearchRule = rule.selectorLabel.contains("search", ignoreCase = true) ||
+                rule.selectorResId.contains("search", ignoreCase = true)
+            if (!isSearchRule) return listOf(tapAction)
+            val query = extractSearchQuery(goal)
+            if (query.isBlank() || !SkydiveActionCache.isSafeToCache(query, rule.selectorLabel, rule.selectorResId, false)) {
+                return listOf(tapAction)
+            }
+            val keepCoords = rule.selectorKind == "input"
+            val typeStep = AgentAction(
+                action = "type",
+                x = if (keepCoords) tapAction.x else -1,
+                y = if (keepCoords) tapAction.y else -1,
+                targetId = if (keepCoords) tapAction.targetId else "",
+                text = query,
+                reason = "⚡ SkillExec টাইপ: ${query.take(24)}",
+                confidence = 0.92
+            )
+            val enterStep = AgentAction(
+                action = "enter",
+                reason = "⚡ SkillExec সার্চ সাবমিট",
+                confidence = 0.92
+            )
+            return listOf(tapAction, typeStep, enterStep)
+        }
 
         @Volatile private var instance: SkillPackStore? = null
         fun get(context: Context): SkillPackStore =

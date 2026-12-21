@@ -292,11 +292,13 @@ class PilotAccessibilityService : AccessibilityService() {
     fun dismissKeyboard(): Boolean {
         val (visible, _) = keyboardBoundsNorm()
         if (!visible) return false
+        val seq1 = currentUiSeq()
         DivePilotImeService.instance?.hideKeyboard()
-        Thread.sleep(140)
+        awaitUiEvent(seq1, 140L)
         if (!keyboardBoundsNorm().first) return true
+        val seq2 = currentUiSeq()
         val backed = back()
-        if (backed) Thread.sleep(220)
+        if (backed) awaitUiEvent(seq2, 220L)
         return backed || !keyboardBoundsNorm().first
     }
 
@@ -513,17 +515,20 @@ class PilotAccessibilityService : AccessibilityService() {
 
         // Step 2: Prefer DivePilot IME if active (clears its buffer + selection, then commits Unicode text)
         val ime = DivePilotImeService.instance
-        if (preferIme && ime != null && ime.clearAndCommitAgentText(text)) {
-            Thread.sleep(90)
-            val afterNode = resolveTargetEditableNode(px, py)
-            val after = readNonSensitiveInputText(afterNode)
-            val verified = if (afterNode == null || (after.isEmpty() && !afterNode.isEditable)) {
-                true // Opaque/non-editable custom view (e.g. WebView/Canvas) doesn't expose text back
-            } else {
-                InputAndKeyboardPolicy.verifyTypedTextMatches(text, before, after)
-            }
-            if (verified) {
-                return TypeAttemptResult(true, before, after, cleared || true, "ime_clear_commit")
+        if (preferIme && ime != null) {
+            val imeSeq = currentUiSeq()
+            if (ime.clearAndCommitAgentText(text)) {
+                awaitUiEvent(imeSeq, 90L)
+                val afterNode = resolveTargetEditableNode(px, py)
+                val after = readNonSensitiveInputText(afterNode)
+                val verified = if (afterNode == null || (after.isEmpty() && !afterNode.isEditable)) {
+                    true // Opaque/non-editable custom view (e.g. WebView/Canvas) doesn't expose text back
+                } else {
+                    InputAndKeyboardPolicy.verifyTypedTextMatches(text, before, after)
+                }
+                if (verified) {
+                    return TypeAttemptResult(true, before, after, cleared || true, "ime_clear_commit")
+                }
             }
         }
 
@@ -532,10 +537,11 @@ class PilotAccessibilityService : AccessibilityService() {
         if (node.isPassword || isSensitiveField(node)) {
             return TypeAttemptResult(false, "", "", false, "blocked_sensitive")
         }
+        val setSeq = currentUiSeq()
         node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val wrote = setTextOrPaste(node, text)
-        Thread.sleep(90)
+        if (wrote) awaitUiEvent(setSeq, 90L)
         val after = readNonSensitiveInputText(resolveTargetEditableNode(px, py) ?: node)
         return TypeAttemptResult(wrote, before, after, cleared || wrote, "a11y_set_or_paste")
     }

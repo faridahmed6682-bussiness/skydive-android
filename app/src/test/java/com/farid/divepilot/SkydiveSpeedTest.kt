@@ -366,5 +366,136 @@ class SkydiveSpeedTest {
         assertEquals("All deeplinks must pass safety check", 0, unsafeUris)
         assertEquals("All Tier-2 state gates must be valid", 0, invalidStateGates)
     }
+
+    @Test fun actionCachePersistsAndReloadsSafelyAcrossRestarts() {
+        val tmpFile = java.io.File.createTempFile("dp-action-cache-", ".json")
+        try {
+            SkydiveActionCache.clear()
+            assertTrue(
+                SkydiveActionCache.recordSuccess(
+                    pkg = "com.google.android.youtube",
+                    screenSig = "sig_yt",
+                    goal = "open search",
+                    resId = "menu_item_view",
+                    label = "Search",
+                    x = 880,
+                    y = 82
+                )
+            )
+            SkydiveActionCache.saveIfDirty(tmpFile)
+            assertTrue(tmpFile.isFile && tmpFile.length() > 10)
+
+            // Simulate fresh app restart
+            SkydiveActionCache.clear()
+            assertEquals(0, SkydiveActionCache.size())
+            SkydiveActionCache.loadOnce(tmpFile)
+            assertEquals(1, SkydiveActionCache.size())
+
+            val elems = listOf(
+                ScreenElement("e5", "button", "Search", 875, 85, 810, 35, 940, 135, "menu_item_view")
+            )
+            val hit = SkydiveActionCache.lookup("com.google.android.youtube", "sig_yt", "open search", elems)
+            assertNotNull(hit)
+            assertEquals("e5", hit!!.targetId)
+
+            // Unsafe entries must be rejected during decode
+            val badCount = SkydiveActionCache.decodeAndMerge(
+                """{"entries":[{"key":"com.bkash.customerapp|s|send money","pkg":"com.bkash.customerapp","res":"btn_send","label":"Send Money","x":500,"y":800,"hits":3,"ts":1000}]}"""
+            )
+            assertEquals(0, badCount)
+        } finally {
+            tmpFile.delete()
+        }
+    }
+
+    @Test fun compositeSearchBatchExtractsQueryAndBlocksSensitiveQueries() {
+        assertEquals("cricket highlights", SkillPackStore.extractSearchQuery("youtube search cricket highlights"))
+        assertEquals("নতুন নাটক", SkillPackStore.extractSearchQuery("youtube এ নতুন নাটক সার্চ করো"))
+        assertEquals("", SkillPackStore.extractSearchQuery("open home"))
+        // Regression: compound follow-up instructions must NOT be stuffed into a search query
+        assertEquals("", SkillPackStore.extractSearchQuery("youtube search cricket and play first video"))
+        assertEquals("", SkillPackStore.extractSearchQuery("youtube এ ক্রিকেট সার্চ করে প্রথম ভিডিও চালাও"))
+
+        val searchRule = SkillRule(
+            id = "sk_yt_search",
+            pkgPrefix = "com.google.android.youtube",
+            intentTags = listOf("youtube", "search"),
+            rule = "YouTube Search: tap Search icon.",
+            source = "remote",
+            tier = 0,
+            selectorResId = "menu_item_view",
+            selectorLabel = "Search",
+            selectorKind = "button",
+            actionType = "tap"
+        )
+        val tap = AgentAction(action = "tap", x = 860, y = 80, targetId = "e1", reason = "⚡ SkillExec: Search")
+        val batch = SkillPackStore.buildCompositeSearchBatch(searchRule, tap, "youtube search bangla news")
+        assertEquals(3, batch.size)
+        assertEquals("tap", batch[0].action)
+        assertEquals("type", batch[1].action)
+        assertEquals("bangla news", batch[1].text)
+        // Regression: button icon tap opens a NEW EditText, so type step must NOT reuse the old icon corner coords
+        assertEquals(-1, batch[1].x)
+        assertEquals(-1, batch[1].y)
+        assertEquals("", batch[1].targetId)
+        assertEquals("enter", batch[2].action)
+
+        // When tapping an editable input directly, preserve its coordinates & targetId
+        val inputBatch = SkillPackStore.buildCompositeSearchBatch(searchRule.copy(selectorKind = "input"), tap, "youtube search bangla news")
+        assertEquals(3, inputBatch.size)
+        assertEquals(860, inputBatch[1].x)
+        assertEquals(80, inputBatch[1].y)
+        assertEquals("e1", inputBatch[1].targetId)
+
+        // Sensitive query must never auto-batch type+enter
+        val blocked = SkillPackStore.buildCompositeSearchBatch(searchRule, tap, "youtube search otp password")
+        assertEquals(1, blocked.size)
+
+        // Non-search button must stay single tap
+        val tabRule = searchRule.copy(selectorResId = "", selectorLabel = "Shorts")
+        assertEquals(1, SkillPackStore.buildCompositeSearchBatch(tabRule, tap, "youtube search shorts").size)
+    }
+
+    @Test fun macroMatcherReusesSingleSlotParameterizedWorkflowSafely() {
+        val original = SavedMacro(
+            id = "m_yt_search",
+            goal = "search cricket on youtube",
+            normalizedGoal = MacroMatcher.normalizeGoal("search cricket on youtube"),
+            steps = listOf(
+                MacroStep("tap", 860, 80, targetLabel = "Search", resId = "menu_item_view", pkg = "com.google.android.youtube"),
+                MacroStep("type", 420, 80, text = "cricket", targetLabel = "Search YouTube", pkg = "com.google.android.youtube"),
+                MacroStep("enter", pkg = "com.google.android.youtube")
+            ),
+            runCount = 3
+        )
+        val matched = MacroMatcher.findMatch("search bangla news on youtube", listOf(original))
+        assertNotNull(matched)
+        assertEquals("bangla news", matched!!.steps[1].text)
+        // Original macro must remain unmutated
+        assertEquals("cricket", original.steps[1].text)
+
+        // Regression: slot appearing inside another word ("cat" inside "category") must NOT match
+        val midWord = original.copy(
+            id = "m_mid",
+            goal = "open category page",
+            normalizedGoal = "open category page",
+            steps = listOf(MacroStep("type", 420, 80, text = "cat", pkg = "com.example"))
+        )
+        assertNull(MacroMatcher.findMatch("open dogegory page", listOf(midWord)))
+
+        // Regression: repeated slot occurrence must NOT substitute ambiguously
+        val repeated = original.copy(
+            id = "m_dup",
+            goal = "search news for news",
+            normalizedGoal = "search news for news",
+            steps = listOf(MacroStep("type", 420, 80, text = "news", pkg = "com.example"))
+        )
+        assertNull(MacroMatcher.findMatch("search sports for music", listOf(repeated)))
+
+        // Sensitive slot or unrelated goal must never match
+        assertNull(MacroMatcher.findMatch("search bank password on youtube", listOf(original)))
+        assertNull(MacroMatcher.findMatch("open maps directions home", listOf(original)))
+    }
 }
+
 

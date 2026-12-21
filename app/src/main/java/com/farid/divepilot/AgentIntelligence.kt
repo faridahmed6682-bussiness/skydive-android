@@ -1601,6 +1601,19 @@ object SkydiveActionCache {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean =
             size > MAX_ENTRIES
     }
+    @Volatile private var dirty = false
+    @Volatile private var loadedPath: String? = null
+
+    private fun esc(s: String): String = buildString(s.length + 4) {
+        for (c in s) when (c) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> append(c)
+        }
+    }
 
     private fun normalizeGoal(goal: String): String =
         wsRe.replace(goal.trim().lowercase(), " ").take(96)
@@ -1640,6 +1653,7 @@ object SkydiveActionCache {
             hitCount = (prev?.hitCount ?: 0) + 1,
             lastUsedMs = System.currentTimeMillis()
         )
+        dirty = true
         return true
     }
 
@@ -1659,6 +1673,7 @@ object SkydiveActionCache {
         val entry = entries[key] ?: return null
         if (!isSafeToCache(goal, entry.label, entry.resId, sensitive = false)) {
             entries.remove(key)
+            dirty = true
             return null
         }
         val interactive = elements.filter { el ->
@@ -1697,13 +1712,102 @@ object SkydiveActionCache {
     }
 
     @Synchronized fun invalidate(pkg: String, screenSig: String, goal: String) {
-        entries.remove(cacheKey(pkg, screenSig, goal))
+        if (entries.remove(cacheKey(pkg, screenSig, goal)) != null) {
+            dirty = true
+        }
+    }
+
+    @Synchronized fun encodeJson(): String = buildString {
+        append("{\"entries\":[")
+        entries.values.forEachIndexed { idx, e ->
+            if (idx > 0) append(',')
+            append("{\"key\":\"").append(esc(e.key)).append('"')
+            append(",\"pkg\":\"").append(esc(e.pkg)).append('"')
+            append(",\"res\":\"").append(esc(e.resId)).append('"')
+            append(",\"label\":\"").append(esc(e.label)).append('"')
+            append(",\"x\":").append(e.x)
+            append(",\"y\":").append(e.y)
+            append(",\"hits\":").append(e.hitCount)
+            append(",\"ts\":").append(e.lastUsedMs).append('}')
+        }
+        append("]}")
+    }
+
+    @Synchronized fun decodeAndMerge(json: String?): Int {
+        if (json.isNullOrBlank()) return 0
+        val start = json.indexOf('[')
+        val end = json.lastIndexOf(']')
+        if (start < 0 || end <= start) return 0
+        val body = json.substring(start + 1, end)
+        var loaded = 0
+        var depth = 0
+        var inStr = false
+        var objStart = -1
+        var i = 0
+        while (i < body.length) {
+            val c = body[i]
+            if (inStr) {
+                if (c == '\\') { i += 2; continue }
+                if (c == '"') inStr = false
+            } else {
+                when (c) {
+                    '"' -> inStr = true
+                    '{' -> { if (depth == 0) objStart = i; depth++ }
+                    '}' -> {
+                        depth--
+                        if (depth == 0 && objStart >= 0) {
+                            val obj = body.substring(objStart, i + 1)
+                            val key = ActionParser.stringField(obj, "key").orEmpty()
+                            val pkg = ActionParser.stringField(obj, "pkg").orEmpty()
+                            val res = ActionParser.stringField(obj, "res").orEmpty()
+                            val label = ActionParser.stringField(obj, "label").orEmpty()
+                            val x = ActionParser.intField(obj, "x") ?: -1
+                            val y = ActionParser.intField(obj, "y") ?: -1
+                            val hits = (ActionParser.intField(obj, "hits") ?: 1).coerceAtLeast(1)
+                            val ts = ActionParser.doubleField(obj, "ts")?.toLong() ?: System.currentTimeMillis()
+                            val goalPart = key.substringAfterLast('|', "")
+                            if (key.isNotBlank() && pkg.isNotBlank() && x in 0..1000 && y in 0..1000 &&
+                                isSafeToCache(goalPart, label, res, sensitive = false)
+                            ) {
+                                entries[key] = Entry(key, pkg, res, label.take(80), x, y, hits, ts)
+                                loaded++
+                            }
+                            objStart = -1
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return loaded
+    }
+
+    @Synchronized fun loadOnce(file: java.io.File) {
+        val path = file.absolutePath
+        if (loadedPath == path) return
+        loadedPath = path
+        try {
+            if (file.isFile && file.length() in 2..(256 * 1024L)) {
+                decodeAndMerge(file.readText())
+                dirty = false
+            }
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized fun saveIfDirty(file: java.io.File) {
+        if (!dirty) return
+        try {
+            file.writeText(encodeJson())
+            dirty = false
+        } catch (_: Exception) {}
     }
 
     @Synchronized fun size(): Int = entries.size
 
     @Synchronized fun clear() {
         entries.clear()
+        dirty = false
+        loadedPath = null
     }
 
     private fun dxDySq(x1: Int, y1: Int, x2: Int, y2: Int): Int {

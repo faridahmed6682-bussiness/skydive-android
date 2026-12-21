@@ -96,6 +96,12 @@ class AgentEngine(
         pendingSteering.clear()
         var currentStep = resumeStep
         val runStartMs = System.currentTimeMillis()
+        val actionCacheFile = java.io.File(context.filesDir, "divepilot-action-cache.json")
+        SkydiveActionCache.loadOnce(actionCacheFile)
+        val prewarmLanes = settings.lanes()
+        if (prewarmLanes.isNotEmpty()) {
+            ModelClient.prewarmEndpoints(prewarmLanes.map { it.baseUrl })
+        }
         val macroRecorder = if (resumeHistory.isEmpty() && settings.macrosEnabled) MacroRecorder(goal) else null
         TokenTracker.resetTask()
         try {
@@ -172,7 +178,12 @@ class AgentEngine(
                         main.postDelayed({ overlay.hideStatus() }, 1800)
                         return
                     }
-                    Thread.sleep(220)
+                    val seqAfterIntent = PilotAccessibilityService.instance?.currentUiSeq() ?: 0L
+                    if (PilotAccessibilityService.instance != null) {
+                        PilotAccessibilityService.instance?.awaitUiEvent(seqAfterIntent, 220L)
+                    } else {
+                        Thread.sleep(160)
+                    }
                 }
             }
             val pkgBeforeAppLaunch = PilotAccessibilityService.currentPackage
@@ -192,7 +203,47 @@ class AgentEngine(
                     main.postDelayed({ overlay.hideStatus() }, 1800)
                     return
                 }
-                Thread.sleep(180)
+                // Fire safe Tier-0 deeplink immediately after app launch when available (skips 2-4 clicks).
+                val launchedPkg = PilotAccessibilityService.currentPackage
+                if (resumeHistory.isEmpty() && launchedPkg != pkgBeforeAppLaunch) {
+                    skillPackStore.tryMatchDeeplink(launchedPkg, goal)?.let { (dlRule, dlUri) ->
+                        try {
+                            val dlIntent = android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(dlUri)
+                            ).apply {
+                                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                setPackage(launchedPkg)
+                            }
+                            if (dlIntent.resolveActivity(context.packageManager) != null) {
+                                val preDlSeq = PilotAccessibilityService.instance?.currentUiSeq() ?: 0L
+                                context.startActivity(dlIntent)
+                                skillPackStore.recordSkillOutcome(dlRule.id, true)
+                                PilotAccessibilityService.instance?.awaitUiEvent(preDlSeq, 320L)
+                                history.add("opened Tier-0 deeplink shortcut cleanly")
+                                log("⚡ ডিপলিঙ্ক শর্টকাট (0 LLM): ${dlUri.take(60)}")
+                                TokenTracker.recordZeroLlmHit(1100L)
+                                if (!hasFollowUpAction(goal) &&
+                                    (FastLocalPlanner.isOpenOnlyGoal(goal) || "search_query=" in dlUri)
+                                ) {
+                                    outcome = "done"
+                                    uiStatus("✅ দ্রুত খোলা হয়েছে")
+                                    speak("হয়ে গেছে")
+                                    main.postDelayed({ overlay.hideStatus() }, 1800)
+                                    return
+                                }
+                            }
+                        } catch (_: Exception) {
+                            skillPackStore.recordSkillOutcome(dlRule.id, false)
+                        }
+                    }
+                }
+                val seqAfterLaunch = PilotAccessibilityService.instance?.currentUiSeq() ?: 0L
+                if (PilotAccessibilityService.instance != null) {
+                    PilotAccessibilityService.instance?.awaitUiEvent(seqAfterLaunch, 180L)
+                } else {
+                    Thread.sleep(140)
+                }
             }
             // AppAgentX Macro Replay: zero-LLM replay of previously learned safe multi-step workflows.
             if (resumeHistory.isEmpty() && settings.macrosEnabled) {
@@ -312,6 +363,7 @@ class AgentEngine(
                 val fastStartMs = System.currentTimeMillis()
                 val fastCacheGoal = plan.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal
                 var activeTier0SkillId: String? = null
+                var activeTier0Rule: SkillRule? = null
                 val fastCandidate = if (!usedPlannerThisStep && !lastNoChange &&
                     !taskCounter.isTracking
                 ) {
@@ -335,6 +387,7 @@ class AgentEngine(
                         recentHistory = history
                     )?.let { (rule, act) ->
                         activeTier0SkillId = rule.id
+                        activeTier0Rule = rule
                         act
                     }
                     resolved?.takeUnless { cand ->
@@ -348,12 +401,22 @@ class AgentEngine(
                 if (fastCandidate != null) {
                     val isCacheHit = fastCandidate.reason.startsWith("⚡ ActionCache")
                     val isSkillHit = fastCandidate.reason.startsWith("⚡ SkillExec")
-                    if (!isSkillHit) activeTier0SkillId = null
+                    if (!isSkillHit) {
+                        activeTier0SkillId = null
+                        activeTier0Rule = null
+                    }
                     val size = a11y.realScreenSize()
                     w = size.first; h = size.second
-                    rawBatch = listOf(fastCandidate)
+                    // Upgrade Tier-0 search tap into a composite 0-LLM (tap -> type -> enter) batch when query exists.
+                    val tier0Rule = activeTier0Rule
+                    rawBatch = if (isSkillHit && tier0Rule != null && !hasFollowUpAction(goal)) {
+                        SkillPackStore.buildCompositeSearchBatch(tier0Rule, fastCandidate, fastCacheGoal)
+                    } else {
+                        listOf(fastCandidate)
+                    }
                     usedLane = when {
                         isCacheHit -> "ActionCache (0 LLM)"
+                        isSkillHit && rawBatch.size > 1 -> "SkillExec Batch (0 LLM)"
                         isSkillHit -> "SkillExec Tier-0 (0 LLM)"
                         else -> "Skydive FastPath (0 LLM)"
                     }
@@ -815,21 +878,23 @@ class AgentEngine(
                     "wait" -> {
                         uiStatus("⏳ অপেক্ষা…", showStop = true)
                         history.add("wait: ${action.reason}")
-                        Thread.sleep(1100)
+                        val waitSeq = a11y.currentUiSeq()
+                        a11y.awaitUiEvent(waitSeq, 900L)
                         step++
                         continue
                     }
                 }
-                // Live re-ground + magnetic snap right before SafetyGate, pointer animation, and click
-                // so shifted buttons or near-miss coordinates still hit dead-center.
+                // Live re-ground + magnetic snap right before SafetyGate, pointer animation, and click.
+                // Skip redundant Accessibility tree rescan on fresh 0-LLM hits (just read < 5ms ago!).
                 var execAction = action
                 var liveElemsNow: List<ScreenElement> = emptyList()
                 val snapshotTargetElem = SmartBoundRetryPlanner.resolveElementForAction(action, combinedElems)
+                val isFreshZeroLlm = plannerTier in setOf("Skydive", "ActionCache", "SkillExec")
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
-                    liveElemsNow = a11y.screenElements()
-                    if (!visuallyGrounded) {
+                    liveElemsNow = if (isFreshZeroLlm) screenElems else a11y.screenElements()
+                    if (!visuallyGrounded && !isFreshZeroLlm) {
                         val regrounded = LiveRegrounder.reground(action, screenElems, liveElemsNow)
                         if (regrounded.moved) {
                             log("🎯 Live re-ground: ${regrounded.matchedLabel.ifBlank { "element" }} (${action.x},${action.y}) → (${regrounded.action.x},${regrounded.action.y})")
@@ -1189,7 +1254,8 @@ class AgentEngine(
                 saveCheckpoint(goal, step + 1, history, "running")
                 if (!ok) {
                     log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
-                    Thread.sleep(120)
+                    val retrySeq = a11y.currentUiSeq()
+                    a11y.awaitUiEvent(retrySeq, 120L)
                 }
 
                 // Safe Action Chunking: drain up to 2 follow-up steps from the same model call
@@ -1391,6 +1457,8 @@ class AgentEngine(
                 step++
             }
         } finally {
+            try { SkydiveActionCache.saveIfDirty(actionCacheFile) } catch (_: Exception) {}
+            try { skillPackStore.flushHealthIfDirty() } catch (_: Exception) {}
             if (outcome == "done" || outcome == "stopped") {
                 try { checkpoints.clear() } catch (_: Exception) {}
             } else if (outcome == "running") {
@@ -1454,8 +1522,14 @@ class AgentEngine(
 
     private fun waitForPackageChange(beforePkg: String, maxWaitMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + maxWaitMs
+        val a11yWait = PilotAccessibilityService.instance
         while (!stopRequested && System.currentTimeMillis() < deadline) {
-            Thread.sleep(50)
+            if (a11yWait != null) {
+                val seq = a11yWait.currentUiSeq()
+                a11yWait.awaitUiEvent(seq, (deadline - System.currentTimeMillis()).coerceIn(15L, 80L))
+            } else {
+                Thread.sleep(50)
+            }
             if (PilotAccessibilityService.currentPackage != beforePkg &&
                 PilotAccessibilityService.currentPackage.isNotBlank()
             ) return true

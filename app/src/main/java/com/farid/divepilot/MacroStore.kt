@@ -83,7 +83,7 @@ object MacroMatcher {
         // 2. High token overlap (>= 0.85 Jaccard and >= 2 shared tokens)
         val gTokens = tokens(goal)
         if (gTokens.size < 2) return null
-        return eligible
+        eligible
             .mapNotNull { macro ->
                 val mTokens = tokens(macro.goal)
                 if (mTokens.size < 2) return@mapNotNull null
@@ -94,6 +94,51 @@ object MacroMatcher {
             }
             .maxByOrNull { it.second }
             ?.first
+            ?.let { return it }
+        // 3. Safe single-slot parameterized replay (e.g. "youtube search cricket" -> "youtube search news")
+        return findParameterizedMatch(norm, eligible)
+    }
+
+    /**
+     * Reuses a learned macro that has exactly one non-empty `type` step when the new goal
+     * shares the exact normalized prefix and suffix around the original typed phrase.
+     * Never mutates the stored macro and never matches sensitive/financial goals.
+     */
+    fun findParameterizedMatch(normGoal: String, eligible: List<SavedMacro>): SavedMacro? {
+        if (normGoal.length !in 5..120) return null
+        if (!SkydiveActionCache.isSafeToCache(normGoal, "macro", "macro", sensitive = false)) return null
+        for (macro in eligible.sortedByDescending { it.runCount }) {
+            val typeIndices = macro.steps.mapIndexedNotNull { idx, step ->
+                if (step.action == "type" && step.text.trim().length in 2..48) idx else null
+            }
+            if (typeIndices.size != 1) continue
+            val tIdx = typeIndices[0]
+            val origSlot = normalizeGoal(macro.steps[tIdx].text)
+            if (origSlot.length < 2) continue
+            val pos = macro.normalizedGoal.indexOf(origSlot)
+            if (pos < 0 || pos != macro.normalizedGoal.lastIndexOf(origSlot)) continue
+            val beforeOk = pos == 0 || macro.normalizedGoal[pos - 1] == ' '
+            val afterPos = pos + origSlot.length
+            val afterOk = afterPos == macro.normalizedGoal.length || macro.normalizedGoal[afterPos] == ' '
+            if (!beforeOk || !afterOk) continue
+            val prefix = macro.normalizedGoal.substring(0, pos).trim()
+            val suffix = macro.normalizedGoal.substring(afterPos).trim()
+            // Require meaningful fixed framing around the slot so unrelated goals never collide.
+            if (prefix.length < 3 && suffix.length < 3) continue
+            if (prefix.isNotEmpty() && !normGoal.startsWith("$prefix ")) continue
+            if (suffix.isNotEmpty() && !normGoal.endsWith(" $suffix")) continue
+            val startIdx = if (prefix.isNotEmpty()) prefix.length + 1 else 0
+            val endIdx = if (suffix.isNotEmpty()) normGoal.length - suffix.length - 1 else normGoal.length
+            if (endIdx <= startIdx) continue
+            val newSlot = normGoal.substring(startIdx, endIdx).trim()
+            if (newSlot.length !in 2..64 || newSlot == origSlot) continue
+            if (!SkydiveActionCache.isSafeToCache(newSlot, "macro", "macro", sensitive = false)) continue
+            val patchedSteps = macro.steps.mapIndexed { idx, step ->
+                if (idx == tIdx) step.copy(text = newSlot) else step
+            }
+            return macro.copy(steps = patchedSteps)
+        }
+        return null
     }
 }
 
@@ -366,6 +411,9 @@ class MacroStore(context: Context) {
 
     @Synchronized fun findMatch(goal: String): SavedMacro? =
         MacroMatcher.findMatch(goal, macros.values.toList())
+
+    /** Record success/failure against the original macro id even for parameterized copies. */
+    @Synchronized fun hasMacro(id: String): Boolean = id in macros
 
     @Synchronized fun saveOrUpdate(macro: SavedMacro) {
         val existing = macros[macro.id]

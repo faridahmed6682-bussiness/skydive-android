@@ -1124,8 +1124,8 @@ Rules:
             put("model", model)
             put("temperature", 0)
             put("max_tokens", when {
-                jpegBase64 == null && tokenSaver -> if (allowChunking) 340 else 260
-                tokenSaver -> if (allowChunking) 460 else 360
+                jpegBase64 == null && tokenSaver -> if (allowChunking) 300 else 220
+                tokenSaver -> if (allowChunking) 440 else 340
                 else -> 580
             })
             if (fastReasoning != null) put("reasoning_effort", fastReasoning)
