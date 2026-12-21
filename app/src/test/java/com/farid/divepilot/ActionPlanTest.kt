@@ -2069,10 +2069,12 @@ class FreeTierRoutingAndServicesTest {
             allRules.addAll(decoded)
         }
 
-        // 30,000 unique valid rules across 18 packs staying safely below MAX_REMOTE_RULES (35,000)
-        assertTrue("Expected >= 30000 rules, got ${allRules.size}", allRules.size >= 30_000)
-        assertTrue("Expected <= 35000 rules, got ${allRules.size}", allRules.size <= SkillPackStore.MAX_REMOTE_RULES)
-        assertEquals("Expected all 30,000+ rule IDs to be unique", allRules.size, allRules.map { it.id }.toSet().size)
+        // Ultra-clean noise-free skill packs (removed 24k+ template clones) with expanded Tier-0 executable skills
+        assertTrue("Expected >= 5000 clean rules, got ${allRules.size}", allRules.size >= 5_000)
+        assertTrue("Expected <= 8000 clean rules, got ${allRules.size}", allRules.size <= 8_000)
+        assertEquals("Expected all rule IDs to be unique", allRules.size, allRules.map { it.id }.toSet().size)
+        assertTrue("Expected >= 300 Tier-0 executable skills", allRules.count { it.tier == 0 } >= 300)
+        assertTrue("No template suffix clones allowed", allRules.none { " — " in it.rule || it.rule.startsWith("Core '") || it.rule.startsWith("Fast skydive rule [") })
 
         // Check new routers (gaming, ai_assistant_cloud, finance_banking_global, health_fitness_smart)
         val gamingRouted = AppPackRouter.selectPacksForApp(manifest, "com.roblox.client", "open game")
@@ -2094,14 +2096,14 @@ class FreeTierRoutingAndServicesTest {
         assertNotNull(bnHit)
         assertEquals("e1", bnHit!!.targetId)
 
-        // Warm cache once and verify retrieval over 30,000 rules is fast (< 40ms) and relevant
+        // Warm cache once and verify retrieval over clean packs is fast (< 25ms) and relevant
         val warmup = SkillRetriever.selectForPrompt(allRules, "com.google.android.youtube", "search cricket highlights and play video", maxRules = 5)
         assertEquals(5, warmup.size)
         val t0 = System.nanoTime()
         val picked = SkillRetriever.selectForPrompt(allRules, "com.facebook.katana", "search Nusrat People Add Friend", maxRules = 5)
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
         assertEquals(5, picked.size)
-        assertTrue("Expected fast retrieval (< 40ms), got ${elapsedMs}ms", elapsedMs < 40.0)
+        assertTrue("Expected fast retrieval (< 25ms), got ${elapsedMs}ms", elapsedMs < 25.0)
         assertTrue(picked.any { it.pkgPrefix == "com.facebook.katana" })
     }
 }

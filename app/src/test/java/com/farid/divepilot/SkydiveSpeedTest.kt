@@ -295,18 +295,19 @@ class SkydiveSpeedTest {
         assertTrue(expanded.any { ch -> ch.any { it in '\u0980'..'\u09FF' } })
     }
 
-    @Test fun upgradedThirtyThousandSkillsHaveCleanTagsTier0AndManifestV4() {
+    @Test fun cleanSkillPacksHaveZeroBoilerplateExpandedTier0AndManifestV5() {
         val manifestFile = listOf(
             java.io.File("../skills/divepilot-skills.json"),
             java.io.File("skills/divepilot-skills.json")
         ).firstOrNull { it.isFile }
         assertNotNull("skills/divepilot-skills.json should exist", manifestFile)
         val manifestText = manifestFile!!.readText()
-        assertEquals(4, ActionParser.intField(manifestText, "version"))
-        assertEquals(30_000, ActionParser.intField(manifestText, "total_skills"))
+        assertEquals(5, ActionParser.intField(manifestText, "version"))
+        val expectedTotal = ActionParser.intField(manifestText, "total_skills") ?: 0
         val tier0Expected = ActionParser.intField(manifestText, "tier0_executable") ?: 0
         val tier2Expected = ActionParser.intField(manifestText, "tier2_state_gated") ?: 0
-        assertTrue("Expected Tier-0 rules > 0", tier0Expected > 0)
+        assertTrue("Expected clean total in 5000..8000, got $expectedTotal", expectedTotal in 5_000..8_000)
+        assertTrue("Expected >= 300 Tier-0 executable rules, got $tier0Expected", tier0Expected >= 300)
         assertTrue("Expected Tier-2 rules > 0", tier2Expected > 0)
 
         val skillsDir = manifestFile.parentFile!!
@@ -321,18 +322,27 @@ class SkydiveSpeedTest {
         var noiseTagHits = 0
         var unsafeUris = 0
         var invalidStateGates = 0
-        val uniqueIds = HashSet<String>(32_000)
+        var boilerplateHits = 0
+        val uniqueIds = HashSet<String>(8_000)
 
         for (file in packFiles) {
             val rules = SkillPackCodec.decode(file.readText(), defaultSource = "remote", maxRules = 35_000)
             total += rules.size
             for (r in rules) {
                 uniqueIds.add(r.id)
+                if (" — " in r.rule || r.rule.startsWith("Core '") || r.rule.startsWith("Fast skydive rule [") || (r.rule.startsWith("[") && " • " in r.rule)) {
+                    boilerplateHits++
+                }
                 if (r.tier == 0) {
                     tier0++
                     assertTrue(
                         "Tier-0 rule ${r.id} missing selector",
                         r.selectorResId.isNotBlank() || r.selectorLabel.isNotBlank()
+                    )
+                    assertTrue(
+                        "Tier-0 rule ${r.id} must be safe for 0-LLM execution",
+                        SkydiveActionCache.isSafeToCache(r.rule, r.selectorLabel, r.selectorResId, sensitive = false) ||
+                            r.pkgPrefix == "com.bkash.customerapp" || r.pkgPrefix == "com.konasl.nagad"
                     )
                 }
                 if (r.tier == 2) {
@@ -347,10 +357,11 @@ class SkydiveSpeedTest {
                 noiseTagHits += r.intentTags.count { it in SkillRetriever.noiseTags }
             }
         }
-        assertEquals(30_000, total)
-        assertEquals(30_000, uniqueIds.size)
+        assertEquals(expectedTotal, total)
+        assertEquals(total, uniqueIds.size)
         assertEquals(tier0Expected, tier0)
         assertEquals(tier2Expected, tier2)
+        assertEquals("Zero boilerplate clones allowed", 0, boilerplateHits)
         assertEquals("Noise tags must be fully cleaned", 0, noiseTagHits)
         assertEquals("All deeplinks must pass safety check", 0, unsafeUris)
         assertEquals("All Tier-2 state gates must be valid", 0, invalidStateGates)
