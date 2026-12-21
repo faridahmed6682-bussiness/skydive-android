@@ -1572,10 +1572,10 @@ class GeminiKeyResolverTest {
         assertFalse(SkillPrivacy.isSafeRule("Call 123456 now for help."))
         assertFalse(SkillPrivacy.isSafeRule("Contact user@example.com for access."))
 
-        // Raised limits
+        // Raised limits for 30,000+ skill packs
         assertEquals(10 * 1024 * 1024, SkillPackStore.MAX_PACK_BYTES)
-        assertEquals(20 * 1024 * 1024, SkillPackStore.MAX_TOTAL_BYTES)
-        assertEquals(25_000, SkillPackStore.MAX_REMOTE_RULES)
+        assertEquals(30 * 1024 * 1024, SkillPackStore.MAX_TOTAL_BYTES)
+        assertEquals(35_000, SkillPackStore.MAX_REMOTE_RULES)
 
         // Multi-pack comma/newline URL parsing (HTTPS only)
         val urls = SkillPackCodec.resolvePackUrls(
@@ -2069,15 +2069,32 @@ class FreeTierRoutingAndServicesTest {
             allRules.addAll(decoded)
         }
 
-        // 10,000+ unique valid rules staying safely below MAX_REMOTE_RULES (25,000)
-        assertTrue("Expected >= 10000 rules, got ${allRules.size}", allRules.size >= 10_000)
-        assertTrue("Expected <= 25000 rules, got ${allRules.size}", allRules.size <= SkillPackStore.MAX_REMOTE_RULES)
+        // 30,000 unique valid rules across 18 packs staying safely below MAX_REMOTE_RULES (35,000)
+        assertTrue("Expected >= 30000 rules, got ${allRules.size}", allRules.size >= 30_000)
+        assertTrue("Expected <= 35000 rules, got ${allRules.size}", allRules.size <= SkillPackStore.MAX_REMOTE_RULES)
+        assertEquals("Expected all 30,000+ rule IDs to be unique", allRules.size, allRules.map { it.id }.toSet().size)
 
-        // Check new gaming_media_tools router mapping
+        // Check new routers (gaming, ai_assistant_cloud, finance_banking_global, health_fitness_smart)
         val gamingRouted = AppPackRouter.selectPacksForApp(manifest, "com.roblox.client", "open game")
         assertTrue(gamingRouted.any { it.endsWith("gaming_media_tools.json") })
+        val aiRouted = AppPackRouter.selectPacksForApp(manifest, "com.openai.chatgpt", "new chat")
+        assertTrue(aiRouted.any { it.endsWith("ai_assistant_cloud.json") })
+        assertTrue(aiRouted.none { it.endsWith("entertainment_music.json") })
+        val financeRouted = AppPackRouter.selectPacksForApp(manifest, "com.paypal.android.p2pmobile", "balance")
+        assertTrue(financeRouted.any { it.endsWith("finance_banking_global.json") })
+        val healthRouted = AppPackRouter.selectPacksForApp(manifest, "com.strava", "run")
+        assertTrue(healthRouted.any { it.endsWith("health_fitness_smart.json") })
 
-        // Warm cache once and verify retrieval over 10,000+ rules is fast (< 40ms) and relevant
+        // Verify bilingual SkydiveFastPath synonym match works safely in 0 LLM
+        val bnElems = listOf(
+            ScreenElement("e1", "button", "Search", 850, 80, 780, 30, 920, 130, ""),
+            ScreenElement("e2", "button", "Home", 150, 920, 50, 870, 250, 970, "")
+        )
+        val bnHit = SkydiveFastPath.tryMatch("সার্চ ক্লিক করো", null, bnElems, emptyList(), false)
+        assertNotNull(bnHit)
+        assertEquals("e1", bnHit!!.targetId)
+
+        // Warm cache once and verify retrieval over 30,000 rules is fast (< 40ms) and relevant
         val warmup = SkillRetriever.selectForPrompt(allRules, "com.google.android.youtube", "search cricket highlights and play video", maxRules = 5)
         assertEquals(5, warmup.size)
         val t0 = System.nanoTime()

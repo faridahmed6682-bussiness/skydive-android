@@ -1425,11 +1425,52 @@ object SkydiveFastPath {
         """(?:\s+(?:button|tab|icon|menu|link|option|please|ক্লিক\s*করো|ট্যাপ\s*করো|চাপ\s*দাও|চাপো|খোলো|যাও|বাটনে|বাটন|ট্যাবে|ট্যাব|আইকনে|আইকন)|-(?:এ|তে|য়ে|য়)|(?:এ|তে|য়ে|য়)\s+(?:ক্লিক|ট্যাপ|চাপ|যাও|খোলো).*)$""",
         RegexOption.IGNORE_CASE
     )
-    private val nonWordRe = Regex("""[^\p{L}\p{N}\s]+""")
+    private val nonWordRe = Regex("""[^\p{L}\p{M}\p{N}\s]+""")
     private val wsRe = Regex("""\s+""")
+
+    private val bilingualSynonyms: Map<String, Set<String>> = mapOf(
+        "search" to setOf("search", "find", "সার্চ", "খুঁজুন", "খোঁজ"),
+        "settings" to setOf("settings", "preferences", "সেটিংস"),
+        "home" to setOf("home", "হোম"),
+        "back" to setOf("back", "navigate up", "ব্যাক", "পেছনে", "পিছনে"),
+        "close" to setOf("close", "dismiss", "বন্ধ", "বন্ধ করুন"),
+        "skip" to setOf("skip", "স্কিপ", "এড়িয়ে যান"),
+        "next" to setOf("next", "continue", "পরবর্তী", "এগিয়ে যান"),
+        "done" to setOf("done", "finish", "সম্পন্ন", "শেষ"),
+        "save" to setOf("save", "সেভ", "সংরক্ষণ"),
+        "share" to setOf("share", "শেয়ার", "শেয়ার"),
+        "like" to setOf("like", "লাইক"),
+        "follow" to setOf("follow", "ফলো"),
+        "subscribe" to setOf("subscribe", "সাবস্ক্রাইব"),
+        "download" to setOf("download", "ডাউনলোড"),
+        "filter" to setOf("filter", "ফিল্টার"),
+        "sort" to setOf("sort", "সাজান"),
+        "comment" to setOf("comment", "comments", "কমেন্ট", "মন্তব্য"),
+        "post" to setOf("post", "পোস্ট"),
+        "chats" to setOf("chat", "chats", "messages", "চ্যাট", "মেসেজ"),
+        "notifications" to setOf("notification", "notifications", "নোটিফিকেশন"),
+        "profile" to setOf("profile", "account", "প্রোফাইল", "অ্যাকাউন্ট"),
+        "people" to setOf("people", "পিপল"),
+        "reels" to setOf("reels", "reel", "রিলস"),
+        "shorts" to setOf("shorts", "short", "শর্টস"),
+        "videos" to setOf("videos", "video", "ভিডিও"),
+        "photos" to setOf("photos", "photo", "gallery", "ছবি", "ফটো", "গ্যালারি"),
+        "groups" to setOf("groups", "group", "গ্রুপ"),
+        "pages" to setOf("pages", "page", "পেজ"),
+        "allow" to setOf("allow", "অনুমতি", "অনুমতি দিন"),
+        "cancel" to setOf("cancel", "বাতিল"),
+        "retry" to setOf("retry", "try again", "আবার চেষ্টা")
+    )
 
     private fun normalize(s: String): String =
         wsRe.replace(nonWordRe.replace(s.lowercase(), " "), " ").trim()
+
+    private fun expandedTargets(targetNorm: String): Set<String> {
+        for ((_, group) in bilingualSynonyms) {
+            if (targetNorm in group) return group
+        }
+        return setOf(targetNorm)
+    }
 
     private fun extractTargetPhrase(query: String): String {
         var cur = query.trim().trim('"', '\'', '“', '”', '.', '।', '!', '?')
@@ -1496,7 +1537,8 @@ object SkydiveFastPath {
         }
         if (interactive.isEmpty()) return null
 
-        val exactMatches = interactive.filter { normalize(it.label) == targetNorm }
+        val synonyms = expandedTargets(targetNorm)
+        val exactMatches = interactive.filter { normalize(it.label) in synonyms }
         val chosen = when {
             exactMatches.size == 1 -> exactMatches[0]
             exactMatches.size > 1 -> return null // ambiguous duplicates — let LLM pick using {in:context}

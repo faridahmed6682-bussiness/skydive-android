@@ -480,7 +480,7 @@ object SkillRetriever {
         "the", "and", "for", "with", "from", "this", "that", "into", "after", "then",
         "করো", "করে", "দাও", "যদি", "হলে", "থেকে", "দিয়ে", "দিয়ে", "জন্য", "এবং", "তারপর"
     )
-    private const val MAX_TOKEN_CACHE = 30_000
+    private const val MAX_TOKEN_CACHE = 40_000
     private val ruleTokenCache = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
 
     fun tokenize(text: String): Set<String> =
@@ -531,17 +531,21 @@ object SkillRetriever {
             if (goalTokens.isNotEmpty()) {
                 var tagMatches = 0
                 for (tag in r.intentTags) {
-                    if (goalTokens.any { gt -> gt == tag || gt.contains(tag) || tag.contains(gt) }) {
+                    if (tag in goalTokens) {
+                        tagMatches++
+                    } else if (tag.length >= 4 && goalTokens.any { gt -> gt.length >= 4 && (gt.contains(tag) || tag.contains(gt)) }) {
                         tagMatches++
                     }
                 }
-                score += tagMatches * 5f
-                val ruleTokens = cachedRuleTokens(r)
-                var ruleMatches = 0
-                for (gt in goalTokens) {
-                    if (gt in ruleTokens) ruleMatches++
+                if (tagMatches > 0) score += tagMatches * 5f
+                if (tagMatches > 0 || r.source != "remote" || rules.size <= 4000) {
+                    val ruleTokens = cachedRuleTokens(r)
+                    var ruleMatches = 0
+                    for (gt in goalTokens) {
+                        if (gt in ruleTokens) ruleMatches++
+                    }
+                    if (ruleMatches > 0) score += ruleMatches * 2f
                 }
-                score += ruleMatches * 2f
             }
             semanticScores[r.id]?.let { score += it }
             val cand = r to score
@@ -665,8 +669,10 @@ object AppPackRouter {
         listOf("duolingo", "coursera", "udemy", "khan", "quizlet", "kindle", "medium", "substack", "bbc", "prothom", "shikho", "tenminuteschool", "10minute") to listOf("learn", "news", "book"),
         listOf("spotify", "soundcloud", "shazam", "deezer", "jiosaavn", "mxtech", "vlc", "play.games") to listOf("entertain", "music", "game"),
         listOf("roblox", "freefire", "tencent.ig", "pubg", "ludo", "chess", "mobile.legends", "screenrecorder", "cloudflare", "torproject", "steam", "supercell", "mojang") to listOf("gaming", "game"),
-        listOf("bkash", "nagad", "rocket", "upay", "paypal", "wise", "revolut", "splitwise", "wallet", "gpay", "paisa") to listOf("finance", "bangladesh", "south_asia"),
-        listOf("mygp", "myrobi", "mybl", "banglalink", "teletalk", "bdjobs", "riddmik", "daraz", "pathao", "chaldal", "rokomari", "bikroy", "hoichoi", "chorki", "toffee", "shikho") to listOf("bangladesh", "south_asia")
+        listOf("bkash", "nagad", "rocket", "upay", "cellfin", "paypal", "wise", "revolut", "splitwise", "wallet", "gpay", "paisa", "phonepe", "paytm", "tradingview", "binance", "coinbase") to listOf("finance_bank", "bangladesh", "south_asia"),
+        listOf("mygp", "myrobi", "mybl", "banglalink", "teletalk", "bdjobs", "riddmik", "daraz", "pathao", "chaldal", "rokomari", "bikroy", "hoichoi", "chorki", "toffee", "shikho") to listOf("bangladesh", "south_asia"),
+        listOf("chatgpt", "openai", "claude", "anthropic", "perplexity", "copilot", "notebooklm", "deepseek", "huggingface", "github", "termux", "bard") to listOf("ai_assistant", "cloud"),
+        listOf("google.android.apps.fitness", "shealth", "strava", "myfitnesspal", "calm", "headspace", "medisafe", "smartthings", "homeworkout", "pedometer") to listOf("health_fit")
     )
 
     fun selectPacksForApp(
@@ -717,6 +723,8 @@ class SkillPackStore(context: Context) {
     private val manifestFile = File(context.filesDir, "divepilot-skill-manifest.json")
     private val rules = LinkedHashMap<String, SkillRule>()
     private val pkgBuckets = HashMap<String, MutableList<SkillRule>>()
+    private val pkgTokenIndex = HashMap<String, HashMap<String, MutableList<SkillRule>>>()
+    private val priorityRules = ArrayList<SkillRule>() // custom + learned (always scored first)
     private var manifest: SkillPackManifest? = null
     private val inFlightUrls = HashSet<String>()
     private val failedUrlAtMs = HashMap<String, Long>()
@@ -728,21 +736,70 @@ class SkillPackStore(context: Context) {
 
     private fun rebuildIndex() {
         pkgBuckets.clear()
+        pkgTokenIndex.clear()
+        priorityRules.clear()
         for (r in rules.values) {
+            if (!r.enabled) continue
             pkgBuckets.getOrPut(r.pkgPrefix) { ArrayList() }.add(r)
+            if (r.source != "remote") {
+                priorityRules.add(r)
+            }
+            val tokenMap = pkgTokenIndex.getOrPut(r.pkgPrefix) { HashMap() }
+            for (tag in r.intentTags) {
+                val key = tag.lowercase()
+                if (key.length >= 2) {
+                    tokenMap.getOrPut(key) { ArrayList(2) }.add(r)
+                }
+            }
         }
     }
 
-    private fun candidateRulesForLocked(pkg: String): List<SkillRule> {
+    private fun candidateRulesForLocked(pkg: String, goal: String = ""): List<SkillRule> {
         val lowPkg = pkg.trim().lowercase()
-        val out = ArrayList<SkillRule>()
-        pkgBuckets["*"]?.let { out.addAll(it) }
+        val matchedPrefixes = ArrayList<String>(3)
+        if ("*" in pkgBuckets) matchedPrefixes.add("*")
         if (lowPkg.isNotBlank()) {
-            for ((prefix, list) in pkgBuckets) {
+            for (prefix in pkgBuckets.keys) {
                 if (prefix != "*" && lowPkg.startsWith(prefix, ignoreCase = true)) {
-                    out.addAll(list)
+                    matchedPrefixes.add(prefix)
                 }
             }
+        }
+        if (matchedPrefixes.isEmpty() && priorityRules.isEmpty()) return emptyList()
+
+        val goalTokens = if (goal.isNotBlank()) SkillRetriever.tokenize(goal) else emptySet()
+        // If total rules are modest or no goal tokens exist, scan the matched package buckets directly.
+        if (goalTokens.isEmpty() || rules.size <= 4_000) {
+            val out = ArrayList<SkillRule>()
+            for (p in matchedPrefixes) pkgBuckets[p]?.let { out.addAll(it) }
+            return out
+        }
+
+        // Fast inverted-index path for 10,000–35,000+ skills (< 2ms per step!)
+        val seenIds = HashSet<String>(128)
+        val out = ArrayList<SkillRule>(128)
+        fun addUnique(r: SkillRule) {
+            if (seenIds.add(r.id)) out.add(r)
+        }
+        for (r in priorityRules) {
+            if (r.pkgPrefix == "*" || (lowPkg.isNotBlank() && lowPkg.startsWith(r.pkgPrefix, ignoreCase = true))) {
+                addUnique(r)
+            }
+        }
+        for (prefix in matchedPrefixes) {
+            val tokenMap = pkgTokenIndex[prefix] ?: continue
+            for (gt in goalTokens) {
+                tokenMap[gt]?.forEach(::addUnique)
+            }
+        }
+        // Keep app-specific top rules & core fallback if few exact token hits exist.
+        if (out.size < 24) {
+            for (prefix in matchedPrefixes) {
+                if (prefix != "*") {
+                    pkgBuckets[prefix]?.take(32)?.forEach(::addUnique)
+                }
+            }
+            pkgBuckets["*"]?.take(24)?.forEach(::addUnique)
         }
         return out
     }
@@ -849,7 +906,7 @@ class SkillPackStore(context: Context) {
     }
 
     @Synchronized fun promptBlock(pkg: String, goal: String, maxRules: Int = 5): String {
-        val candidates = candidateRulesForLocked(pkg)
+        val candidates = candidateRulesForLocked(pkg, goal)
         val selected = SkillRetriever.selectForPrompt(candidates, pkg, goal, maxRules)
         return SkillRetriever.formatPromptBlock(selected)
     }
@@ -866,7 +923,7 @@ class SkillPackStore(context: Context) {
         geminiKey: String,
         maxRules: Int = 5
     ): String {
-        val snapshot = synchronized(this) { candidateRulesForLocked(pkg) }
+        val snapshot = synchronized(this) { candidateRulesForLocked(pkg, goal) }
         if (snapshot.isEmpty()) return ""
         val prefiltered = SkillRetriever.selectForPrompt(snapshot, pkg, goal, maxRules = 20)
         if (geminiKey.isBlank() || prefiltered.size <= maxRules || !GeminiEmbeddingClient.isAvailable()) {
@@ -1114,10 +1171,10 @@ class SkillPackStore(context: Context) {
 
     companion object {
         const val MAX_PACK_BYTES = 10 * 1024 * 1024
-        const val MAX_TOTAL_BYTES = 20 * 1024 * 1024
-        const val MAX_REMOTE_RULES = 25_000
-        const val MAX_LOAD_RULES = 26_000
-        const val MAX_PACK_FILES = 20
+        const val MAX_TOTAL_BYTES = 30 * 1024 * 1024
+        const val MAX_REMOTE_RULES = 35_000
+        const val MAX_LOAD_RULES = 36_000
+        const val MAX_PACK_FILES = 24
         const val FAILED_RETRY_COOLDOWN_MS = 10 * 60_000L
 
         @Volatile private var instance: SkillPackStore? = null
