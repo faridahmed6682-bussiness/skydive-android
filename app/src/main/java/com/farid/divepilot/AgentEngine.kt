@@ -121,7 +121,7 @@ class AgentEngine(
                     if (qRes.ok) {
                         TokenTracker.recordZeroLlmHit(700L)
                         outcome = "done"
-                        overlay.showStatus("✅ শেষ")
+                        uiStatus("✅ শেষ")
                         log("✅ ${quick.reason}")
                         speak("হয়ে গেছে")
                         main.postDelayed({ overlay.hideStatus() }, 1800)
@@ -143,7 +143,7 @@ class AgentEngine(
                             if (dRes.ok) {
                                 TokenTracker.recordZeroLlmHit(850L)
                                 outcome = "done"
-                                overlay.showStatus("✅ ${directTap.reason}")
+                                uiStatus("✅ ${directTap.reason}")
                                 log("⚡ Direct Tap (0 LLM): ${directTap.reason} [${directTap.targetId}]")
                                 speak("হয়ে গেছে")
                                 main.postDelayed({ overlay.hideStatus() }, 1800)
@@ -166,7 +166,7 @@ class AgentEngine(
                     if (!hasFollowUpAction(goal)) {
                         TokenTracker.recordZeroLlmHit(1200L)
                         outcome = "done"
-                        overlay.showStatus("✅ $desc")
+                        uiStatus("✅ $desc")
                         log("✅ $desc")
                         speak("হয়ে গেছে")
                         main.postDelayed({ overlay.hideStatus() }, 1800)
@@ -186,7 +186,7 @@ class AgentEngine(
                 ) {
                     TokenTracker.recordZeroLlmHit(900L)
                     outcome = "done"
-                    overlay.showStatus("✅ $app খোলা হয়েছে")
+                    uiStatus("✅ $app খোলা হয়েছে")
                     log("✅ $app খোলা হয়েছে")
                     speak("$app খুলে দিয়েছি")
                     main.postDelayed({ overlay.hideStatus() }, 1800)
@@ -434,9 +434,10 @@ class AgentEngine(
                     val shot = cleanJpegForGrounding ?: run {
                         val cap = CaptureService.instance
                         if (cap != null && !blackFrame) {
-                            overlay.prepareForCapture()
+                            val needHide = !stealth() || settings.showBubble
+                            if (needHide) overlay.prepareForCapture()
                             val bmp = cap.captureBitmap()
-                            overlay.restoreAfterCapture()
+                            if (needHide) overlay.restoreAfterCapture()
                             if (bmp != null) {
                                 val j = ModelClient.screenshotBase64(bmp, emptyList())
                                 bmp.recycle()
@@ -461,7 +462,7 @@ class AgentEngine(
                     }
                 }
                 if (action.subgoal.isNotBlank()) {
-                    onStepUpdate(step, 0, goal, action.subgoal.take(30))
+                    notifyStep(step, 0, goal, action.subgoal.take(30))
                 }
                 if (action.action == "need_screenshot") {
                     if (b64 == null) {
@@ -856,7 +857,7 @@ class AgentEngine(
                             log("🛑 Batch থামানো হলো ($why) — আবার স্ক্রিন দেখে নিচ্ছি")
                             break
                         }
-                        if (regroundedNext.action in setOf("tap", "long_press", "type") &&
+                        if (regroundedNext.action in setOf("tap", "long_press") &&
                             (regroundedNext.x !in 0..1000 || regroundedNext.y !in 0..1000)
                         ) {
                             log("🛑 Batch থামানো হলো (ভুল coordinate) — আবার দেখছি")
@@ -971,26 +972,8 @@ class AgentEngine(
         return false
     }
 
-    private fun isNearBlack(bitmap: android.graphics.Bitmap): Boolean {
-        return try {
-            var dark = 0; var total = 0
-            val stepX = (bitmap.width / 16).coerceAtLeast(1)
-            val stepY = (bitmap.height / 16).coerceAtLeast(1)
-            var y = stepY / 2
-            while (y < bitmap.height) {
-                var x = stepX / 2
-                while (x < bitmap.width) {
-                    val px = bitmap.getPixel(x, y)
-                    val lum = (android.graphics.Color.red(px) + android.graphics.Color.green(px) +
-                        android.graphics.Color.blue(px)) / 3
-                    if (lum < 12) dark++
-                    total++; x += stepX
-                }
-                y += stepY
-            }
-            total > 0 && dark * 100 / total >= 92
-        } catch (_: Exception) { false }
-    }
+    private fun isNearBlack(bitmap: android.graphics.Bitmap): Boolean =
+        ModelClient.isNearBlack(bitmap)
 
     private fun hasFollowUpAction(goal: String): Boolean {
         val low = goal.lowercase()
@@ -1011,8 +994,8 @@ class AgentEngine(
         val a11y = PilotAccessibilityService.instance ?: return false
         val t0 = System.currentTimeMillis()
         log("⚡ Macro চালু (${macro.steps.size} ধাপ): ${macro.goal}")
-        overlay.showStatus("⚡ Macro: ${macro.goal.take(26)}", showStop = true)
-        onStepUpdate(1, macro.steps.size, goal, "⚡ Macro replay")
+        uiStatus("⚡ Macro: ${macro.goal.take(26)}", showStop = true)
+        notifyStep(1, macro.steps.size, goal, "⚡ Macro replay")
         for ((idx, step) in macro.steps.withIndex()) {
             if (stopRequested) return false
             val liveElems = a11y.screenElements()
@@ -1031,7 +1014,7 @@ class AgentEngine(
                     return false
                 }
             }
-            if (action.x in 0..1000 && action.y in 0..1000 &&
+            if (!stealth() && action.x in 0..1000 && action.y in 0..1000 &&
                 action.action in setOf("tap", "long_press", "type")
             ) {
                 val label = if (settings.debugOverlay) step.targetLabel.take(30) else ""
@@ -1040,9 +1023,9 @@ class AgentEngine(
                 overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
             }
             val before = a11y.screenText()
-            onStepUpdate(idx + 1, macro.steps.size, goal, "⚡ ${step.targetLabel.ifBlank { step.action }}")
+            notifyStep(idx + 1, macro.steps.size, goal, "⚡ ${step.targetLabel.ifBlank { step.action }}")
             val res = execute(action, a11y, w, h)
-            overlay.hideMarker()
+            if (!stealth()) overlay.hideMarker()
             if (!res.ok) {
                 log("⚠️ Macro ধাপ ${idx + 1} ব্যর্থ — AI মোডে যাচ্ছি")
                 macroStore.recordReplayOutcome(macro.id, false, System.currentTimeMillis() - t0)
@@ -1055,7 +1038,7 @@ class AgentEngine(
         macroStore.recordReplayOutcome(macro.id, true, elapsed)
         TokenTracker.recordZeroLlmHit(macro.steps.size * 650L)
         outcome = "done"
-        overlay.showStatus("✅ Macro শেষ (${elapsed}ms)")
+        uiStatus("✅ Macro শেষ (${elapsed}ms)")
         log("✅ Macro সম্পন্ন (${elapsed}ms, 0 LLM call)")
         speak("হয়ে গেছে")
         main.postDelayed({ overlay.hideStatus() }, 1800)

@@ -139,13 +139,18 @@ class CaptureService : Service() {
     }
 
     private val bitmapLock = Any()
+    private val captureCallLock = Any()
     private val frameLock = Object()
     @Volatile private var frameSeq = 0L
     @Volatile private var lastBitmap: Bitmap? = null
     @Volatile var lastFrameAtMs: Long = 0
 
     /** Latest frame as a Bitmap; wakes immediately on new frame and quickly reuses recent static frame. */
-    fun captureBitmap(): Bitmap? {
+    fun captureBitmap(): Bitmap? = synchronized(captureCallLock) {
+        captureBitmapLocked()
+    }
+
+    private fun captureBitmapLocked(): Bitmap? {
         val haveRecentFallback = synchronized(bitmapLock) {
             val lb = lastBitmap
             lb != null && !lb.isRecycled && projection != null &&
@@ -173,18 +178,19 @@ class CaptureService : Service() {
                         else Bitmap.createBitmap(bmp, 0, 0, imgW, imgH)
                     if (cropped !== bmp) bmp.recycle()
                     val snapshot = cropped.copy(Bitmap.Config.ARGB_8888, false)
+                    var readerClosed = false
                     synchronized(bitmapLock) {
                         if (imageReader == null) {
                             snapshot?.recycle()
                             cropped.recycle()
-                            return null
-                        }
-                        if (snapshot != null) {
+                            readerClosed = true
+                        } else if (snapshot != null) {
                             lastBitmap?.recycle()
                             lastBitmap = snapshot
                             lastFrameAtMs = System.currentTimeMillis()
                         }
                     }
+                    if (readerClosed) return null
                     return cropped
                 } catch (_: Exception) {
                     return null

@@ -169,7 +169,17 @@ class MainActivity : ComponentActivity() {
             if (engine.isRunning() && engine.steer(instruction)) {
                 "নির্দেশটা চলমান কাজে পাঠানো হয়েছে।"
             } else {
-                val started = startGoal(instruction)
+                val latch = CountDownLatch(1)
+                var started = "কাজ শুরু করা যায়নি"
+                runOnUiThread {
+                    try {
+                        updateState { it.copy(goalText = instruction) }
+                        started = startGoal(instruction)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                latch.await(5, TimeUnit.SECONDS)
                 "আগের কাজ চলছিল না, তাই নতুন কাজ শুরু করেছি: $started"
             }
         }
