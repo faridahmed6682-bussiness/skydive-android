@@ -8,6 +8,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -70,7 +72,7 @@ import com.farid.divepilot.ui.theme.PilotEmerald
 import com.farid.divepilot.ui.theme.PilotInk
 import com.farid.divepilot.ui.theme.PilotMuted
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ModelsTab(
     state: DivePilotUiState,
@@ -207,31 +209,38 @@ fun ModelsTab(
                     )
                 }
                 Text(
-                    "একটা কাজ না করলে অন্য Live মডেলে (gemini-3.8-live ↔ gemini-4-live ↔ gemini-live-1) নিজে থেকে সুইচ করবে।",
+                    "একটা কাজ না করলে অন্য Live মডেলে (4 Live → 3.8 Live → 3.8 Thinking → 2.5 Native Audio → Live 1) নিজে থেকে সুইচ করবে।",
                     style = MaterialTheme.typography.bodySmall,
                     color = PilotMuted
                 )
                 val activeLive = state.liveModel.trim().removePrefix("models/")
                     .ifBlank { com.farid.divepilot.LiveProtocol.DEFAULT_MODEL }
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     com.farid.divepilot.LiveProtocol.SUPPORTED_MODELS.forEach { m ->
                         val selected = activeLive == m
+                        val chipLabel = when (m) {
+                            "gemini-4-live" -> "4 Live"
+                            "gemini-3.8-live" -> "3.8 Live"
+                            "gemini-3.8-live-extended-thinking" -> "3.8 Thinking"
+                            "gemini-2.5-flash-native-audio-preview-12-2025" -> "2.5 Native Audio (1M)"
+                            "gemini-live-1" -> "Live 1 (20/day)"
+                            else -> m.removePrefix("gemini-")
+                        }
                         FilterChip(
                             selected = selected,
                             onClick = { actions.onSelectLiveModel(m) },
                             label = {
                                 Text(
-                                    text = m.removePrefix("gemini-"),
+                                    text = chipLabel,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("live_model_chip_$m")
+                            modifier = Modifier.testTag("live_model_chip_$m")
                         )
                     }
                 }
@@ -734,11 +743,11 @@ fun ModelsTab(
                     )
                     Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Dual-Model Grounding (UI-TARS)", style = MaterialTheme.typography.titleMedium)
+                        Text("Dual-Model Grounding (Robotics ER 2 / UI-TARS)", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            if (state.groundingEnabled && state.groundingBaseUrl.isNotBlank())
-                                "চালু — ${state.groundingModel}"
-                            else "Planner + আলাদা Grounding মডেলে নির্ভুল (x,y) ট্যাপ",
+                            if (state.groundingEnabled)
+                                "চালু — ${state.groundingModel.ifBlank { "gemini-robotics-er-2-preview" }}"
+                            else "আনলেবেল্ড বাটন বা Canvas স্ক্রিনে নির্ভুল (x,y) ট্যাপ",
                             style = MaterialTheme.typography.bodySmall,
                             color = PilotMuted
                         )
@@ -769,10 +778,22 @@ fun ModelsTab(
                             )
                         }
                         Text(
-                            "অনিশ্চিত ট্যাপ বা NO_CHANGE হলে আলাদা ভিশন মডেল (UI-TARS-1.5 / AutoGLM-Phone-9B) সঠিক x,y বের করবে।",
+                            "অনিশ্চিত ট্যাপ বা NO_CHANGE হলে আলাদা পয়েন্টিং মডেল (Gemini Robotics ER 2 বা UI-TARS) সঠিক x,y বের করবে। URL খালি রাখলে ও Gemini key থাকলে অটো Robotics ER 2 চলবে।",
                             style = MaterialTheme.typography.bodySmall,
                             color = PilotMuted
                         )
+                        OutlinedButton(
+                            onClick = {
+                                groundingEnabled = true
+                                groundingUrl = "https://generativelanguage.googleapis.com/v1beta/openai"
+                                groundingModel = "gemini-robotics-er-2-preview"
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("grounding_preset_robotics_button")
+                        ) { Text("Gemini Robotics ER 2 সেট করুন") }
                         OutlinedTextField(
                             value = groundingUrl,
                             onValueChange = { groundingUrl = it },

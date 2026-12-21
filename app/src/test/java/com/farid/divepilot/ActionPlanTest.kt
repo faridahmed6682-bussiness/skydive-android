@@ -124,7 +124,10 @@ class LiveAndFailoverTest {
     @Test fun liveModelCandidatesAndMinimalSetupAndWsAuth() {
         assertTrue("gemini-3.8-live" in LiveProtocol.SUPPORTED_MODELS)
         assertTrue("gemini-4-live" in LiveProtocol.SUPPORTED_MODELS)
+        assertTrue("gemini-3.8-live-extended-thinking" in LiveProtocol.SUPPORTED_MODELS)
+        assertTrue("gemini-2.5-flash-native-audio-preview-12-2025" in LiveProtocol.SUPPORTED_MODELS)
         assertTrue("gemini-live-1" in LiveProtocol.SUPPORTED_MODELS)
+        assertEquals("gemini-live-1", LiveProtocol.SUPPORTED_MODELS.last())
 
         val from38 = LiveProtocol.modelCandidates("models/gemini-3.8-live")
         assertEquals("gemini-3.8-live", from38.first())
@@ -887,11 +890,28 @@ class GeminiKeyResolverTest {
         )
 
         val geminiPresetModels = Presets.all.filter { it.baseUrl.contains("generativelanguage.googleapis.com") }.map { it.model }
-        assertTrue("gemini-helium" in geminiPresetModels)
+        val expectedGeminiModels = listOf(
+            "gemini-helium",
+            "gemma-4-26b-a4b-it",
+            "gemma-4-31b-it",
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash-lite",
+            "gemini-robotics-er-2-preview"
+        )
         val geminiProvider = FreeProviders.all.first { it.id == "gemini" }
-        assertTrue(geminiProvider.models.any { it.second == "gemini-helium" })
-        assertTrue("gemini-helium" in geminiProvider.visionModels)
+        expectedGeminiModels.forEach { m ->
+            assertTrue("$m missing from Presets", m in geminiPresetModels)
+            assertTrue("$m missing from FreeProviders", geminiProvider.models.any { it.second == m })
+            assertTrue("$m missing from visionModels", m in geminiProvider.visionModels)
+        }
         assertEquals(0, TierLaneSelector.plannerStrengthRank("gemini-helium"))
+        assertEquals(1, TierLaneSelector.plannerStrengthRank("gemini-robotics-er-2-preview"))
+        assertEquals(3, TierLaneSelector.workerSpeedRank("gemini-robotics-er-2-preview"))
+        assertEquals(1, TierLaneSelector.plannerStrengthRank("gemini-3-flash-preview"))
+        assertEquals(1, TierLaneSelector.workerSpeedRank("gemini-3-flash-preview"))
+        assertEquals(0, TierLaneSelector.workerSpeedRank("gemma-4-26b-a4b-it"))
+        assertEquals(1, TierLaneSelector.plannerStrengthRank("gemma-4-31b-it"))
+        assertEquals("gemini-3.5-flash-lite", Presets.all.first().model)
 
         val groqModels = Presets.all.filter { it.baseUrl.contains("api.groq.com") }.map { it.model }
         assertTrue("qwen/qwen3.8-27b" in groqModels)
@@ -1767,6 +1787,84 @@ class AccuracyUpgradesTest {
         assertTrue(unmarked.isNotEmpty())
         assertTrue(unmarked.all { it.x in 0..1000 && it.y in 0..1000 })
         assertTrue(unmarked.none { it.x in unrelatedNext.left..unrelatedNext.right && it.y in unrelatedNext.top..unrelatedNext.bottom })
+    }
+}
+
+class FreeTierRoutingAndServicesTest {
+    @Test fun payloadAwareWorkerRoutingSeparatesGemmaAndFlashLite() {
+        val gemBase = "https://generativelanguage.googleapis.com/v1beta/openai"
+        val flashLite = ModelLane("Gemini 3.5 Lite", gemBase, "gemini-3.5-flash-lite", "k1", vision = true, priority = 5)
+        val gemma26b = ModelLane("Gemma 4 26B", gemBase, "gemma-4-26b-a4b-it", "k1", vision = true, priority = 5)
+        val all = listOf(flashLite, gemma26b)
+
+        // Compact text-only step -> prefer 14.4K RPD Gemma 4 26B
+        val compactOrder = TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 800)
+        assertEquals("gemma-4-26b-a4b-it", compactOrder.first().model)
+
+        // Screenshot step -> prefer 250K TPM Flash-Lite
+        val imageOrder = TierLaneSelector.selectWorkerLanes(all, requireVision = true, hasImage = true, estimatedChars = 800)
+        assertEquals("gemini-3.5-flash-lite", imageOrder.first().model)
+
+        // Heavy text context (>10K chars) -> prefer 250K TPM Flash-Lite
+        val heavyTextOrder = TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 14_000)
+        assertEquals("gemini-3.5-flash-lite", heavyTextOrder.first().model)
+    }
+
+    @Test fun decisionProtocolBuildsPayloadsAndParsesNoulProbability() {
+        val action = AgentAction("tap", x = 500, y = 700, reason = "Confirm payment")
+        val safetyJson = DecisionProtocol.buildSafetyPayload(
+            model = "gemini-decision-2",
+            goal = "Pay electricity bill",
+            action = action,
+            targetText = "Pay Now",
+            screenSnippet = "Total: 1200 BDT"
+        )
+        assertTrue(safetyJson.contains("\"gemini-decision-2\""))
+        assertTrue(safetyJson.contains("\"type\":\"noul\""))
+        assertTrue(safetyJson.contains("is_risky_action"))
+
+        val directResp = """{"answers":{"is_risky_action":{"noul":0.92,"confidence":0.95}}}"""
+        assertEquals(0.92, DecisionProtocol.parseNoulProbability(directResp, "is_risky_action")!!, 0.001)
+
+        val nestedResp = """{"answers":{"goal_done":{"noul":{"probability":0.11}}}}"""
+        assertEquals(0.11, DecisionProtocol.parseNoulProbability(nestedResp, "goal_done")!!, 0.001)
+
+        assertNull(DecisionProtocol.parseNoulProbability("""{"answers":{"other":{"noul":0.5}}}""", "goal_done"))
+        assertTrue(DecisionDoneResult(0.95, "gemini-decision-2", 50).clearlyDone)
+        assertTrue(DecisionDoneResult(0.08, "gemini-decision-2", 50).clearlyNotDone)
+    }
+
+    @Test fun embeddingMathAndSemanticSkillBoost() {
+        val vecA = EmbeddingMath.parseEmbeddingValues("""{"embedding":{"values":[1.0, 0.0, 0.0]}}""")
+        assertNotNull(vecA)
+        assertEquals(1.0f, EmbeddingMath.cosineSimilarity(vecA!!, floatArrayOf(1f, 0f, 0f)), 0.001f)
+        assertEquals(0.0f, EmbeddingMath.cosineSimilarity(vecA, floatArrayOf(0f, 1f, 0f)), 0.001f)
+
+        val r1 = SkillRule("s1", "*", listOf("misc"), "Open the menu drawer first", source = "remote")
+        val r2 = SkillRule("s2", "*", listOf("misc"), "Tap the overflow dots to save draft", source = "remote")
+        val scores = EmbeddingMath.scoreCandidates(
+            vecA,
+            mapOf("s1" to floatArrayOf(0f, 1f, 0f), "s2" to floatArrayOf(0.99f, 0.1f, 0f))
+        )
+        val ranked = SkillRetriever.selectForPrompt(listOf(r1, r2), "com.example.app", "store message", maxRules = 2, semanticScores = scores)
+        assertEquals("s2", ranked.first().id)
+    }
+
+    @Test fun transcribeProtocolSetupWavHeaderAndExtraction() {
+        val setup = TranscribeProtocol.setupJson("bn-BD")
+        assertTrue(setup.contains("models/gemini-transcribe-live-1"))
+        assertTrue(setup.contains("bn-BD"))
+        assertTrue(setup.contains("\"mode\":\"SMART\""))
+
+        val wav = TranscribeProtocol.wrapPcm16AsWav(ByteArray(320))
+        assertEquals(364, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+
+        val transcript = TranscribeProtocol.extractTranscript(
+            """{"serverContent":{"inputTranscription":{"text":"ফেসবুকে নোটিফিকেশন দেখাও"}}}"""
+        )
+        assertEquals("ফেসবুকে নোটিফিকেশন দেখাও", transcript)
     }
 }
 

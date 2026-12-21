@@ -330,12 +330,13 @@ class AgentEngine(
                     val realSize = a11y.realScreenSize()
                     w = realSize.first; h = realSize.second
                     blackFrame = isNearBlack(bitmap)
+                    val effGroundingUrl = settings.effectiveGroundingBaseUrl()
                     val needCleanShot = !blackFrame && (
                         (!richTree && settings.omniParserUrl.isNotBlank()) ||
-                            (settings.groundingEnabled && settings.groundingBaseUrl.isNotBlank())
+                            (settings.groundingEnabled && effGroundingUrl.isNotBlank())
                         )
                     val rawJpeg = if (needCleanShot) ModelClient.screenshotBase64(bitmap, emptyList()) else null
-                    if (settings.groundingEnabled && settings.groundingBaseUrl.isNotBlank() && !blackFrame) {
+                    if (settings.groundingEnabled && effGroundingUrl.isNotBlank() && !blackFrame) {
                         cleanJpegForGrounding = rawJpeg
                     }
                     if (!blackFrame && !richTree) {
@@ -393,11 +394,12 @@ class AgentEngine(
                     beforePkg,
                     isStuck = loopGuard.isStuck || lastNoChange,
                     goal = goal
-                ) + skillPackStore.promptBlock(beforePkg, activeGoalForSkills)
+                ) + skillPackStore.promptBlockWithEmbeddings(beforePkg, activeGoalForSkills, settings.geminiKey())
                 val chatBlock = if (ChatContextAnalyzer.isChatGoal(goal, beforePkg, screenElems)) {
                     ChatContextAnalyzer.toPromptBlock(ChatContextAnalyzer.extractThread(screenElems))
                 } else ""
                 val blacklistBlock = blacklist.promptBlock(screenSig)
+                val stepEstimatedChars = uiPayload.length + promptHistory.sumOf { it.length } + skillBlock.length + chatBlock.length
                 val stepLanes = if (usedPlannerThisStep) {
                     TierLaneSelector.selectPlannerLanes(
                         settings.lanes(), settings.plannerModel, settings.strictVisionRouting
@@ -406,7 +408,9 @@ class AgentEngine(
                     TierLaneSelector.selectWorkerLanes(
                         settings.lanes(), settings.workerModel,
                         requireVision = b64 != null,
-                        strictVision = settings.strictVisionRouting
+                        strictVision = settings.strictVisionRouting,
+                        hasImage = b64 != null,
+                        estimatedChars = stepEstimatedChars
                     )
                 }
                 val tierTag = if (usedPlannerThisStep) "Planner" else "Worker"
@@ -448,9 +452,11 @@ class AgentEngine(
                 } else emptyList()
                 var action = ActionParser.resolveTarget(rawAction, combinedElems)
                 val timingTag = if (usedMs > 0) " [$tierTag • ${usedMs}ms • $usedLane]" else " [$tierTag]"
-                // Dual-Model Split: optional dedicated Grounding lane (UI-TARS / AutoGLM) refines uncertain taps.
+                // Dual-Model Split: optional dedicated Grounding lane (Gemini Robotics ER 2 / UI-TARS / AutoGLM).
                 var visuallyGrounded = false
-                if (settings.groundingEnabled && settings.groundingBaseUrl.isNotBlank() &&
+                val groundingUrl = settings.effectiveGroundingBaseUrl()
+                val groundingModelName = settings.effectiveGroundingModel()
+                if (settings.groundingEnabled && groundingUrl.isNotBlank() &&
                     GroundingClient.shouldGround(action, lastNoChange)
                 ) {
                     val useZoomCrop = lastNoChange && action.x in 0..1000 && action.y in 0..1000
@@ -489,9 +495,9 @@ class AgentEngine(
                     if (!shot.isNullOrBlank()) {
                         val instruction = action.reason.ifBlank { action.subgoal.ifBlank { goal } }
                         val grounded = GroundingClient.refineCoordinate(
-                            baseUrl = settings.groundingBaseUrl,
+                            baseUrl = groundingUrl,
                             apiKey = settings.groundingKey(),
-                            model = settings.groundingModel,
+                            model = groundingModelName,
                             instruction = instruction,
                             cleanJpegBase64 = shot
                         )
@@ -502,7 +508,7 @@ class AgentEngine(
                                 )
                             } else grounded.x to grounded.y
                             val tag = if (zoomCropInfo != null) "Zoom-Crop Grounding" else "Grounding"
-                            log("🎯 $tag: (${action.x},${action.y}) → ($finalX,$finalY) [${grounded.elapsedMs}ms]")
+                            log("🎯 $tag ($groundingModelName): (${action.x},${action.y}) → ($finalX,$finalY) [${grounded.elapsedMs}ms]")
                             action = action.copy(x = finalX, y = finalY, targetId = "")
                             visuallyGrounded = true
                         }
@@ -596,44 +602,69 @@ class AgentEngine(
                             step++
                             continue
                         }
-                        // Planner Tier final verification before accepting done (up to 2 rejections per screen).
+                        // Fast zero-output-token pre-verifier (Gemini Decision 2/1, 20K RPD) before 20 RPD Planner.
                         val canVerify = !usedPlannerThisStep && plannerLanes.isNotEmpty() &&
                             (screenSig != lastVerifySig || verifyRejectCount < 2)
                         if (canVerify) {
                             val liveAfter = a11y.screenElements()
-                            val verifyShot = if (CaptureService.instance != null && !blackFrame) {
-                                val cap = CaptureService.instance!!
-                                val needHide = !stealth() || settings.showBubble
-                                if (needHide) overlay.prepareForCapture()
-                                val bmp = cap.captureBitmap()
-                                if (needHide) overlay.restoreAfterCapture()
-                                if (bmp != null) {
-                                    val j = ModelClient.screenshotBase64(bmp, liveAfter, maxDetail = true)
-                                    bmp.recycle()
-                                    j
-                                } else b64
-                            } else b64
-                            val verdict = ModelClient.verifyGoalCompletion(
-                                plannerLanes = TierLaneSelector.selectPlannerLanes(
-                                    settings.lanes(), settings.plannerModel, settings.strictVisionRouting
-                                ),
-                                goal = goal,
-                                planBlock = plan.promptBlock(),
-                                screenText = liveAfter.joinToString("\n") { it.toPromptLine() },
-                                jpegBase64 = verifyShot,
-                                recentHistory = history,
-                                isStopped = { stopRequested }
-                            )
-                            if (verdict != null && !verdict.verified && !stopRequested) {
+                            val liveAfterText = liveAfter.joinToString("\n") { it.toPromptLine() }
+                            val gemKey = settings.geminiKey()
+                            val fastDecision = if (gemKey.isNotBlank() && GeminiDecisionClient.isAvailable()) {
+                                GeminiDecisionClient.evaluateDoneCheck(
+                                    apiKey = gemKey,
+                                    goal = goal,
+                                    planBlock = plan.promptBlock(),
+                                    screenSnippet = liveAfterText,
+                                    recentHistory = history
+                                )
+                            } else null
+                            if (fastDecision != null && fastDecision.clearlyNotDone && !stopRequested) {
                                 lastVerifySig = screenSig
                                 verifyRejectCount++
                                 forceScreenshot = CaptureService.instance != null
                                 forcePlannerNext = true
-                                val hint = verdict.nextHint.ifBlank { verdict.reason }
-                                history.add("VERIFIER REJECTED done: goal NOT visibly complete yet. ${hint}")
-                                log("🔎 Verifier: কাজ এখনও বাকি — চালিয়ে যাচ্ছি ($hint)")
+                                history.add("DECISION VERIFIER REJECTED done (prob=${"%.2f".format(fastDecision.probability)}): goal is NOT complete yet.")
+                                log("⚡ Decision Verifier (${fastDecision.model}): কাজ বাকি (${(fastDecision.probability * 100).toInt()}%) • ${fastDecision.elapsedMs}ms")
                                 step++
                                 continue
+                            }
+                            if (fastDecision != null && fastDecision.clearlyDone) {
+                                log("⚡ Decision Verifier (${fastDecision.model}): কাজ সম্পন্ন (${(fastDecision.probability * 100).toInt()}%) • ${fastDecision.elapsedMs}ms")
+                            } else {
+                                val verifyShot = if (CaptureService.instance != null && !blackFrame) {
+                                    val cap = CaptureService.instance!!
+                                    val needHide = !stealth() || settings.showBubble
+                                    if (needHide) overlay.prepareForCapture()
+                                    val bmp = cap.captureBitmap()
+                                    if (needHide) overlay.restoreAfterCapture()
+                                    if (bmp != null) {
+                                        val j = ModelClient.screenshotBase64(bmp, liveAfter, maxDetail = true)
+                                        bmp.recycle()
+                                        j
+                                    } else b64
+                                } else b64
+                                val verdict = ModelClient.verifyGoalCompletion(
+                                    plannerLanes = TierLaneSelector.selectPlannerLanes(
+                                        settings.lanes(), settings.plannerModel, settings.strictVisionRouting
+                                    ),
+                                    goal = goal,
+                                    planBlock = plan.promptBlock(),
+                                    screenText = liveAfterText,
+                                    jpegBase64 = verifyShot,
+                                    recentHistory = history,
+                                    isStopped = { stopRequested }
+                                )
+                                if (verdict != null && !verdict.verified && !stopRequested) {
+                                    lastVerifySig = screenSig
+                                    verifyRejectCount++
+                                    forceScreenshot = CaptureService.instance != null
+                                    forcePlannerNext = true
+                                    val hint = verdict.nextHint.ifBlank { verdict.reason }
+                                    history.add("VERIFIER REJECTED done: goal NOT visibly complete yet. $hint")
+                                    log("🔎 Verifier: কাজ এখনও বাকি — চালিয়ে যাচ্ছি ($hint)")
+                                    step++
+                                    continue
+                                }
                             }
                         }
                         outcome = "done"
@@ -760,9 +791,25 @@ class AgentEngine(
                     step++
                     continue
                 }
-                val needsGate = settings.approveEveryTap && execAction.action in setOf("tap", "long_press", "type") ||
+                var needsGate = settings.approveEveryTap && execAction.action in setOf("tap", "long_press", "type") ||
                     SafetyGate.needsApproval(execAction, goal, targetText) ||
                     (execAction.action == "type" && a11y.focusedIsPassword())
+                if (!needsGate && execAction.action in setOf("tap", "long_press", "type", "enter") &&
+                    (targetText.isNotBlank() || execAction.reason.isNotBlank()) &&
+                    settings.geminiKey().isNotBlank() && GeminiDecisionClient.isAvailable()
+                ) {
+                    val decision = GeminiDecisionClient.evaluateSafetyGate(
+                        apiKey = settings.geminiKey(),
+                        goal = goal,
+                        action = execAction,
+                        targetText = targetText.ifBlank { targetElemPre?.label.orEmpty() },
+                        screenSnippet = uiPayload
+                    )
+                    if (decision != null && decision.isRisky) {
+                        needsGate = true
+                        log("🛡️ Decision Guard (${decision.model}): ঝুঁকিপূর্ণ ধাপ শনাক্ত (${(decision.probability * 100).toInt()}%) — অনুমতি চাইছি")
+                    }
+                }
                 if (!stealth() && execAction.x in 0..1000 && execAction.y in 0..1000 &&
                     execAction.action in setOf("tap", "long_press", "type")
                 ) {

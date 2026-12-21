@@ -31,8 +31,10 @@ import java.util.concurrent.atomic.AtomicInteger
 object LiveProtocol {
     const val DEFAULT_MODEL = "gemini-4-live"
     val SUPPORTED_MODELS = listOf(
-        "gemini-3.8-live",
         "gemini-4-live",
+        "gemini-3.8-live",
+        "gemini-3.8-live-extended-thinking",
+        "gemini-2.5-flash-native-audio-preview-12-2025",
         "gemini-live-1"
     )
 

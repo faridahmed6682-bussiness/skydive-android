@@ -150,7 +150,7 @@ object TierLaneSelector {
         val m = model.lowercase()
         return when {
             "helium" in m || "gemini-4" in m || "pro" in m || "120b" in m -> 0
-            "gemini-3.8" in m || "maverick" in m || "31b" in m || "super-vl" in m || "glm-4.6v" in m -> 1
+            "gemini-3.8" in m || "gemini-3-flash" in m || "robotics-er" in m || "maverick" in m || "31b" in m || "super-vl" in m || "glm-4.6v" in m -> 1
             "gemini-3.6" in m || "qwen3.8" in m || "26b" in m || "scout" in m || "autoglm" in m -> 2
             "flash-lite" in m -> 3
             else -> 4
@@ -161,9 +161,9 @@ object TierLaneSelector {
         val m = model.lowercase()
         return when {
             "flash-lite" in m || "scout" in m || "26b" in m -> 0
-            "gemini-3.6" in m || "qwen3.8" in m || "glm-4.6v" in m || "flash" in m -> 1
+            "gemini-3.6" in m || "qwen3.8" in m || "glm-4.6v" in m || "gemini-3-flash" in m || "flash" in m -> 1
             "gemini-3.8" in m || "maverick" in m || "31b" in m -> 2
-            "helium" in m || "gemini-4" in m || "120b" in m || "pro" in m -> 3
+            "helium" in m || "gemini-4" in m || "robotics-er" in m || "120b" in m || "pro" in m -> 3
             else -> 4
         }
     }
@@ -184,20 +184,42 @@ object TierLaneSelector {
         )
     }
 
+    /**
+     * Google AI Studio free-tier Gemma 4 26B/31B offer 14.4K RPD each but only 16K TPM.
+     * Prefer 250K TPM Flash-Lite models when screenshots or large context payloads are attached.
+     */
+    fun isLowTpmModel(model: String, baseUrl: String = ""): Boolean {
+        val m = model.lowercase()
+        val isGeminiDirect = baseUrl.isBlank() || baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+        return isGeminiDirect && "gemma-4" in m
+    }
+
     fun selectWorkerLanes(
         allLanes: List<ModelLane>,
         preferredModel: String = "",
         requireVision: Boolean = false,
-        strictVision: Boolean = true
+        strictVision: Boolean = true,
+        hasImage: Boolean = requireVision,
+        estimatedChars: Int = 0
     ): List<ModelLane> {
         val pool = if (requireVision && strictVision) {
             allLanes.filter { it.vision }.ifEmpty { allLanes }
         } else allLanes
         val pref = preferredModel.trim().lowercase()
+        val heavyPayload = hasImage || estimatedChars > 10_000
         return pool.sortedWith(
             compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
                 .thenBy { if (requireVision && !it.vision) 1 else 0 }
                 .thenBy { if (it.priority >= 200) 1 else 0 }
+                .thenBy {
+                    val lowTpm = isLowTpmModel(it.model, it.baseUrl)
+                    when {
+                        heavyPayload && lowTpm -> 1
+                        !heavyPayload && lowTpm -> 0
+                        heavyPayload && !lowTpm -> 0
+                        else -> 1
+                    }
+                }
                 .thenBy { workerSpeedRank(it.model) }
                 .thenBy { it.priority }
         )
@@ -226,7 +248,17 @@ object FreeProviders {
             "Gemini 4 Hydrogen" to "gemini-4-hydrogen",
             "Gemini Helium" to "gemini-helium",
             "Gemini 3.6 Flash" to "gemini-3.6-flash",
-            "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite"), 5, vision = true, visionModels = setOf("gemini-3.5-flash-lite","gemini-3.8-flash","gemini-4-hydrogen","gemini-helium","gemini-3.6-flash","gemini-3.1-flash-lite")),
+            "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite",
+            "Gemma 4 26B A4B (14.4K/day)" to "gemma-4-26b-a4b-it",
+            "Gemma 4 31B (14.4K/day)" to "gemma-4-31b-it",
+            "Gemini 3 Flash" to "gemini-3-flash-preview",
+            "Gemini 2.5 Flash-Lite" to "gemini-2.5-flash-lite",
+            "Gemini Robotics ER 2" to "gemini-robotics-er-2-preview"), 5, vision = true, visionModels = setOf(
+                "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen",
+                "gemini-helium", "gemini-3.6-flash", "gemini-3.1-flash-lite",
+                "gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-3-flash-preview",
+                "gemini-2.5-flash-lite", "gemini-robotics-er-2-preview"
+            )),
         FreeProvider("zai", "Z.ai GLM", "https://api.z.ai/api/paas/v4", listOf(
             "Z.ai GLM-4.7 Flash" to "glm-4.7-flash",
             "Z.ai GLM-4.5 Flash" to "glm-4.5-flash",
@@ -305,6 +337,36 @@ object Presets {
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "gemini-3.1-flash-lite",
             "হালকা ও দ্রুত free tier।"
+        ),
+        ModelPreset(
+            "Gemma 4 26B A4B (14.4K/day)",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemma-4-26b-a4b-it",
+            "দৈনিক ১৪.৪K free কল (১৬K TPM) — ছোট/Token-Saver ধাপের জন্য সেরা।"
+        ),
+        ModelPreset(
+            "Gemma 4 31B (14.4K/day)",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemma-4-31b-it",
+            "দৈনিক ১৪.৪K free কল (১৬K TPM) — শক্তিশালী রিজনিং ও ছোট ট্রি ধাপের জন্য।"
+        ),
+        ModelPreset(
+            "Gemini 3 Flash (free)",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-3-flash-preview",
+            "কঠিন স্ক্রিন ও পরিকল্পনার জন্য; free limit ~২০/দিন (২৫০K TPM)।"
+        ),
+        ModelPreset(
+            "Gemini 2.5 Flash-Lite (free)",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-2.5-flash-lite",
+            "দ্রুত ব্যাকআপ মডেল (~১০ RPM, ~২০/দিন, ২৫০K TPM)।"
+        ),
+        ModelPreset(
+            "Gemini Robotics ER 2 (pointing)",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-robotics-er-2-preview",
+            "জটিল স্ক্রিনে সঠিক ট্যাপ/পয়েন্টিংয়ের জন্য বিশেষায়িত (~২০/দিন)।"
         ),
         ModelPreset(
             "Groq Cloud • Qwen 3.8 27B (vision, fast)",
@@ -456,10 +518,22 @@ class Settings(context: Context) {
         get() = prefs.getString("groundingBaseUrl", "") ?: ""
         set(v) = prefs.edit().putString("groundingBaseUrl", v.trim()).apply()
     var groundingModel: String
-        get() = prefs.getString("groundingModel", "UI-TARS-1.5-7B") ?: "UI-TARS-1.5-7B"
+        get() = prefs.getString("groundingModel", "gemini-robotics-er-2-preview") ?: "gemini-robotics-er-2-preview"
         set(v) = prefs.edit().putString("groundingModel", v.trim()).apply()
     fun saveGroundingKey(key: String) { saveEncrypted("groundingKeyEnc", key) }
-    fun groundingKey(): String = readEncrypted("groundingKeyEnc").ifBlank { apiKey() }
+    fun effectiveGroundingBaseUrl(): String =
+        groundingBaseUrl.ifBlank {
+            if (geminiKey().isNotBlank()) "https://generativelanguage.googleapis.com/v1beta/openai" else ""
+        }
+    fun effectiveGroundingModel(): String =
+        groundingModel.ifBlank { "gemini-robotics-er-2-preview" }
+    fun groundingKey(): String {
+        val dedicated = readEncrypted("groundingKeyEnc")
+        if (dedicated.isNotBlank()) return dedicated
+        return if (effectiveGroundingBaseUrl().contains("generativelanguage.googleapis.com", ignoreCase = true)) {
+            geminiKey().ifBlank { apiKey() }
+        } else apiKey()
+    }
     fun hasGroundingKey(): Boolean = readEncrypted("groundingKeyEnc").isNotBlank()
 
     var serverBaseUrl: String

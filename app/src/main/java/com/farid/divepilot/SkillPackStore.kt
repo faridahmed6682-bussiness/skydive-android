@@ -494,7 +494,8 @@ object SkillRetriever {
         rules: List<SkillRule>,
         pkg: String,
         goal: String,
-        maxRules: Int = 5
+        maxRules: Int = 5,
+        semanticScores: Map<String, Float> = emptyMap()
     ): List<SkillRule> {
         if (rules.isEmpty() || maxRules <= 0) return emptyList()
         val lowPkg = pkg.trim().lowercase()
@@ -506,26 +507,27 @@ object SkillRetriever {
                 r.pkgPrefix == "*" || (lowPkg.isNotBlank() && lowPkg.startsWith(r.pkgPrefix, ignoreCase = true))
             }
             .map { r ->
-                var score = 0
-                score += if (r.pkgPrefix == "*") 2 else 12
+                var score = 0f
+                score += if (r.pkgPrefix == "*") 2f else 12f
                 score += when (r.source) {
-                    "custom" -> 6
-                    "learned" -> 4 + r.successCount.coerceAtMost(5)
-                    else -> 2
+                    "custom" -> 6f
+                    "learned" -> (4 + r.successCount.coerceAtMost(5)).toFloat()
+                    else -> 2f
                 }
                 if (goalTokens.isNotEmpty()) {
                     val tagMatches = r.intentTags.count { tag ->
                         goalTokens.any { gt -> gt == tag || gt.contains(tag) || tag.contains(gt) }
                     }
-                    score += tagMatches * 5
+                    score += tagMatches * 5f
                     val ruleTokens = tokenize(r.rule)
                     val ruleMatches = goalTokens.intersect(ruleTokens).size
-                    score += ruleMatches * 2
+                    score += ruleMatches * 2f
                 }
+                semanticScores[r.id]?.let { score += it }
                 r to score
             }
             .sortedWith(
-                compareByDescending<Pair<SkillRule, Int>> { it.second }
+                compareByDescending<Pair<SkillRule, Float>> { it.second }
                     .thenByDescending { it.first.updatedAtMs }
             )
             .map { it.first }
@@ -785,6 +787,34 @@ class SkillPackStore(context: Context) {
     @Synchronized fun promptBlock(pkg: String, goal: String, maxRules: Int = 5): String {
         val selected = SkillRetriever.selectForPrompt(rules.values.toList(), pkg, goal, maxRules)
         return SkillRetriever.formatPromptBlock(selected)
+    }
+
+    /**
+     * Hybrid RAG retrieval: uses fast local lexical scoring first, and when a Gemini key is present
+     * with more matching candidates than [maxRules], re-ranks the top 20 candidates via
+     * Gemini Embedding 2 / 1 (cached in memory, 0 calls on cache hit).
+     */
+    fun promptBlockWithEmbeddings(
+        pkg: String,
+        goal: String,
+        geminiKey: String,
+        maxRules: Int = 5
+    ): String {
+        val snapshot = synchronized(this) { rules.values.toList() }
+        if (snapshot.isEmpty()) return ""
+        val prefiltered = SkillRetriever.selectForPrompt(snapshot, pkg, goal, maxRules = 20)
+        if (geminiKey.isBlank() || prefiltered.size <= maxRules || !GeminiEmbeddingClient.isAvailable()) {
+            return SkillRetriever.formatPromptBlock(prefiltered.take(maxRules))
+        }
+        val semanticScores = try {
+            GeminiEmbeddingClient.computeSkillScores(geminiKey, goal, prefiltered)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+        val finalSelected = if (semanticScores.isNotEmpty()) {
+            SkillRetriever.selectForPrompt(prefiltered, pkg, goal, maxRules = maxRules, semanticScores = semanticScores)
+        } else prefiltered.take(maxRules)
+        return SkillRetriever.formatPromptBlock(finalSelected)
     }
 
     private fun downloadHttpsJson(url: String, maxBytes: Int): Pair<String?, String?> {

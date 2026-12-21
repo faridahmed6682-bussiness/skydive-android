@@ -410,7 +410,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 settings.groundingEnabled = enabled
                 settings.groundingBaseUrl = cleanUrl
-                settings.groundingModel = model.trim().ifBlank { "UI-TARS-1.5-7B" }
+                settings.groundingModel = model.trim().ifBlank { "gemini-robotics-er-2-preview" }
                 if (key.isNotBlank()) {
                     try { settings.saveGroundingKey(key) }
                     catch (e: Exception) { toast("Grounding key সেভ হয়নি: ${e.message}") }
@@ -1171,7 +1171,12 @@ class MainActivity : ComponentActivity() {
             toast("Mic অনুমতি দিন, তারপর আবার চাপুন"); return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            toast("এই ফোনে voice recognition নেই — লিখে কাজ দিন"); return
+            if (settings.geminiKey().isNotBlank()) {
+                fallbackToGeminiTranscribe()
+            } else {
+                toast("এই ফোনে voice recognition নেই — লিখে কাজ দিন")
+            }
+            return
         }
         if (engine.isRunning()) { engine.stop(); return }
         recognizer?.destroy()
@@ -1188,6 +1193,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 override fun onError(error: Int) {
+                    val canTranscribeFallback = error in setOf(
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_NETWORK,
+                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                        SpeechRecognizer.ERROR_CLIENT
+                    ) && settings.geminiKey().isNotBlank() && !GeminiTranscribeClient.isRecording()
+                    if (canTranscribeFallback) {
+                        appendLog("🎙️ ফোন ভয়েস ব্যর্থ — Gemini Transcribe Live দিয়ে চেষ্টা করছি…")
+                        fallbackToGeminiTranscribe()
+                        return
+                    }
                     val hint = when (error) {
                         SpeechRecognizer.ERROR_AUDIO -> "মাইক/অডিও সমস্যা"
                         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ইন্টারনেট সমস্যা"
@@ -1216,6 +1233,38 @@ class MainActivity : ComponentActivity() {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
         }
         recognizer?.startListening(intent)
+    }
+
+    private fun fallbackToGeminiTranscribe() {
+        val gemKey = settings.geminiKey()
+        if (gemKey.isBlank()) {
+            toast("Gemini key নেই — লিখে কাজ দিন")
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+            return
+        }
+        GeminiTranscribeClient.captureAndTranscribeAsync(
+            apiKey = gemKey,
+            languageCode = settings.voiceLang.ifBlank { "bn-BD" },
+            onStatus = { status -> runOnUiThread { appendLog(status) } },
+            onResult = { text ->
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    updateState { it.copy(goalText = text) }
+                    appendLog("🎙️ (Transcribe Live) শুনলাম: $text")
+                    startGoal(text)
+                }
+            },
+            onError = { err ->
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    appendLog("🎙️ $err")
+                    toast(err)
+                }
+            }
+        )
     }
 
     private fun speak(text: String) {
