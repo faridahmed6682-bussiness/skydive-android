@@ -3,12 +3,14 @@ package com.farid.divepilot
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The Skydive-like loop: screenshot -> vision model -> annotate -> (approval) -> act -> repeat.
+ * Supports safe batch Action Chunking (abort-on-change) and mid-task voice steering.
  * Interrupt any time via stop() (bubble long-press, STOP button, or saying stop).
  */
 class AgentEngine(
@@ -18,7 +20,8 @@ class AgentEngine(
     @Volatile var log: (String) -> Unit,
     @Volatile var speak: (String) -> Unit,
     @Volatile var onFinished: () -> Unit = {},
-    @Volatile var onStepUpdate: (step: Int, maxSteps: Int, detail: String, phase: String) -> Unit = { _, _, _, _ -> }
+    @Volatile var onStepUpdate: (step: Int, maxSteps: Int, detail: String, phase: String) -> Unit = { _, _, _, _ -> },
+    @Volatile var onLiveFrameEvent: (reason: String, force: Boolean) -> Unit = { _, _ -> }
 ) {
     private val checkpoints = CheckpointStore(context)
     @Volatile private var outcome = "running" // running|done|paused|stopped
@@ -26,8 +29,18 @@ class AgentEngine(
     private val running = AtomicBoolean(false)
     @Volatile private var stopRequested = true
     private var worker: Thread? = null
+    private val pendingSteering = ConcurrentLinkedQueue<String>()
 
     fun isRunning(): Boolean = running.get()
+
+    /** Redirect the currently running task without losing progress or bypassing safety gates. */
+    fun steer(instruction: String): Boolean {
+        val clean = instruction.trim()
+        if (clean.isBlank() || !running.get() || stopRequested) return false
+        pendingSteering.add(clean)
+        log("🎙️ লাইভ নির্দেশ গ্রহণ: $clean")
+        return true
+    }
 
     fun start(
         goal: String,
@@ -80,6 +93,7 @@ class AgentEngine(
 
     private fun runLoop(goal: String, resumeHistory: List<String>, resumeStep: Int) {
         val history = ArrayList<String>(resumeHistory)
+        pendingSteering.clear()
         var currentStep = resumeStep
         val runStartMs = System.currentTimeMillis()
         val macroRecorder = if (resumeHistory.isEmpty() && settings.macrosEnabled) MacroRecorder(goal) else null
@@ -233,6 +247,22 @@ class AgentEngine(
                 Thread.sleep(if (step == resumeStep) 90 else 30)
                 if (stopRequested) return
 
+                // Apply any mid-task Live voice steering immediately before capturing/planning next step.
+                val steers = ArrayList<String>()
+                while (true) {
+                    val s = pendingSteering.poll() ?: break
+                    steers.add(s)
+                }
+                if (steers.isNotEmpty()) {
+                    steers.forEach { st ->
+                        history.add("USER VOICE STEERING (HIGHEST PRIORITY): $st")
+                        log("🧭 Steering প্রয়োগ হচ্ছে: $st")
+                    }
+                    forceScreenshot = CaptureService.instance != null
+                    forcePlannerNext = true
+                    notifyStep(step, 0, goal, "নির্দেশ বদলানো হচ্ছে…")
+                }
+
                 val beforePkg = PilotAccessibilityService.currentPackage
                 val screenElems = a11y.screenElements()
                 val richTree = TreePolicy.isRichTree(screenElems)
@@ -362,8 +392,8 @@ class AgentEngine(
                 val tierTag = if (usedPlannerThisStep) "Planner" else "Worker"
                 var usedLane = ""
                 var usedMs = 0L
-                val rawAction = try {
-                    ModelClient.nextActionWithFailover(
+                val rawBatch = try {
+                    ModelClient.nextActionBatchWithFailover(
                         stepLanes, goal, promptHistory,
                         "Pkg: $beforePkg\n" +
                             plan.promptBlock() +
@@ -381,7 +411,8 @@ class AgentEngine(
                         onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms },
                         tokenSaver = tokenSaver,
                         requireVision = b64 != null && settings.strictVisionRouting,
-                        respectTierOrder = true
+                        respectTierOrder = true,
+                        allowChunking = settings.actionChunkingEnabled
                     )
                 } catch (e: ModelException) {
                     fail("❌ ${e.message}"); return
@@ -389,6 +420,10 @@ class AgentEngine(
                     fail("❌ Network/model error: ${e.message}"); return
                 }
                 if (stopRequested) return
+                val rawAction = rawBatch.first()
+                val queuedFollowUps = if (settings.actionChunkingEnabled && rawBatch.size > 1) {
+                    rawBatch.drop(1).map { ActionParser.resolveTarget(it, combinedElems) }
+                } else emptyList()
                 var action = ActionParser.resolveTarget(rawAction, combinedElems)
                 val timingTag = if (usedMs > 0) " [$tierTag • ${usedMs}ms • $usedLane]" else " [$tierTag]"
                 // Dual-Model Split: optional dedicated Grounding lane (UI-TARS / AutoGLM) refines uncertain taps.
@@ -486,6 +521,7 @@ class AgentEngine(
                         history.add("CRITICAL LOOP RECOVERY ($reasonTag): previous approach looped/stalled. " +
                             "Do NOT repeat recent taps or bouncing scrolls. Change strategy completely NOW — dismiss popup, use Search, press Back, or pick a different element.")
                         log("🔄 লুপ ($reasonTag) ধরা পড়েছে — Planner দিয়ে নতুন উপায়ে চালিয়ে যাচ্ছি")
+                        onLiveFrameEvent("লুপ ধরা পড়েছে — নতুন কৌশল নিচ্ছি", false)
                     }
                     LoopVerdict.OK -> {}
                 }
@@ -553,6 +589,7 @@ class AgentEngine(
                         uiStatus("✅ শেষ")
                         notifyStep(0, 0, action.reason.ifBlank { "কাজ শেষ" }, "সম্পন্ন")
                         log("✅ ${action.reason.ifBlank { "কাজ শেষ" }}")
+                        onLiveFrameEvent("কাজ শেষ হয়েছে", false)
                         speak("কাজ শেষ হয়েছে")
                         main.postDelayed({ overlay.hideStatus() }, 2000)
                         return
@@ -564,6 +601,7 @@ class AgentEngine(
                         uiStatus("❓ ${action.reason}")
                         notifyStep(step, 0, action.reason, "সিদ্ধান্ত লাগবে")
                         log("❓ ${action.reason}")
+                        onLiveFrameEvent("ব্যবহারকারীর সিদ্ধান্ত দরকার", false)
                         speak("আপনার সিদ্ধান্ত লাগবে, app-এ দেখুন")
                         return
                     }
@@ -571,6 +609,7 @@ class AgentEngine(
                         log("🖐️ Human Takeover: ${action.reason.ifBlank { "এই ধাপটি নিজে করুন" }}")
                         notifyStep(step, 0, goal, "Human Takeover অপেক্ষা করছে…")
                         uiStatus("🖐️ নিজে সম্পন্ন করুন…", showStop = true)
+                        onLiveFrameEvent("Human Takeover দরকার", false)
                         speak("এই ধাপটা আপনি নিজে করে চালিয়ে যাও চাপুন")
                         val resumed = awaitTakeover(action.reason)
                         if (!resumed || stopRequested) {
@@ -748,6 +787,9 @@ class AgentEngine(
                 )
                 history.add("${execAction.action} ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
                 history.add(reflection.note)
+                if (reflection.verdict == ReflectionVerdict.APP_SWITCHED) {
+                    onLiveFrameEvent("অ্যাপ বদলেছে: ${afterPkg.substringAfterLast('.')}", false)
+                }
                 if (reflection.verdict == ReflectionVerdict.NO_CHANGE) {
                     consecutiveNoChange++
                     blacklist.recordFailure(screenSig, execAction, matchedEl?.label?.ifBlank { targetText } ?: targetText)
@@ -765,6 +807,102 @@ class AgentEngine(
                 if (!ok) {
                     log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
                     Thread.sleep(120)
+                }
+
+                // Safe Action Chunking: drain up to 2 follow-up steps from the same model call
+                // with strict abort-on-change, LiveRegrounder, and SafetyGate checks on every step.
+                if (queuedFollowUps.isNotEmpty() && !stopRequested) {
+                    var prevActionForBatch = execAction
+                    var prevOkForBatch = ok
+                    var prevGateForBatch = needsGate
+                    var prevChangedForBatch = reflection.verdict != ReflectionVerdict.NO_CHANGE
+                    var prevPkgChangedForBatch = reflection.packageChanged
+                    var prevElemsForBatch = afterElems
+                    var prevPkgForBatch = afterPkg
+                    val totalInBatch = 1 + queuedFollowUps.size
+
+                    for ((bIdx, rawNext) in queuedFollowUps.withIndex()) {
+                        if (stopRequested) break
+                        val liveNow = a11y.screenElements()
+                        val regroundedNext = if (rawNext.x in 0..1000 && rawNext.y in 0..1000 &&
+                            rawNext.action in setOf("tap", "long_press", "type")
+                        ) {
+                            LiveRegrounder.reground(rawNext, combinedElems, liveNow).action
+                        } else rawNext
+
+                        val nextTargetText = if (regroundedNext.x in 0..1000 && regroundedNext.y in 0..1000)
+                            a11y.nodeTextAt(regroundedNext.x * w / 1000, regroundedNext.y * h / 1000) else ""
+                        val nextNeedsGate = (settings.approveEveryTap && regroundedNext.action in setOf("tap", "long_press", "type")) ||
+                            SafetyGate.needsApproval(regroundedNext, goal, nextTargetText) ||
+                            (regroundedNext.action == "type" && a11y.focusedIsPassword())
+
+                        val allowed = BatchSafetyGuard.canChainNext(
+                            prev = prevActionForBatch,
+                            next = regroundedNext,
+                            prevOk = prevOkForBatch,
+                            screenChanged = prevChangedForBatch,
+                            pkgChanged = prevPkgChangedForBatch,
+                            prevNeedsGate = prevGateForBatch,
+                            nextNeedsGate = nextNeedsGate,
+                            steeringPending = pendingSteering.isNotEmpty()
+                        )
+                        if (!allowed) {
+                            val why = when {
+                                pendingSteering.isNotEmpty() -> "নতুন ভয়েস নির্দেশ এসেছে"
+                                nextNeedsGate -> "সংবেদনশীল ধাপ"
+                                prevPkgChangedForBatch -> "অ্যাপ বদলে গেছে"
+                                else -> "স্ক্রিন বদলেছে"
+                            }
+                            log("🛑 Batch থামানো হলো ($why) — আবার স্ক্রিন দেখে নিচ্ছি")
+                            break
+                        }
+                        if (regroundedNext.action in setOf("tap", "long_press", "type") &&
+                            (regroundedNext.x !in 0..1000 || regroundedNext.y !in 0..1000)
+                        ) {
+                            log("🛑 Batch থামানো হলো (ভুল coordinate) — আবার দেখছি")
+                            break
+                        }
+
+                        step++
+                        currentStep = step
+                        TokenTracker.recordZeroLlmHit(900L)
+                        log("⚡ Batch (${bIdx + 2}/$totalInBatch): ${describe(regroundedNext)} [0 extra LLM]")
+                        val snapBefore = a11y.screenSnapshot()
+                        val bRes = execute(regroundedNext, a11y, w, h)
+                        val bWaitMs = when (regroundedNext.action) {
+                            "enter" -> 2200L
+                            "type" -> 700L
+                            else -> 1200L
+                        }
+                        if (bRes.ok) waitForScreenSettle(a11y, snapBefore, bWaitMs)
+                        val bAfterPkg = PilotAccessibilityService.currentPackage
+                        val bAfterElems = a11y.screenElements()
+                        val bReflect = ActionReflector.reflect(
+                            regroundedNext, prevPkgForBatch, bAfterPkg, prevElemsForBatch, bAfterElems, bRes.ok
+                        )
+                        history.add("${regroundedNext.action} ${regroundedNext.reason} [batch] -> ${if (bRes.ok) "ok" else "failed"}")
+                        history.add(bReflect.note)
+                        lastNoChange = bReflect.verdict == ReflectionVerdict.NO_CHANGE
+                        loopGuard.onStepResult(lastNoChange)
+                        if (bReflect.verdict == ReflectionVerdict.NO_CHANGE) {
+                            consecutiveNoChange++
+                            blacklist.recordFailure(TrainingContext.signature(prevElemsForBatch), regroundedNext, nextTargetText)
+                        } else {
+                            consecutiveNoChange = 0
+                        }
+                        saveCheckpoint(goal, step + 1, history, "running")
+                        prevActionForBatch = regroundedNext
+                        prevOkForBatch = bRes.ok
+                        prevGateForBatch = nextNeedsGate
+                        prevChangedForBatch = bReflect.verdict != ReflectionVerdict.NO_CHANGE
+                        prevPkgChangedForBatch = bReflect.packageChanged
+                        prevElemsForBatch = bAfterElems
+                        prevPkgForBatch = bAfterPkg
+                        if (bReflect.packageChanged) {
+                            onLiveFrameEvent("অ্যাপ বদলেছে: ${bAfterPkg.substringAfterLast('.')}", false)
+                        }
+                        if (!bRes.ok) break
+                    }
                 }
                 step++
             }

@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Alarm
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.GridView
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.Savings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.Wifi
@@ -448,6 +450,22 @@ fun HomeTab(
                     checked = state.debugOverlay,
                     onCheckedChange = actions.onDebugOverlayChange,
                     testTag = "debug_overlay_switch"
+                )
+                ToggleRow(
+                    icon = Icons.Rounded.Bolt,
+                    title = "ব্যাচ এক্সিকিউশন (Action Chunking)",
+                    subtitle = "এক কলে ২–৩টি নিশ্চিত ধাপ চালাবে; স্ক্রিন বদলালে বা সংবেদনশীল হলে সাথে সাথে থামবে",
+                    checked = state.actionChunkingEnabled,
+                    onCheckedChange = actions.onActionChunkingChange,
+                    testTag = "action_chunking_switch"
+                )
+                ToggleRow(
+                    icon = Icons.Rounded.Visibility,
+                    title = "প্রয়োজনমতো Live Vision ও Steering",
+                    subtitle = "চাইলে বা গুরুত্বপূর্ণ ধাপে স্ক্রিন পাঠাবে ও কাজ চলাকালে ভয়েস নির্দেশ নেবে (কোটা সাশ্রয়ী)",
+                    checked = state.liveVisionEnabled,
+                    onCheckedChange = actions.onLiveVisionChange,
+                    testTag = "live_vision_switch"
                 )
                 ToggleRow(
                     icon = Icons.Rounded.Savings,

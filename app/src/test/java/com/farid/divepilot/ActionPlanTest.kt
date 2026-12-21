@@ -1160,6 +1160,76 @@ class GeminiKeyResolverTest {
         assertEquals("Focus bar first", parsed.thought)
         assertEquals("e4", parsed.targetId)
     }
+
+    @Test fun actionBatchParserSupportsNextStepsAndStepsArrayWithCap() {
+        val withNext = ActionParser.parseBatch(
+            """{"action":"tap","id":"e4","reason":"Search box","next_steps":[{"action":"type","id":"e4","text":"weather","reason":"Type"},{"action":"enter","reason":"Submit"},{"action":"wait","reason":"Extra ignored"}]}""",
+            maxSteps = 3
+        )
+        assertEquals(3, withNext.size)
+        assertEquals("tap", withNext[0].action)
+        assertEquals("type", withNext[1].action)
+        assertEquals("weather", withNext[1].text)
+        assertEquals("enter", withNext[2].action)
+
+        val withSteps = ActionParser.parseBatch(
+            """{"steps":[{"action":"tap","id":"e1"},{"action":"type","id":"e1","text":"hi"}]}""",
+            maxSteps = 3
+        )
+        assertEquals(2, withSteps.size)
+        assertEquals("tap", withSteps[0].action)
+        assertEquals("hi", withSteps[1].text)
+
+        val single = ActionParser.parseBatch("""{"action":"scroll_down"}""", maxSteps = 3)
+        assertEquals(1, single.size)
+        assertEquals("scroll_down", single[0].action)
+    }
+
+    @Test fun batchSafetyGuardAbortsOnChangeSensitivitySteeringAndScroll() {
+        val tap = AgentAction("tap", x = 500, y = 200, targetId = "e1")
+        val type = AgentAction("type", x = 500, y = 200, targetId = "e1", text = "cricket")
+        val enter = AgentAction("enter")
+        val scroll = AgentAction("scroll_down")
+        val done = AgentAction("done")
+        val sensitiveTap = AgentAction("tap", x = 500, y = 700, sensitive = true)
+
+        // Safe chains
+        assertTrue(BatchSafetyGuard.canChainNext(tap, type, prevOk = true, screenChanged = true, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false))
+        assertTrue(BatchSafetyGuard.canChainNext(type, enter, prevOk = true, screenChanged = true, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false))
+        assertTrue(BatchSafetyGuard.canChainNext(tap, tap, prevOk = true, screenChanged = false, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false))
+
+        // Unsafe chains must abort
+        assertFalse(BatchSafetyGuard.canChainNext(tap, tap, prevOk = true, screenChanged = true, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false))
+        assertFalse(BatchSafetyGuard.canChainNext(tap, type, prevOk = true, screenChanged = true, pkgChanged = true, prevNeedsGate = false, nextNeedsGate = false))
+        assertFalse(BatchSafetyGuard.canChainNext(tap, type, prevOk = false, screenChanged = false, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false))
+        assertFalse(BatchSafetyGuard.canChainNext(tap, type, prevOk = true, screenChanged = false, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false, steeringPending = true))
+        assertFalse(BatchSafetyGuard.canChainNext(tap, sensitiveTap, prevOk = true, screenChanged = false, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false))
+        assertFalse(BatchSafetyGuard.canChainNext(tap, type, prevOk = true, screenChanged = false, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = true))
+        assertFalse(BatchSafetyGuard.canChainNext(scroll, tap, prevOk = true, screenChanged = true, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false))
+        assertFalse(BatchSafetyGuard.canChainNext(type, done, prevOk = true, screenChanged = false, pkgChanged = false, prevNeedsGate = false, nextNeedsGate = false))
+    }
+
+    @Test fun liveVisionGovernorThrottlesAndProtocolExposesSteeringAndVision() {
+        val gov = LiveVisionGovernor(minIntervalMs = 2500L)
+        assertFalse(gov.shouldSend(enabled = false, isLiveActive = true, forceUserRequest = true, nowMs = 5000L))
+        assertFalse(gov.shouldSend(enabled = true, isLiveActive = false, forceUserRequest = true, nowMs = 5000L))
+
+        assertTrue(gov.shouldSend(enabled = true, isLiveActive = true, forceUserRequest = false, nowMs = 5000L))
+        gov.markSent(5000L)
+        assertFalse(gov.shouldSend(enabled = true, isLiveActive = true, forceUserRequest = false, nowMs = 6200L))
+        assertTrue(gov.shouldSend(enabled = true, isLiveActive = true, forceUserRequest = true, nowMs = 6200L))
+        assertTrue(gov.shouldSend(enabled = true, isLiveActive = true, forceUserRequest = false, nowMs = 7600L))
+
+        val setup = LiveProtocol.setupJson("gemini-4-live", minimal = false)
+        assertTrue(setup.contains("steer_phone_task"))
+        assertTrue(setup.contains("look_at_screen"))
+        val minSetup = LiveProtocol.setupJson("gemini-4-live", minimal = true)
+        assertFalse(minSetup.contains("steer_phone_task"))
+
+        val video = LiveProtocol.videoJson("AAAA")
+        assertTrue(video.contains("\"mimeType\":\"image/jpeg\""))
+        assertTrue(video.contains("\"data\":\"AAAA\""))
+    }
 }
 
 

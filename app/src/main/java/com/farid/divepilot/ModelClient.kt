@@ -387,7 +387,26 @@ object ModelClient {
         tokenSaver: Boolean = true,
         requireVision: Boolean = false,
         respectTierOrder: Boolean = false
-    ): AgentAction {
+    ): AgentAction = nextActionBatchWithFailover(
+        lanes, goal, history, screenText, jpegBase64, log, isStopped, onTiming,
+        tokenSaver = tokenSaver, requireVision = requireVision, respectTierOrder = respectTierOrder,
+        allowChunking = false
+    ).first()
+
+    /**
+     * Same failover/quota/tier logic as [nextActionWithFailover], but returns 1..3 actions
+     * when [allowChunking] is enabled and the model emits `next_steps` or `steps`.
+     */
+    fun nextActionBatchWithFailover(
+        lanes: List<ModelLane>, goal: String, history: List<String>,
+        screenText: String, jpegBase64: String?,
+        log: (String) -> Unit, isStopped: () -> Boolean,
+        onTiming: (String, Long) -> Unit = { _, _ -> },
+        tokenSaver: Boolean = true,
+        requireVision: Boolean = false,
+        respectTierOrder: Boolean = false,
+        allowChunking: Boolean = true
+    ): List<AgentAction> {
         if (lanes.isEmpty()) throw ModelException("কোনো lane নেই — key বসান বা keyless lane চালু করুন")
         val now = System.currentTimeMillis()
         val eligible = if (requireVision && jpegBase64 != null) {
@@ -396,10 +415,6 @@ object ModelClient {
                 lanes
             }
         } else lanes
-        // Clean lanes first, caution (train-on-prompts) last; within each tier,
-        // verified-working keys & keys with remaining quota lead, evenly round-robined.
-        // When respectTierOrder=true (Planner/Worker split), keep exact caller-provided lane order
-        // within healthy vs cooling tiers so preferred strong/fast models aren't scrambled.
         val orderMap = if (respectTierOrder) {
             eligible.mapIndexed { idx, l -> laneId(l) to idx }.toMap()
         } else emptyMap()
@@ -421,7 +436,7 @@ object ModelClient {
         val providerFailuresThisStep = HashMap<String, Int>()
         val deferredByProvider = ArrayList<ModelLane>()
 
-        fun tryLane(lane: ModelLane, allowSoftSkipped: Boolean): AgentAction? {
+        fun tryLane(lane: ModelLane, allowSoftSkipped: Boolean): List<AgentAction>? {
             if (isStopped()) throw ModelException("থামানো হয়েছে")
             val lid = laneId(lane)
             val kid = keyId(lane)
@@ -433,13 +448,15 @@ object ModelClient {
             attempts++
             keyLastUsedSeq[kid] = roundRobinSeq.incrementAndGet()
             return try {
-                val action = nextAction(
+                val batch = nextActionBatch(
                     lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText,
                     if (lane.vision) jpegBase64 else null,
                     tokenSaver = tokenSaver, pairingId = lane.pairingId,
+                    allowChunking = allowChunking,
                     onHeaders = { headers -> recordQuota(lane, headers) }
                 )
-                if (action.action == "need_screenshot" && !lane.vision && jpegBase64 != null) {
+                val first = batch.first()
+                if (first.action == "need_screenshot" && !lane.vision && jpegBase64 != null) {
                     throw ModelException("text lane screenshot চেয়েছে — vision lane-এ যাচ্ছি")
                 }
                 val elapsed = System.currentTimeMillis() - t0
@@ -447,7 +464,7 @@ object ModelClient {
                 recordLatency(lid, elapsed)
                 onTiming(lane.label, elapsed)
                 if (attempts > 1) log("✅ Failover সফল: ${lane.label} (${elapsed}ms)")
-                action
+                batch
             } catch (e: ModelException) {
                 if (isStopped()) throw e
                 lastError = e
@@ -532,6 +549,40 @@ object ModelClient {
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
+    /** Lightweight JPEG frame (~512px, q=55) for on-demand Gemini Live Vision without wasting quota. */
+    fun compactScreenshotBase64(bitmap: Bitmap): String {
+        val maxW = 512
+        val scaled = if (bitmap.width > maxW) {
+            val h = (bitmap.height.toFloat() * maxW / bitmap.width).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(bitmap, maxW, h, true)
+        } else bitmap
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 55, out)
+        if (scaled !== bitmap) scaled.recycle()
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    /** True when >=92% of sampled pixels are near black (typical FLAG_SECURE capture). */
+    fun isNearBlack(bitmap: Bitmap): Boolean {
+        return try {
+            var dark = 0; var total = 0
+            val stepX = (bitmap.width / 16).coerceAtLeast(1)
+            val stepY = (bitmap.height / 16).coerceAtLeast(1)
+            var y = stepY / 2
+            while (y < bitmap.height) {
+                var x = stepX / 2
+                while (x < bitmap.width) {
+                    val px = bitmap.getPixel(x, y)
+                    val lum = (Color.red(px) + Color.green(px) + Color.blue(px)) / 3
+                    if (lum < 12) dark++
+                    total++; x += stepX
+                }
+                y += stepY
+            }
+            total > 0 && dark * 100 / total >= 92
+        } catch (_: Exception) { false }
+    }
+
     /** Draw sharp numbered Set-of-Marks boxes matching ScreenElement IDs (e1 -> badge "1"). */
     private fun drawSetOfMarks(src: Bitmap, elements: List<ScreenElement>): Bitmap {
         val canvasBmp = src.copy(Bitmap.Config.ARGB_8888, true) ?: return src
@@ -588,7 +639,10 @@ object ModelClient {
         return canvasBmp
     }
 
-    private fun systemPrompt(compact: Boolean): String = if (compact) """
+    private fun systemPrompt(compact: Boolean, allowChunking: Boolean = false): String {
+        val chunkCompact = if (allowChunking) "\n- Action Chunking: when 2-3 steps are 100% certain on the same screen (e.g. tap input -> type -> enter), include optional \"next_steps\":[{...},{...}]. NEVER batch sensitive/delete/pay/OTP/password/scroll-then-tap." else ""
+        val chunkFull = if (allowChunking) "\n- Action Chunking (optional): when 2-3 follow-up actions are certain on the current screen (e.g. tap search box -> type query -> enter), you may include \"next_steps\":[{...},{...}] (max 2 extra steps). Abort-on-change runs automatically. NEVER batch sensitive, payment, delete, password/OTP, or scroll-before-tap actions." else ""
+        return (if (compact) """
 DivePilot Android agent. Reply ONE JSON only (no prose/fence):
 {"observe":"what is visible & if last step worked","thought":"why this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
 Elements: "id kind x,y label {in:context} #resId (state)" (b=button,i=input,t=text,v=visual,o=ocr). ALWAYS prefer exact "id" over x,y. Screenshot boxes: cyan/amber=e#, green=v#, violet=o#.
@@ -598,7 +652,7 @@ Rules:
 - NO step limit — finish every sub-step autonomously. Pick best match if multiple. type only into focused field.
 - If [Chat Context] present, match conversation language (Bangla or English) & tone, then tap Send.
 - Never enter password/OTP/PIN; takeover ONLY for login/OTP/CAPTCHA/payment. sensitive=true ONLY for pay/money/delete/uninstall/password/OTP.
-- done ONLY when every goal requirement is visibly complete. need_screenshot only in text-only mode.
+- done ONLY when every goal requirement is visibly complete. need_screenshot only in text-only mode.$chunkCompact
 """.trimIndent() else """
 You are DivePilot, a highly accurate autonomous Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:
 {"observe":"briefly describe the current screen and whether the previous action succeeded","thought":"brief step reasoning for picking this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","subgoal":"optional active sub-goal","sensitive":false,"confidence":0.9}
@@ -618,8 +672,9 @@ Rules:
 - need_screenshot: only when no screenshot was attached and Screen elements are insufficient.
 - sensitive=true ONLY for pay/money, deleting/uninstalling, or password/OTP/PIN (not routine send/like/post).
 - Never type passwords, PINs, or OTPs yourself; use takeover.
-- enter: submit/search from keyboard (IME action). Use after type when needed; sensitive sends still gate.
-""".trimIndent()
+- enter: submit/search from keyboard (IME action). Use after type when needed; sensitive sends still gate.$chunkFull
+""".trimIndent())
+    }
 
     /** Blocking call; run on a background thread. */
     fun nextAction(
@@ -627,9 +682,21 @@ Rules:
         goal: String, history: List<String>, screenText: String, jpegBase64: String?,
         tokenSaver: Boolean = true, pairingId: String = "",
         onHeaders: (okhttp3.Headers) -> Unit = {}
-    ): AgentAction {
+    ): AgentAction = nextActionBatch(
+        baseUrl, apiKey, model, goal, history, screenText, jpegBase64,
+        tokenSaver = tokenSaver, pairingId = pairingId, allowChunking = false, onHeaders = onHeaders
+    ).first()
+
+    /** Blocking call returning 1..3 actions when [allowChunking] is enabled. */
+    fun nextActionBatch(
+        baseUrl: String, apiKey: String, model: String,
+        goal: String, history: List<String>, screenText: String, jpegBase64: String?,
+        tokenSaver: Boolean = true, pairingId: String = "",
+        allowChunking: Boolean = true,
+        onHeaders: (okhttp3.Headers) -> Unit = {}
+    ): List<AgentAction> {
         val url = FailoverPolicy.chatCompletionsUrl(baseUrl)
-        val sys = systemPrompt(tokenSaver)
+        val sys = systemPrompt(tokenSaver, allowChunking = allowChunking)
         val userText = buildString {
             append("Goal: ").append(goal).append('\n')
             if (history.isNotEmpty()) {
@@ -738,8 +805,12 @@ Rules:
                     val verbosePromptTok = TokenTracker.estimateTokens(systemPrompt(false))
                     TokenTracker.recordSaved((verbosePromptTok - TokenTracker.estimateTokens(sys)).coerceAtLeast(0L))
                 }
-                return ActionParser.parse(content)
-                    ?: throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")
+                val batch = if (allowChunking) ActionParser.parseBatch(content, maxSteps = 3)
+                    else listOfNotNull(ActionParser.parse(content))
+                if (batch.isEmpty()) {
+                    throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")
+                }
+                return batch
             }
         } finally {
             if (activeCall === call) activeCall = null

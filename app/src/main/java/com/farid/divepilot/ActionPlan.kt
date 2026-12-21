@@ -82,6 +82,127 @@ object ActionParser {
         )
     }
 
+    /**
+     * Parses a single action OR a short batch of up to [maxSteps] actions from:
+     *  - {"steps": [ {...}, {...} ]}
+     *  - {"action": "...", ..., "next_steps": [ {...}, {...} ]}
+     */
+    fun parseBatch(raw: String, maxSteps: Int = 3): List<AgentAction> {
+        val cap = maxSteps.coerceIn(1, 4)
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return emptyList()
+        val json = raw.substring(start, end + 1)
+
+        val stepsArray = extractTopLevelArray(json, "steps")
+        if (stepsArray != null) {
+            val parsed = extractJsonObjects(stepsArray).mapNotNull { parse(it) }.take(cap)
+            if (parsed.isNotEmpty()) return parsed
+        }
+
+        val first = parse(json) ?: return emptyList()
+        val nextRaw = extractTopLevelArray(json, "next_steps") ?: return listOf(first)
+        val followUps = extractJsonObjects(nextRaw).mapNotNull { parse(it) }.take((cap - 1).coerceAtLeast(0))
+        return if (followUps.isEmpty()) listOf(first) else listOf(first) + followUps
+    }
+
+    private fun extractTopLevelArray(json: String, targetKey: String): String? {
+        var i = 0
+        val n = json.length
+        fun skipWs() { while (i < n && json[i].isWhitespace()) i++ }
+        fun readStr(): String? {
+            if (i >= n || json[i] != '"') return null
+            val sb = StringBuilder()
+            i++
+            while (i < n) {
+                val c = json[i]
+                if (c == '\\' && i + 1 < n) { sb.append(json[i + 1]); i += 2; continue }
+                if (c == '"') { i++; return sb.toString() }
+                sb.append(c); i++
+            }
+            return sb.toString()
+        }
+        fun skipValue(): String {
+            val start = i
+            var depth = 0
+            var inStr = false
+            while (i < n) {
+                val c = json[i]
+                if (inStr) {
+                    if (c == '\\') { i += 2; continue }
+                    if (c == '"') inStr = false
+                } else {
+                    when (c) {
+                        '"' -> inStr = true
+                        '{', '[' -> depth++
+                        '}', ']' -> { depth--; if (depth == 0) { i++; return json.substring(start, i) } }
+                    }
+                }
+                i++
+            }
+            return json.substring(start, n)
+        }
+        skipWs()
+        if (i >= n || json[i] != '{') return null
+        i++
+        while (i < n) {
+            skipWs()
+            if (i >= n || json[i] == '}') break
+            if (json[i] == ',') { i++; continue }
+            val key = readStr() ?: break
+            skipWs()
+            if (i >= n || json[i] != ':') break
+            i++
+            skipWs()
+            if (i >= n) break
+            when (json[i]) {
+                '[' -> {
+                    val raw = skipValue()
+                    if (key == targetKey) return raw
+                }
+                '{' -> skipValue()
+                '"' -> readStr()
+                else -> while (i < n && json[i] != ',' && json[i] != '}') i++
+            }
+        }
+        return null
+    }
+
+    private fun extractJsonObjects(arrayText: String): List<String> {
+        val out = ArrayList<String>()
+        var i = 0
+        val n = arrayText.length
+        while (i < n) {
+            if (arrayText[i] == '{') {
+                val start = i
+                var depth = 0
+                var inStr = false
+                while (i < n) {
+                    val c = arrayText[i]
+                    if (inStr) {
+                        if (c == '\\') { i += 2; continue }
+                        if (c == '"') inStr = false
+                    } else {
+                        when (c) {
+                            '"' -> inStr = true
+                            '{' -> depth++
+                            '}' -> {
+                                depth--
+                                if (depth == 0) {
+                                    out.add(arrayText.substring(start, i + 1))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    i++
+                }
+            }
+            i++
+        }
+        return out
+    }
+
     /** Resolve an element ID (e.g. "e3", "v2", "o4", or "3") into exact normalized (x,y) coordinates. */
     fun resolveTarget(action: AgentAction, elements: List<ScreenElement>): AgentAction {
         if (action.targetId.isBlank()) return action
@@ -243,6 +364,40 @@ object SafetyGate {
         val target = targetText.lowercase()
         if (target.isNotBlank() && sensitiveWords.any { containsWord(target, it) }) return true
         return sensitiveWords.any { containsWord(hay, it) }
+    }
+}
+
+/**
+ * Pure JVM-testable abort-on-change guard for Action Chunking.
+ * Ensures chained follow-up steps only run when safe and grounded on the expected screen.
+ */
+object BatchSafetyGuard {
+    private val safeChainableActions = setOf("tap", "type", "enter")
+
+    fun canChainNext(
+        prev: AgentAction,
+        next: AgentAction,
+        prevOk: Boolean,
+        screenChanged: Boolean,
+        pkgChanged: Boolean,
+        prevNeedsGate: Boolean,
+        nextNeedsGate: Boolean,
+        steeringPending: Boolean = false
+    ): Boolean {
+        if (!prevOk || pkgChanged || prevNeedsGate || nextNeedsGate || steeringPending) return false
+        if (next.action !in safeChainableActions) return false
+        if (next.sensitive || prev.sensitive) return false
+        // Never chain blindly after scrolling or navigation keys (coordinates shift / screen swaps).
+        if (prev.action !in setOf("tap", "type")) return false
+        return when {
+            // Tapping an input box commonly opens the keyboard / changes focus state — safe to type next.
+            prev.action == "tap" && next.action == "type" -> true
+            // After typing text, submitting via enter or tapping a verified button on the same app is safe.
+            prev.action == "type" && (next.action == "enter" || next.action == "tap") -> true
+            // Two consecutive taps only proceed if the first did not change the screen layout.
+            prev.action == "tap" && next.action == "tap" -> !screenChanged
+            else -> false
+        }
     }
 }
 

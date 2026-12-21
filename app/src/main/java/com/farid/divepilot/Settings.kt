@@ -430,6 +430,12 @@ class Settings(context: Context) {
     var workerModel: String
         get() = prefs.getString("workerModel", "") ?: ""
         set(v) = prefs.edit().putString("workerModel", v.trim()).apply()
+    var actionChunkingEnabled: Boolean
+        get() = prefs.getBoolean("actionChunkingEnabled", true)
+        set(v) = prefs.edit().putBoolean("actionChunkingEnabled", v).apply()
+    var liveVisionEnabled: Boolean
+        get() = prefs.getBoolean("liveVisionEnabled", true)
+        set(v) = prefs.edit().putBoolean("liveVisionEnabled", v).apply()
     var groundingEnabled: Boolean
         get() = prefs.getBoolean("groundingEnabled", false)
         set(v) = prefs.edit().putBoolean("groundingEnabled", v).apply()

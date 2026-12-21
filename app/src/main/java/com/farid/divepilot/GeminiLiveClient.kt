@@ -61,8 +61,12 @@ object LiveProtocol {
 
     fun setupJson(model: String, resumptionHandle: String = "", minimal: Boolean = false): String {
         val m = model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
+        val visionHint = if (minimal) "" else
+            "কাজ চলাকালে ব্যবহারকারী দিকনির্দেশ বদলাতে বা সংশোধন করতে বললে (যেমন 'না ওটা না', 'উপরে স্ক্রল করো', 'দ্বিতীয়টা চালাও', 'ইংরেজিতে লেখো') steer_phone_task টুল ডাকো। " +
+            "ব্যবহারকারী স্ক্রিনে কী আছে জানতে চাইলে বা বর্তমান অবস্থা দেখতে চাইলে look_at_screen টুল ডাকো। "
         val instruction = "তুমি DivePilot-এর কণ্ঠ। সবসময় বাংলায় ছোট করে কথা বলো। " +
-            "ব্যবহারকারী ফোনে কোনো কাজ করতে বললে run_phone_task টুলে পুরো কাজটা বাংলায় পাঠাও, নিজে screen চালানোর ভান করো না। " +
+            "ব্যবহারকারী ফোনে কোনো নতুন কাজ করতে বললে run_phone_task টুলে পুরো কাজটা বাংলায় পাঠাও, নিজে screen চালানোর ভান করো না। " +
+            visionHint +
             "সাধারণ কথা/প্রশ্নের উত্তর নিজে দাও। থামতে বললে stop_phone_task ডাকো। " +
             "training scan শুরু/বন্ধ করতে বললে training_scan টুল ডাকো। " +
             "অনুমতির card এলে ব্যবহারকারীকে নিজে card-এ tap করতে বলো; মুখে হ্যাঁ শুনে অনুমতি দেওয়ার ক্ষমতা তোমার নেই। " +
@@ -77,7 +81,8 @@ object LiveProtocol {
         }
         val behaviorField = if (minimal) "" else """"behavior":"NON_BLOCKING","""
         val extraConfig = if (minimal) "" else """"sessionResumption":$resumption,"contextWindowCompression":{"slidingWindow":{}},"""
-        return """{"setup":{"model":"models/${esc(m)}","generationConfig":{"responseModalities":["AUDIO"],$speechConfig},"systemInstruction":{"parts":[{"text":"${esc(instruction)}"}]},"inputAudioTranscription":{},"outputAudioTranscription":{},$extraConfig"tools":[{"functionDeclarations":[{"name":"run_phone_task","description":"Run a task on the user phone screen via the DivePilot agent loop.",$behaviorField"parameters":{"type":"OBJECT","properties":{"goal":{"type":"STRING","description":"Complete task in Bengali"}},"required":["goal"]}},{"name":"stop_phone_task","description":"Stop the phone task currently running.",$behaviorField"parameters":{"type":"OBJECT","properties":{}}},{"name":"training_scan","description":"Start or stop background training scan that learns app element locations.",$behaviorField"parameters":{"type":"OBJECT","properties":{"start":{"type":"BOOLEAN"}},"required":["start"]}}]}]}}"""
+        val visionTools = if (minimal) "" else """,{"name":"steer_phone_task","description":"Redirect or refine the currently running phone task mid-way without restarting from scratch.",$behaviorField"parameters":{"type":"OBJECT","properties":{"instruction":{"type":"STRING","description":"New correction or steering instruction in Bengali or English"}},"required":["instruction"]}},{"name":"look_at_screen","description":"Capture and inspect one on-demand screenshot frame of the current phone screen.",$behaviorField"parameters":{"type":"OBJECT","properties":{}}}"""
+        return """{"setup":{"model":"models/${esc(m)}","generationConfig":{"responseModalities":["AUDIO"],$speechConfig},"systemInstruction":{"parts":[{"text":"${esc(instruction)}"}]},"inputAudioTranscription":{},"outputAudioTranscription":{},$extraConfig"tools":[{"functionDeclarations":[{"name":"run_phone_task","description":"Run a task on the user phone screen via the DivePilot agent loop.",$behaviorField"parameters":{"type":"OBJECT","properties":{"goal":{"type":"STRING","description":"Complete task in Bengali"}},"required":["goal"]}},{"name":"stop_phone_task","description":"Stop the phone task currently running.",$behaviorField"parameters":{"type":"OBJECT","properties":{}}},{"name":"training_scan","description":"Start or stop background training scan that learns app element locations.",$behaviorField"parameters":{"type":"OBJECT","properties":{"start":{"type":"BOOLEAN"}},"required":["start"]}}$visionTools]}]}}"""
     }
 
     fun audioJson(pcm: ByteArray, length: Int): String {
@@ -85,6 +90,9 @@ object LiveProtocol {
         val b64 = Base64.encodeToString(pcm, 0, even, Base64.NO_WRAP)
         return """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"$b64"}}}"""
     }
+
+    fun videoJson(jpegBase64: String): String =
+        """{"realtimeInput":{"video":{"mimeType":"image/jpeg","data":"$jpegBase64"}}}"""
 
     fun textJson(text: String): String = """{"realtimeInput":{"text":"${esc(text)}"}}"""
 
@@ -137,8 +145,36 @@ object LiveProtocol {
 }
 
 /**
+ * Quota-safe throttle for event-driven / on-demand Live Vision frames.
+ * Prevents continuous FPS streaming from burning free API quota.
+ */
+class LiveVisionGovernor(private val minIntervalMs: Long = 2500L) {
+    @Volatile private var lastSentAtMs: Long = 0L
+
+    fun shouldSend(
+        enabled: Boolean,
+        isLiveActive: Boolean,
+        forceUserRequest: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!enabled || !isLiveActive) return false
+        val gap = nowMs - lastSentAtMs
+        return if (forceUserRequest) gap >= 800L else gap >= minIntervalMs
+    }
+
+    fun markSent(nowMs: Long = System.currentTimeMillis()) {
+        lastSentAtMs = nowMs
+    }
+
+    fun reset() {
+        lastSentAtMs = 0L
+    }
+}
+
+/**
  * Full Gemini Live conversation (gemini-4-live default, gemini-3.8-live / gemini-live-1 fallback):
  * mic 16kHz PCM up, 24kHz spoken audio down, native VAD + barge-in,
+ * on-demand Live Vision frame push + mid-task voice steering,
  * session resumption/reconnect, multi-key Gemini pool rotation,
  * automatic model & minimal-setup fallback, tool calls into AgentEngine.
  * Approval gate/STOP/OTP protections live in the engine and cannot be
@@ -150,7 +186,9 @@ class GeminiLiveClient(
     @Volatile var onState: (Boolean, String) -> Unit,
     @Volatile var onGoal: (String) -> String,
     @Volatile var onStopTask: () -> Unit,
-    @Volatile var onTraining: (Boolean) -> String = { "training unavailable" }
+    @Volatile var onTraining: (Boolean) -> String = { "training unavailable" },
+    @Volatile var onSteerTask: (String) -> String = { "কোনো কাজ চলছে না" },
+    @Volatile var onRequestScreenFrame: () -> String = { "স্ক্রিন পড়া যায়নি" }
 ) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -393,6 +431,16 @@ class GeminiLiveClient(
         ws?.send(LiveProtocol.textJson("[DivePilot status, তথ্য মাত্র — বাংলায় ছোট করে জানাও] $text"))
     }
 
+    /** Push a single throttled JPEG snapshot (never password/FLAG_SECURE screens). */
+    fun sendVisionFrame(jpegBase64: String, note: String = ""): Boolean {
+        if (!active.get() || !setupDone || jpegBase64.isBlank()) return false
+        val sent = ws?.send(LiveProtocol.videoJson(jpegBase64)) ?: false
+        if (sent && note.isNotBlank()) {
+            ws?.send(LiveProtocol.textJson("[DivePilot live frame: $note] স্ক্রিন দেখে বাংলায় সংক্ষেপে বলো।"))
+        }
+        return sent
+    }
+
     private fun handle(text: String, gen: Int) {
         val root = try { JSONObject(text) } catch (_: Exception) { return }
         root.optJSONObject("error")?.let { err ->
@@ -447,6 +495,12 @@ class GeminiLiveClient(
                                 else { log("🎙️ Live কাজ: $goal"); onGoal(goal) }
                             }
                             "stop_phone_task" -> { onStopTask(); "কাজ থামানো হয়েছে, কথা চলতে পারে" }
+                            "steer_phone_task" -> {
+                                val inst = args.optString("instruction").trim()
+                                if (inst.isBlank()) "নির্দেশটি বোঝা যায়নি"
+                                else { log("🎙️ Steering: $inst"); onSteerTask(inst) }
+                            }
+                            "look_at_screen" -> onRequestScreenFrame()
                             "training_scan" -> onTraining(args.optBoolean("start", true))
                             else -> "অজানা টুল"
                         }

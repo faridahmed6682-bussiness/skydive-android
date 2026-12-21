@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
     @Volatile private var pendingVoiceAfterMic = false
     @Volatile private var isActivityResumed = false
     @Volatile private var serverConnectRunning = false
+    private val liveVisionGovernor = LiveVisionGovernor(minIntervalMs = 2500L)
 
     private val uiState = mutableStateOf(DivePilotUiState())
 
@@ -91,6 +92,9 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+        engine.onLiveFrameEvent = { reason, force ->
+            sendLiveVisionSnapshot(reason, forceUserRequest = force)
         }
 
         AgentService.onStopAll = { stopAllBackground(appCtx) }
@@ -161,6 +165,23 @@ class MainActivity : ComponentActivity() {
             result
         }
         liveClient.onStopTask = { engine.stop() }
+        liveClient.onSteerTask = { instruction ->
+            if (engine.isRunning() && engine.steer(instruction)) {
+                "নির্দেশটা চলমান কাজে পাঠানো হয়েছে।"
+            } else {
+                val started = startGoal(instruction)
+                "আগের কাজ চলছিল না, তাই নতুন কাজ শুরু করেছি: $started"
+            }
+        }
+        liveClient.onRequestScreenFrame = {
+            if (!settings.liveVisionEnabled) {
+                "Live Vision বন্ধ আছে — হোম ট্যাব থেকে চালু করুন।"
+            } else if (sendLiveVisionSnapshot("ব্যবহারকারী স্ক্রিন দেখতে চেয়েছেন", forceUserRequest = true)) {
+                "বর্তমান স্ক্রিনটি পাঠানো হয়েছে।"
+            } else {
+                "স্ক্রিন ক্যাপচার চালু নেই বা সুরক্ষিত স্ক্রিন (password/FLAG_SECURE)।"
+            }
+        }
         liveClient.onTraining = { start -> setTraining(start) }
         liveActive = liveClient.isActive()
 
@@ -353,6 +374,17 @@ class MainActivity : ComponentActivity() {
             settings.workerModel = picked.trim()
             updateState { it.copy(workerModel = settings.workerModel) }
             toast(if (picked.isBlank()) "Worker মডেল: Auto (দ্রুত ভিশন)" else "Worker মডেল: ${picked.trim()}")
+        },
+        onActionChunkingChange = { checked ->
+            settings.actionChunkingEnabled = checked
+            updateState { it.copy(actionChunkingEnabled = checked) }
+            toast(if (checked) "Action Chunking চালু (এক কলে ২–৩ ধাপ)" else "Action Chunking বন্ধ")
+        },
+        onLiveVisionChange = { checked ->
+            settings.liveVisionEnabled = checked
+            updateState { it.copy(liveVisionEnabled = checked) }
+            if (!checked) liveVisionGovernor.reset()
+            toast(if (checked) "প্রয়োজনমতো Live Vision চালু" else "Live Vision বন্ধ")
         },
         onResetTokenStats = {
             TokenTracker.resetAll()
@@ -620,6 +652,8 @@ class MainActivity : ComponentActivity() {
                 strictVisionRouting = settings.strictVisionRouting,
                 plannerModel = settings.plannerModel,
                 workerModel = settings.workerModel,
+                actionChunkingEnabled = settings.actionChunkingEnabled,
+                liveVisionEnabled = settings.liveVisionEnabled,
                 availableVisionModels = settings.availableVisionModels(),
                 tokenStats = TokenTracker.snapshot(),
                 groundingEnabled = settings.groundingEnabled,
@@ -641,6 +675,34 @@ class MainActivity : ComponentActivity() {
 
     private fun maybeStopAgentService() {
         if (!liveActive && !engine.isRunning() && !trainingActive) AgentService.stop(this)
+    }
+
+    /** Sends one throttled, privacy-checked JPEG frame to active Gemini Live Vision. */
+    private fun sendLiveVisionSnapshot(reason: String, forceUserRequest: Boolean): Boolean {
+        val liveRef = live ?: return false
+        if (!liveVisionGovernor.shouldSend(settings.liveVisionEnabled, liveRef.isActive(), forceUserRequest)) {
+            return false
+        }
+        if (PilotAccessibilityService.instance?.focusedIsPassword() == true) {
+            appendLog("🔒 Password field সক্রিয় — Live Vision ফ্রেম পাঠানো হয়নি")
+            return false
+        }
+        val capture = CaptureService.instance ?: return false
+        val bmp = try { capture.captureBitmap() } catch (_: Exception) { null } ?: return false
+        return try {
+            if (ModelClient.isNearBlack(bmp)) return false
+            val b64 = ModelClient.compactScreenshotBase64(bmp)
+            val sent = liveRef.sendVisionFrame(b64, reason)
+            if (sent) {
+                liveVisionGovernor.markSent()
+                appendLog("👁️ Live Vision ফ্রেম পাঠানো হয়েছে: $reason")
+            }
+            sent
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { bmp.recycle() } catch (_: Exception) {}
+        }
     }
 
     private fun batteryExempt(): Boolean {
