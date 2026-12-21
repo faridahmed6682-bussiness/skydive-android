@@ -18,8 +18,18 @@ data class SkillRule(
     val source: String = "custom",  // "custom" | "remote" | "learned"
     val successCount: Int = 1,
     val enabled: Boolean = true,
-    val updatedAtMs: Long = 0L
-)
+    val updatedAtMs: Long = 0L,
+    val tier: Int = 1,              // 0 = executable 0-LLM, 1 = core app rule, 2 = state-gated recovery
+    val stateGate: String = "",     // "" | "keyboard_open" | "no_change" | "popup" | "stuck"
+    val selectorResId: String = "", // exact Android view resource-id fragment
+    val selectorLabel: String = "", // exact UI label / synonym
+    val selectorKind: String = "",  // "button" | "input" | ""
+    val actionType: String = "",    // "tap" | "deeplink" | ""
+    val deeplink: String = "",      // safe optional URI template
+    val failCount: Int = 0          // health counter; >= 2 quarantines remote/Tier-0 rules
+) {
+    val isQuarantined: Boolean get() = source == "remote" && failCount >= 2
+}
 
 /**
  * Lightweight manifest index stored locally for hybrid On-Demand loading:
@@ -81,6 +91,21 @@ object SkillPackCodec {
             '\t' -> append("\\t")
             else -> append(c)
         }
+    }
+
+    private val allowedDeeplinkSchemes = setOf(
+        "https", "youtube", "fb", "whatsapp", "geo", "market", "tg", "instagram", "spotify", "mailto", "tel"
+    )
+
+    fun isSafeDeeplink(raw: String): Boolean {
+        val uri = raw.trim()
+        if (uri.isEmpty() || uri.length > 240) return false
+        val colon = uri.indexOf(':')
+        if (colon <= 0) return false
+        val scheme = uri.substring(0, colon).lowercase()
+        if (scheme !in allowedDeeplinkSchemes) return false
+        if ("javascript:" in uri.lowercase() || ".." in uri) return false
+        return true
     }
 
     fun resolvePackUrl(raw: String): String? {
@@ -320,6 +345,14 @@ object SkillPackCodec {
             append(",\"count\":").append(r.successCount)
             append(",\"enabled\":").append(r.enabled)
             append(",\"updated\":").append(r.updatedAtMs)
+            if (r.tier != 1) append(",\"tier\":").append(r.tier)
+            if (r.stateGate.isNotBlank()) append(",\"state\":\"").append(esc(r.stateGate)).append('"')
+            if (r.selectorResId.isNotBlank()) append(",\"res\":\"").append(esc(r.selectorResId)).append('"')
+            if (r.selectorLabel.isNotBlank()) append(",\"label\":\"").append(esc(r.selectorLabel)).append('"')
+            if (r.selectorKind.isNotBlank()) append(",\"kind\":\"").append(esc(r.selectorKind)).append('"')
+            if (r.actionType.isNotBlank()) append(",\"act\":\"").append(esc(r.actionType)).append('"')
+            if (r.deeplink.isNotBlank()) append(",\"uri\":\"").append(esc(r.deeplink)).append('"')
+            if (r.failCount > 0) append(",\"fails\":").append(r.failCount)
             append(",\"tags\":[")
             r.intentTags.forEachIndexed { tIdx, tag ->
                 if (tIdx > 0) append(',')
@@ -453,6 +486,20 @@ object SkillPackCodec {
                 ?: SkillPrivacy.stableId(pkg, cleanRule, src)
             val tags = parseStringArray(extractArrayBody(obj, "tags"))
                 .ifEmpty { SkillRetriever.inferTags(cleanRule) }
+            val stateGate = ActionParser.stringField(obj, "state")?.trim()?.lowercase().orEmpty()
+                .takeIf { it in SkillRetriever.VALID_STATE_GATES }.orEmpty()
+            val rawTier = ActionParser.intField(obj, "tier")
+                ?: if (stateGate.isNotBlank()) 2 else 1
+            val tier = rawTier.coerceIn(0, 2)
+            val selectorResId = ActionParser.stringField(obj, "res")?.trim().orEmpty().take(48)
+            val selectorLabel = ActionParser.stringField(obj, "label")?.trim().orEmpty().take(60)
+            val selectorKind = ActionParser.stringField(obj, "kind")?.trim()?.lowercase().orEmpty()
+                .takeIf { it == "button" || it == "input" }.orEmpty()
+            val actionType = ActionParser.stringField(obj, "act")?.trim()?.lowercase().orEmpty()
+                .takeIf { it == "tap" || it == "deeplink" }.orEmpty()
+            val rawUri = ActionParser.stringField(obj, "uri")?.trim().orEmpty()
+            val deeplink = if (isSafeDeeplink(rawUri)) rawUri else ""
+            val failCount = (ActionParser.intField(obj, "fails") ?: 0).coerceAtLeast(0)
             out.add(
                 SkillRule(
                     id = id,
@@ -462,7 +509,15 @@ object SkillPackCodec {
                     source = src,
                     successCount = (ActionParser.intField(obj, "count") ?: 1).coerceAtLeast(1),
                     enabled = ActionParser.boolField(obj, "enabled") ?: true,
-                    updatedAtMs = ActionParser.doubleField(obj, "updated")?.toLong() ?: now
+                    updatedAtMs = ActionParser.doubleField(obj, "updated")?.toLong() ?: now,
+                    tier = tier,
+                    stateGate = stateGate,
+                    selectorResId = selectorResId,
+                    selectorLabel = selectorLabel,
+                    selectorKind = selectorKind,
+                    actionType = actionType,
+                    deeplink = deeplink,
+                    failCount = failCount
                 )
             )
         }
@@ -475,19 +530,43 @@ object SkillPackCodec {
  * out of thousands for the active app + user goal so prompt tokens stay tiny.
  */
 object SkillRetriever {
+    val VALID_STATE_GATES = setOf("keyboard_open", "no_change", "popup", "stuck")
     private val wordRegex = Regex("[\\p{L}\\p{M}\\p{N}_]{2,}")
     private val stopWords = setOf(
         "the", "and", "for", "with", "from", "this", "that", "into", "after", "then",
+        "or", "in", "on", "to", "of", "by", "at", "is", "it", "be",
         "করো", "করে", "দাও", "যদি", "হলে", "থেকে", "দিয়ে", "দিয়ে", "জন্য", "এবং", "তারপর"
+    )
+    val noiseTags = setOf(
+        "or", "fast", "context", "kb", "ui", "tap", "click", "anim", "row", "chip",
+        "nav", "header", "dark", "strip", "grid", "sheet", "state", "verify"
     )
     private const val MAX_TOKEN_CACHE = 40_000
     private val ruleTokenCache = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
+    private val asciiWordRe = Regex("^[a-z]{3,14}$")
 
     fun tokenize(text: String): Set<String> =
         wordRegex.findAll(text.lowercase())
             .map { it.value }
             .filter { it !in stopWords }
             .toSet()
+
+    /** Expands raw goal tokens with Banglish -> Bangla phonetic candidates for fast cross-script retrieval. */
+    fun expandGoalTokens(goal: String): Set<String> {
+        val base = tokenize(goal)
+        if (base.isEmpty()) return emptySet()
+        val expanded = LinkedHashSet<String>(base.size + 8)
+        for (tok in base) {
+            if (tok !in noiseTags) expanded.add(tok)
+            if (asciiWordRe.matches(tok)) {
+                BanglaPhonetic.candidates(tok).take(2).forEach { bn ->
+                    val clean = bn.trim().lowercase()
+                    if (clean.length >= 2 && clean !in stopWords) expanded.add(clean)
+                }
+            }
+        }
+        return if (expanded.isEmpty()) base else expanded
+    }
 
     private fun cachedRuleTokens(r: SkillRule): Set<String> {
         val key = "${r.id}|${r.rule.hashCode()}"
@@ -501,51 +580,80 @@ object SkillRetriever {
     }
 
     fun inferTags(text: String): List<String> =
-        tokenize(text).take(6).toList()
+        tokenize(text).filter { it !in noiseTags }.take(6).toList()
+
+    fun matchesLiveElement(r: SkillRule, liveElements: List<ScreenElement>): Boolean {
+        if (liveElements.isEmpty() || (r.selectorResId.isBlank() && r.selectorLabel.isBlank())) return false
+        for (el in liveElements) {
+            if (el.state.contains("disabled", ignoreCase = true)) continue
+            if (r.selectorKind.isNotBlank() && el.kind != r.selectorKind) continue
+            if (r.selectorResId.isNotBlank() && el.resId.equals(r.selectorResId, ignoreCase = true)) return true
+            if (r.selectorLabel.length >= 2 && ClickPrecisionGuard.labelsCompatible(r.selectorLabel, el.label)) return true
+        }
+        return false
+    }
 
     fun selectForPrompt(
         rules: List<SkillRule>,
         pkg: String,
         goal: String,
         maxRules: Int = 5,
-        semanticScores: Map<String, Float> = emptyMap()
+        semanticScores: Map<String, Float> = emptyMap(),
+        idfWeights: Map<String, Float> = emptyMap(),
+        liveElements: List<ScreenElement> = emptyList(),
+        activeStates: Set<String> = emptySet()
     ): List<SkillRule> {
         if (rules.isEmpty() || maxRules <= 0) return emptyList()
         val lowPkg = pkg.trim().lowercase()
-        val goalTokens = tokenize(goal)
+        val goalTokens = expandGoalTokens(goal)
         val keepCap = (maxRules * 4).coerceAtLeast(16)
         val cmp = compareBy<Pair<SkillRule, Float>> { it.second }.thenBy { it.first.updatedAtMs }
         val minHeap = java.util.PriorityQueue(keepCap + 2, cmp)
 
         for (r in rules) {
-            if (!r.enabled || r.rule.isBlank()) continue
+            if (!r.enabled || r.isQuarantined || r.rule.isBlank()) continue
             if (r.pkgPrefix != "*" && (lowPkg.isBlank() || !lowPkg.startsWith(r.pkgPrefix, ignoreCase = true))) {
                 continue
             }
+            // State-gated Tier-2 recovery rules only surface when that state is actually active.
+            if (r.tier == 2 && r.stateGate.isNotBlank() && r.stateGate !in activeStates) {
+                continue
+            }
             var score = if (r.pkgPrefix == "*") 2f else 12f
-            score += when (r.source) {
-                "custom" -> 6f
-                "learned" -> (4 + r.successCount.coerceAtMost(5)).toFloat()
+            score += when {
+                r.source == "custom" -> 7f
+                r.source == "learned" -> (5 + r.successCount.coerceAtMost(6)).toFloat()
+                r.tier == 0 -> 4f + (r.successCount.coerceAtMost(4)).toFloat()
+                r.tier == 2 && r.stateGate in activeStates -> 5f
                 else -> 2f
             }
+            if (r.failCount > 0) score -= r.failCount * 3f
             if (goalTokens.isNotEmpty()) {
-                var tagMatches = 0
+                var tagScore = 0f
+                var tagHits = 0
                 for (tag in r.intentTags) {
+                    if (tag in noiseTags) continue
+                    val idf = idfWeights[tag] ?: 1.2f
                     if (tag in goalTokens) {
-                        tagMatches++
+                        tagScore += 5f * idf
+                        tagHits++
                     } else if (tag.length >= 4 && goalTokens.any { gt -> gt.length >= 4 && (gt.contains(tag) || tag.contains(gt)) }) {
-                        tagMatches++
+                        tagScore += 3.2f * idf
+                        tagHits++
                     }
                 }
-                if (tagMatches > 0) score += tagMatches * 5f
-                if (tagMatches > 0 || r.source != "remote" || rules.size <= 4000) {
+                if (tagHits > 0) score += tagScore
+                if (tagHits > 0 || r.source != "remote" || rules.size <= 4000) {
                     val ruleTokens = cachedRuleTokens(r)
                     var ruleMatches = 0
                     for (gt in goalTokens) {
                         if (gt in ruleTokens) ruleMatches++
                     }
-                    if (ruleMatches > 0) score += ruleMatches * 2f
+                    if (ruleMatches > 0) score += ruleMatches * 1.8f
                 }
+            }
+            if (liveElements.isNotEmpty() && matchesLiveElement(r, liveElements)) {
+                score += 6.5f
             }
             semanticScores[r.id]?.let { score += it }
             val cand = r to score
@@ -723,7 +831,9 @@ class SkillPackStore(context: Context) {
     private val manifestFile = File(context.filesDir, "divepilot-skill-manifest.json")
     private val rules = LinkedHashMap<String, SkillRule>()
     private val pkgBuckets = HashMap<String, MutableList<SkillRule>>()
+    private val tier0Buckets = HashMap<String, MutableList<SkillRule>>()
     private val pkgTokenIndex = HashMap<String, HashMap<String, MutableList<SkillRule>>>()
+    private val idfWeights = HashMap<String, Float>()
     private val priorityRules = ArrayList<SkillRule>() // custom + learned (always scored first)
     private var manifest: SkillPackManifest? = null
     private val inFlightUrls = HashSet<String>()
@@ -736,21 +846,37 @@ class SkillPackStore(context: Context) {
 
     private fun rebuildIndex() {
         pkgBuckets.clear()
+        tier0Buckets.clear()
         pkgTokenIndex.clear()
+        idfWeights.clear()
         priorityRules.clear()
+        val df = HashMap<String, Int>()
+        var activeCount = 0
         for (r in rules.values) {
-            if (!r.enabled) continue
+            if (!r.enabled || r.isQuarantined) continue
+            activeCount++
             pkgBuckets.getOrPut(r.pkgPrefix) { ArrayList() }.add(r)
+            if (r.tier == 0 && (r.selectorResId.isNotBlank() || r.selectorLabel.isNotBlank())) {
+                tier0Buckets.getOrPut(r.pkgPrefix) { ArrayList(4) }.add(r)
+            }
             if (r.source != "remote") {
                 priorityRules.add(r)
             }
             val tokenMap = pkgTokenIndex.getOrPut(r.pkgPrefix) { HashMap() }
+            val seenDocTags = HashSet<String>(r.intentTags.size)
             for (tag in r.intentTags) {
                 val key = tag.lowercase()
-                if (key.length >= 2) {
+                if (key.length >= 2 && key !in SkillRetriever.noiseTags) {
                     tokenMap.getOrPut(key) { ArrayList(2) }.add(r)
+                    if (seenDocTags.add(key)) df[key] = (df[key] ?: 0) + 1
                 }
             }
+        }
+        val n = activeCount.coerceAtLeast(1).toDouble()
+        for ((tag, freq) in df) {
+            // Smooth BM25-style IDF clamped to 0.7..3.5 so rare specific tags always outrank generic words.
+            val w = (kotlin.math.ln((n + 1.0) / (freq.toDouble() + 1.0)) * 0.45 + 0.7).toFloat()
+            idfWeights[tag] = w.coerceIn(0.7f, 3.5f)
         }
     }
 
@@ -767,7 +893,7 @@ class SkillPackStore(context: Context) {
         }
         if (matchedPrefixes.isEmpty() && priorityRules.isEmpty()) return emptyList()
 
-        val goalTokens = if (goal.isNotBlank()) SkillRetriever.tokenize(goal) else emptySet()
+        val goalTokens = if (goal.isNotBlank()) SkillRetriever.expandGoalTokens(goal) else emptySet()
         // If total rules are modest or no goal tokens exist, scan the matched package buckets directly.
         if (goalTokens.isEmpty() || rules.size <= 4_000) {
             val out = ArrayList<SkillRule>()
@@ -779,7 +905,7 @@ class SkillPackStore(context: Context) {
         val seenIds = HashSet<String>(128)
         val out = ArrayList<SkillRule>(128)
         fun addUnique(r: SkillRule) {
-            if (seenIds.add(r.id)) out.add(r)
+            if (!r.isQuarantined && seenIds.add(r.id)) out.add(r)
         }
         for (r in priorityRules) {
             if (r.pkgPrefix == "*" || (lowPkg.isNotBlank() && lowPkg.startsWith(r.pkgPrefix, ignoreCase = true))) {
@@ -787,6 +913,7 @@ class SkillPackStore(context: Context) {
             }
         }
         for (prefix in matchedPrefixes) {
+            tier0Buckets[prefix]?.forEach(::addUnique)
             val tokenMap = pkgTokenIndex[prefix] ?: continue
             for (gt in goalTokens) {
                 tokenMap[gt]?.forEach(::addUnique)
@@ -802,6 +929,89 @@ class SkillPackStore(context: Context) {
             pkgBuckets["*"]?.take(24)?.forEach(::addUnique)
         }
         return out
+    }
+
+    /**
+     * 0-LLM deterministic Tier-0 executable skill matcher (< 1ms).
+     * Fires ONLY when a verified, non-quarantined Tier-0 rule's trigger strongly matches
+     * the user's goal AND its resource-id / label uniquely matches a live enabled element.
+     */
+    @Synchronized fun tryMatchExecutableSkill(
+        pkg: String,
+        goal: String,
+        liveElements: List<ScreenElement>,
+        recentHistory: List<String> = emptyList()
+    ): Pair<SkillRule, AgentAction>? {
+        val lowPkg = pkg.trim().lowercase()
+        if (lowPkg.isBlank() || goal.isBlank() || liveElements.isEmpty()) return null
+        val goalTokens = SkillRetriever.expandGoalTokens(goal)
+        if (goalTokens.isEmpty()) return null
+        val candidates = ArrayList<SkillRule>()
+        for ((prefix, list) in tier0Buckets) {
+            if (prefix == "*" || lowPkg.startsWith(prefix, ignoreCase = true)) {
+                candidates.addAll(list)
+            }
+        }
+        if (candidates.isEmpty()) return null
+        val lastTwo = recentHistory.takeLast(2).joinToString(" ").lowercase()
+        var best: Triple<SkillRule, ScreenElement, Float>? = null
+        for (r in candidates) {
+            if (!r.enabled || r.isQuarantined || r.actionType != "tap") continue
+            if (!SkydiveActionCache.isSafeToCache(goal, r.selectorLabel, r.selectorResId, sensitive = false)) continue
+            val triggerTokens = r.intentTags.filter { it !in SkillRetriever.noiseTags }
+            val matchedTriggers = triggerTokens.count { it in goalTokens }
+            if (matchedTriggers == 0) continue
+            val matches = liveElements.filter { el ->
+                !el.state.contains("disabled", ignoreCase = true) &&
+                    el.cx in 0..1000 && el.cy in 0..1000 &&
+                    (r.selectorKind.isBlank() || el.kind == r.selectorKind) &&
+                    (
+                        (r.selectorResId.isNotBlank() && el.resId.equals(r.selectorResId, ignoreCase = true)) ||
+                            (r.selectorLabel.length >= 2 && ClickPrecisionGuard.labelsCompatible(r.selectorLabel, el.label))
+                        )
+            }
+            if (matches.size != 1) continue // strictly unambiguous
+            val target = matches[0]
+            if ("skillexec" in lastTwo && target.id.lowercase() in lastTwo) continue
+            val score = matchedTriggers * 4f + (if (r.pkgPrefix == "*") 0f else 8f) +
+                (if (r.selectorResId.isNotBlank() && target.resId.equals(r.selectorResId, ignoreCase = true)) 6f else 2f) +
+                r.successCount.coerceAtMost(5) * 0.5f - r.failCount * 3f
+            if (best == null || score > best.third) {
+                best = Triple(r, target, score)
+            }
+        }
+        val winner = best ?: return null
+        if (winner.third < 10f) return null
+        val (rule, el, _) = winner
+        return rule to AgentAction(
+            action = "tap",
+            x = el.cx,
+            y = el.cy,
+            targetId = el.id,
+            reason = "⚡ SkillExec: ${el.label.ifBlank { rule.selectorResId }.take(26)}",
+            confidence = 0.95
+        )
+    }
+
+    /** Runtime health loop: auto-promotes working skills and quarantines broken ones (failCount >= 2). */
+    @Synchronized fun recordSkillOutcome(skillId: String, succeeded: Boolean) {
+        val existing = rules[skillId] ?: return
+        val updated = if (succeeded) {
+            existing.copy(
+                successCount = existing.successCount + 1,
+                failCount = 0,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        } else {
+            existing.copy(
+                failCount = existing.failCount + 1,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        }
+        rules[skillId] = updated
+        if (!succeeded && updated.isQuarantined) {
+            rebuildIndex()
+        }
     }
 
     @Synchronized fun all(): List<SkillRule> =
@@ -905,27 +1115,46 @@ class SkillPackStore(context: Context) {
         persist()
     }
 
-    @Synchronized fun promptBlock(pkg: String, goal: String, maxRules: Int = 5): String {
+    @Synchronized fun promptBlock(
+        pkg: String,
+        goal: String,
+        maxRules: Int = 5,
+        liveElements: List<ScreenElement> = emptyList(),
+        activeStates: Set<String> = emptySet()
+    ): String {
         val candidates = candidateRulesForLocked(pkg, goal)
-        val selected = SkillRetriever.selectForPrompt(candidates, pkg, goal, maxRules)
+        val selected = SkillRetriever.selectForPrompt(
+            candidates, pkg, goal, maxRules,
+            idfWeights = idfWeights,
+            liveElements = liveElements,
+            activeStates = activeStates
+        )
         return SkillRetriever.formatPromptBlock(selected)
     }
 
     /**
      * Zero-blocking hybrid RAG retrieval:
-     * - Applies cached Gemini Embedding 2 / 1 scores synchronously (0 ms).
-     * - If vectors aren't cached yet, warms them asynchronously in the background for the next step
-     *   so the current step never stalls waiting on embedding HTTP calls.
+     * - Uses BM25/IDF weights + Banglish phonetic expansion + state-gated Tier-2 filtering + live screen matching.
+     * - Applies cached Gemini Embedding 2 / 1 scores synchronously (0 ms) and warms vectors asynchronously.
      */
     fun promptBlockWithEmbeddings(
         pkg: String,
         goal: String,
         geminiKey: String,
-        maxRules: Int = 5
+        maxRules: Int = 5,
+        liveElements: List<ScreenElement> = emptyList(),
+        activeStates: Set<String> = emptySet()
     ): String {
-        val snapshot = synchronized(this) { candidateRulesForLocked(pkg, goal) }
+        val (snapshot, idfSnapshot) = synchronized(this) {
+            candidateRulesForLocked(pkg, goal) to HashMap(idfWeights)
+        }
         if (snapshot.isEmpty()) return ""
-        val prefiltered = SkillRetriever.selectForPrompt(snapshot, pkg, goal, maxRules = 20)
+        val prefiltered = SkillRetriever.selectForPrompt(
+            snapshot, pkg, goal, maxRules = 20,
+            idfWeights = idfSnapshot,
+            liveElements = liveElements,
+            activeStates = activeStates
+        )
         if (geminiKey.isBlank() || prefiltered.size <= maxRules || !GeminiEmbeddingClient.isAvailable()) {
             return SkillRetriever.formatPromptBlock(prefiltered.take(maxRules))
         }
@@ -935,7 +1164,11 @@ class SkillPackStore(context: Context) {
             return SkillRetriever.formatPromptBlock(prefiltered.take(maxRules))
         }
         val finalSelected = SkillRetriever.selectForPrompt(
-            prefiltered, pkg, goal, maxRules = maxRules, semanticScores = cachedScores
+            prefiltered, pkg, goal, maxRules = maxRules,
+            semanticScores = cachedScores,
+            idfWeights = idfSnapshot,
+            liveElements = liveElements,
+            activeStates = activeStates
         )
         return SkillRetriever.formatPromptBlock(finalSelected)
     }

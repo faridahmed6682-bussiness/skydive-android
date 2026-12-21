@@ -173,4 +173,187 @@ class SkydiveSpeedTest {
             origins
         )
     }
+
+    @Test fun skillCodecRoundTripsTier0FieldsAndRejectsUnsafeDeeplinks() {
+        val safeRule = SkillRule(
+            id = "sk_tier0_test",
+            pkgPrefix = "com.google.android.youtube",
+            intentTags = listOf("search", "video", "youtube"),
+            rule = "Tap the Search icon on YouTube home bar.",
+            source = "remote",
+            successCount = 3,
+            enabled = true,
+            updatedAtMs = 1766348000000L,
+            tier = 0,
+            stateGate = "",
+            selectorResId = "menu_item_view",
+            selectorLabel = "Search",
+            selectorKind = "button",
+            actionType = "tap",
+            deeplink = "https://www.youtube.com/results?search_query=news",
+            failCount = 1
+        )
+        val encoded = SkillPackCodec.encode(listOf(safeRule))
+        val decoded = SkillPackCodec.decode(encoded, defaultSource = "remote")
+        assertEquals(1, decoded.size)
+        val r = decoded.first()
+        assertEquals(0, r.tier)
+        assertEquals("menu_item_view", r.selectorResId)
+        assertEquals("Search", r.selectorLabel)
+        assertEquals("button", r.selectorKind)
+        assertEquals("tap", r.actionType)
+        assertEquals("https://www.youtube.com/results?search_query=news", r.deeplink)
+        assertEquals(1, r.failCount)
+        assertFalse(r.isQuarantined)
+
+        // Unsafe deeplinks must be stripped while safe schemes stay allowed
+        assertFalse(SkillPackCodec.isSafeDeeplink("javascript:alert(1)"))
+        assertFalse(SkillPackCodec.isSafeDeeplink("file:///etc/passwd"))
+        assertFalse(SkillPackCodec.isSafeDeeplink("https://example.com/../secret"))
+        assertTrue(SkillPackCodec.isSafeDeeplink("youtube://results?search_query=music"))
+
+        val unsafeJson = """{"skills":[{"id":"sk_bad","pkg":"com.example","rule":"Open target page cleanly.","tier":0,"act":"deeplink","uri":"javascript:alert(1)","fails":2}]}"""
+        val unsafeDecoded = SkillPackCodec.decode(unsafeJson, defaultSource = "remote")
+        assertEquals(1, unsafeDecoded.size)
+        assertEquals("", unsafeDecoded.first().deeplink)
+        assertTrue(unsafeDecoded.first().isQuarantined)
+    }
+
+    @Test fun skillRetrieverHandlesStateGatesIdfNoiseTagsLiveElementsAndQuarantine() {
+        val tier2Keyboard = SkillRule(
+            id = "sk_kb",
+            pkgPrefix = "*",
+            intentTags = listOf("keyboard", "search", "type"),
+            rule = "Dismiss the keyboard or press the IME search action.",
+            source = "remote",
+            tier = 2,
+            stateGate = "keyboard_open"
+        )
+        val quarantined = SkillRule(
+            id = "sk_bad_remote",
+            pkgPrefix = "com.example.app",
+            intentTags = listOf("search", "cricket"),
+            rule = "Tap the obsolete search button on top left.",
+            source = "remote",
+            failCount = 2
+        )
+        val liveMatchRule = SkillRule(
+            id = "sk_live_match",
+            pkgPrefix = "com.example.app",
+            intentTags = listOf("search", "fast"),
+            rule = "Tap the live search button directly.",
+            source = "remote",
+            tier = 0,
+            selectorResId = "btn_search_live",
+            selectorLabel = "Search",
+            selectorKind = "button",
+            actionType = "tap"
+        )
+        val noisyOnlyRule = SkillRule(
+            id = "sk_noise",
+            pkgPrefix = "com.example.app",
+            intentTags = listOf("fast", "or", "context", "kb"),
+            rule = "Generic layout hint for general navigation.",
+            source = "remote"
+        )
+        val pool = listOf(tier2Keyboard, quarantined, liveMatchRule, noisyOnlyRule)
+        val liveElems = listOf(
+            ScreenElement("e1", "button", "Search", 860, 80, 790, 30, 930, 130, "btn_search_live")
+        )
+        val idf = mapOf("cricket" to 3.4f, "search" to 1.8f, "keyboard" to 2.2f)
+
+        // Without keyboard_open state, Tier-2 rule and quarantined rule must NOT appear
+        val idle = SkillRetriever.selectForPrompt(
+            rules = pool,
+            pkg = "com.example.app",
+            goal = "fast search cricket",
+            maxRules = 5,
+            idfWeights = idf,
+            liveElements = liveElems,
+            activeStates = emptySet()
+        )
+        assertTrue(idle.none { it.id == "sk_kb" })
+        assertTrue(idle.none { it.id == "sk_bad_remote" })
+        assertEquals("sk_live_match", idle.first().id)
+
+        // With keyboard_open active, Tier-2 recovery rule surfaces cleanly
+        val withKb = SkillRetriever.selectForPrompt(
+            rules = pool,
+            pkg = "com.example.app",
+            goal = "keyboard search",
+            maxRules = 5,
+            idfWeights = idf,
+            activeStates = setOf("keyboard_open")
+        )
+        assertTrue(withKb.any { it.id == "sk_kb" })
+        assertTrue(withKb.none { it.id == "sk_bad_remote" })
+
+        // Banglish goal expands to include Bengali phonetic candidates safely
+        val expanded = SkillRetriever.expandGoalTokens("gan search")
+        assertTrue("gan" in expanded)
+        assertTrue("search" in expanded)
+        assertTrue(expanded.any { ch -> ch.any { it in '\u0980'..'\u09FF' } })
+    }
+
+    @Test fun upgradedThirtyThousandSkillsHaveCleanTagsTier0AndManifestV4() {
+        val manifestFile = listOf(
+            java.io.File("../skills/divepilot-skills.json"),
+            java.io.File("skills/divepilot-skills.json")
+        ).firstOrNull { it.isFile }
+        assertNotNull("skills/divepilot-skills.json should exist", manifestFile)
+        val manifestText = manifestFile!!.readText()
+        assertEquals(4, ActionParser.intField(manifestText, "version"))
+        assertEquals(30_000, ActionParser.intField(manifestText, "total_skills"))
+        val tier0Expected = ActionParser.intField(manifestText, "tier0_executable") ?: 0
+        val tier2Expected = ActionParser.intField(manifestText, "tier2_state_gated") ?: 0
+        assertTrue("Expected Tier-0 rules > 0", tier0Expected > 0)
+        assertTrue("Expected Tier-2 rules > 0", tier2Expected > 0)
+
+        val skillsDir = manifestFile.parentFile!!
+        val packFiles = skillsDir.listFiles { f ->
+            f.isFile && f.extension == "json" && f.name != "divepilot-skills.json"
+        }?.sortedBy { it.name }.orEmpty()
+        assertEquals(18, packFiles.size)
+
+        var total = 0
+        var tier0 = 0
+        var tier2 = 0
+        var noiseTagHits = 0
+        var unsafeUris = 0
+        var invalidStateGates = 0
+        val uniqueIds = HashSet<String>(32_000)
+
+        for (file in packFiles) {
+            val rules = SkillPackCodec.decode(file.readText(), defaultSource = "remote", maxRules = 35_000)
+            total += rules.size
+            for (r in rules) {
+                uniqueIds.add(r.id)
+                if (r.tier == 0) {
+                    tier0++
+                    assertTrue(
+                        "Tier-0 rule ${r.id} missing selector",
+                        r.selectorResId.isNotBlank() || r.selectorLabel.isNotBlank()
+                    )
+                }
+                if (r.tier == 2) {
+                    tier2++
+                    if (r.stateGate.isNotBlank() && r.stateGate !in SkillRetriever.VALID_STATE_GATES) {
+                        invalidStateGates++
+                    }
+                }
+                if (r.deeplink.isNotBlank() && !SkillPackCodec.isSafeDeeplink(r.deeplink)) {
+                    unsafeUris++
+                }
+                noiseTagHits += r.intentTags.count { it in SkillRetriever.noiseTags }
+            }
+        }
+        assertEquals(30_000, total)
+        assertEquals(30_000, uniqueIds.size)
+        assertEquals(tier0Expected, tier0)
+        assertEquals(tier2Expected, tier2)
+        assertEquals("Noise tags must be fully cleaned", 0, noiseTagHits)
+        assertEquals("All deeplinks must pass safety check", 0, unsafeUris)
+        assertEquals("All Tier-2 state gates must be valid", 0, invalidStateGates)
+    }
 }
+

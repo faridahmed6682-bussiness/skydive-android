@@ -311,10 +311,11 @@ class AgentEngine(
 
                 val fastStartMs = System.currentTimeMillis()
                 val fastCacheGoal = plan.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal
+                var activeTier0SkillId: String? = null
                 val fastCandidate = if (!usedPlannerThisStep && !lastNoChange &&
                     !taskCounter.isTracking
                 ) {
-                    (SkydiveFastPath.tryMatch(
+                    val directHit = SkydiveFastPath.tryMatch(
                         goal = goal,
                         activeSubgoal = plan.activeSubgoal,
                         elements = screenElems,
@@ -326,7 +327,17 @@ class AgentEngine(
                         goal = fastCacheGoal,
                         elements = screenElems,
                         recentHistory = history
-                    ))?.takeUnless { cand ->
+                    )
+                    val resolved = directHit ?: skillPackStore.tryMatchExecutableSkill(
+                        pkg = beforePkg,
+                        goal = fastCacheGoal,
+                        liveElements = screenElems,
+                        recentHistory = history
+                    )?.let { (rule, act) ->
+                        activeTier0SkillId = rule.id
+                        act
+                    }
+                    resolved?.takeUnless { cand ->
                         blacklist.isBlacklisted(screenSig, cand)
                     }
                 } else null
@@ -336,15 +347,32 @@ class AgentEngine(
                 val plannerTier: String
                 if (fastCandidate != null) {
                     val isCacheHit = fastCandidate.reason.startsWith("⚡ ActionCache")
+                    val isSkillHit = fastCandidate.reason.startsWith("⚡ SkillExec")
+                    if (!isSkillHit) activeTier0SkillId = null
                     val size = a11y.realScreenSize()
                     w = size.first; h = size.second
                     rawBatch = listOf(fastCandidate)
-                    usedLane = if (isCacheHit) "ActionCache (0 LLM)" else "Skydive FastPath (0 LLM)"
+                    usedLane = when {
+                        isCacheHit -> "ActionCache (0 LLM)"
+                        isSkillHit -> "SkillExec Tier-0 (0 LLM)"
+                        else -> "Skydive FastPath (0 LLM)"
+                    }
                     usedMs = (System.currentTimeMillis() - fastStartMs).coerceAtLeast(1L)
-                    plannerTier = if (isCacheHit) "ActionCache" else "Skydive"
+                    plannerTier = when {
+                        isCacheHit -> "ActionCache"
+                        isSkillHit -> "SkillExec"
+                        else -> "Skydive"
+                    }
                     TokenTracker.recordZeroLlmHit(850L)
                     uiStatus("⚡ ${fastCandidate.reason.take(26)}", showStop = true)
-                    notifyStep(step, 0, goal, if (isCacheHit) "⚡ ActionCache ক্লিক" else "⚡ Skydive দ্রুত ক্লিক")
+                    notifyStep(
+                        step, 0, goal,
+                        when {
+                            isCacheHit -> "⚡ ActionCache ক্লিক"
+                            isSkillHit -> "⚡ স্কিল ফাস্ট ক্লিক"
+                            else -> "⚡ Skydive দ্রুত ক্লিক"
+                        }
+                    )
                 } else {
                     if (useTextOnly) {
                         val size = a11y.realScreenSize()
@@ -431,12 +459,23 @@ class AgentEngine(
                     }
                     if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
                     val activeGoalForSkills = plan.activeSubgoal ?: goal
+                    val activeStates = buildSet {
+                        if (kbOpenThisStep) add("keyboard_open")
+                        if (lastNoChange) add("no_change")
+                        if (loopGuard.isStuck) add("stuck")
+                    }
                     skillPackStore.ensurePackForApp(beforePkg, activeGoalForSkills) { msg -> log(msg) }
                     val skillBlock = AppSkillRegistry.promptFor(
                         beforePkg,
                         isStuck = loopGuard.isStuck || lastNoChange,
                         goal = goal
-                    ) + skillPackStore.promptBlockWithEmbeddings(beforePkg, activeGoalForSkills, settings.geminiKey())
+                    ) + skillPackStore.promptBlockWithEmbeddings(
+                        beforePkg,
+                        activeGoalForSkills,
+                        settings.geminiKey(),
+                        liveElements = screenElems,
+                        activeStates = activeStates
+                    )
                     val chatBlock = if (ChatContextAnalyzer.isChatGoal(goal, beforePkg, screenElems)) {
                         ChatContextAnalyzer.toPromptBlock(ChatContextAnalyzer.extractThread(screenElems))
                     } else ""
@@ -896,7 +935,7 @@ class AgentEngine(
                         ClickPrecisionGuard.normToPx(execAction.y, h),
                         label
                     )
-                    if (glideMs > 0L && plannerTier !in setOf("Skydive", "ActionCache")) {
+                    if (glideMs > 0L && plannerTier !in setOf("Skydive", "ActionCache", "SkillExec")) {
                         Thread.sleep((glideMs + 6L).coerceAtMost(85L))
                     }
                 }
@@ -1059,6 +1098,9 @@ class AgentEngine(
                 ) {
                     val spotSucceeded = ok && tapFinalChanged && !lastNoChange
                     val activeGoalKey = plan.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal
+                    activeTier0SkillId?.let { skillId ->
+                        skillPackStore.recordSkillOutcome(skillId, spotSucceeded)
+                    }
                     if (spotSucceeded) {
                         SkydiveActionCache.recordSuccess(
                             pkg = beforePkg,
