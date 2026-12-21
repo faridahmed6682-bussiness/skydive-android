@@ -1387,183 +1387,148 @@ object ClickPrecisionGuard {
     }
 }
 
-
-data class SnapResult(
-    val action: AgentAction,
-    val snapped: Boolean,
-    val reason: String = "",
-    val matchedElement: ScreenElement? = null
-)
-
 /**
- * High-precision mouse & click guard preventing wrong taps caused by:
- * - Partially scrolled off-screen bounds clamping to screen edges
- * - Integer truncation drift on small icons
- * - Near-miss visual coordinates landing just outside a button
- * - Sudden layout shifts / popups replacing the intended button right before click
+ * Skydive-style 0-LLM instant local fast-path for unambiguous navigation commands and
+ * crystal-clear single-target button/tab clicks inside the live loop (~2ms vs ~2000ms LLM).
  */
-object ClickPrecisionGuard {
+object SkydiveFastPath {
+    private val sensitiveRe = Regex(
+        """(?i)\b(pay|payment|bkash|nagad|rocket|upay|send\s*money|transfer|delete|remove|uninstall|password|passcode|otp|pin|confirm\s*order|checkout)\b|টাকা|পেমেন্ট|ডিলিট|মুছ|আনইনস্টল|পাসওয়ার্ড|পাসওয়ার্ড|ওটিপি|পিন"""
+    )
+    private val complexIntentRe = Regex(
+        """(?i)\b(type|write|enter\s+text|reply|comment|explain|describe|summarize|first|second|third|choose|pick|compare|install|download)\b|লিখ|টাইপ|রিপ্লাই|কমেন্ট|প্রথম|দ্বিতীয়|দ্বিতীয়|তৃতীয়|যদি|এবং|তারপর|এরপর|দিয়ে\s+সার্চ|দিয়ে\s+সার্চ|খুঁজে\s+বের"""
+    )
+    private val navBackRe = Regex(
+        """^(?:go\s+back|back|navigate\s+back|ব্যাক(?:\s+করো)?|পেছনে(?:\s+যাও)?|আগের\s+স্ক্রিনে(?:\s+যাও)?)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val navHomeRe = Regex(
+        """^(?:go\s+home|home(?:\s+screen)?|হোম(?:ে\s+যাও)?|হোম\s*স্ক্রিনে(?:\s+যাও)?)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val navScrollDownRe = Regex(
+        """^(?:scroll\s+down|swipe\s+up|নিচে\s*(?:স্ক্রল|যাও|নামো)(?:\s*করো)?)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val navScrollUpRe = Regex(
+        """^(?:scroll\s+up|swipe\s+down|উপরে\s*(?:স্ক্রল|যাও|ওঠো)(?:\s*করো)?)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val explicitActionRe = Regex(
+        """(?i)\b(tap|click|press|hit|open|select|go\s+to|switch\s+to)\b|ট্যাপ|ক্লিক|চাপ\s*দাও|চাপো|খোলো|যাও|ট্যাবে|বাটনে|আইকনে"""
+    )
+    private val stripPrefixRe = Regex(
+        """^(?:please|দয়া\s*করে|দয়া\s*করে|এখন|তারপর|tap(?:\s+on)?|click(?:\s+on)?|press|hit|open|select|go\s+to|switch\s+to|the)\s+""",
+        RegexOption.IGNORE_CASE
+    )
+    private val stripSuffixRe = Regex(
+        """(?:\s+(?:button|tab|icon|menu|link|option|please|ক্লিক\s*করো|ট্যাপ\s*করো|চাপ\s*দাও|চাপো|খোলো|যাও|বাটনে|বাটন|ট্যাবে|ট্যাব|আইকনে|আইকন)|-(?:এ|তে|য়ে|য়)|(?:এ|তে|য়ে|য়)\s+(?:ক্লিক|ট্যাপ|চাপ|যাও|খোলো).*)$""",
+        RegexOption.IGNORE_CASE
+    )
     private val nonWordRe = Regex("""[^\p{L}\p{N}\s]+""")
     private val wsRe = Regex("""\s+""")
 
-    /** Rounded normalized (0..1000) -> pixel conversion to eliminate truncation drift on small targets. */
-    fun normToPx(v: Int, total: Int): Int =
-        Math.round(v.coerceIn(0, 1000) * total / 1000f).coerceIn(0, (total - 1).coerceAtLeast(0))
+    private fun normalize(s: String): String =
+        wsRe.replace(nonWordRe.replace(s.lowercase(), " "), " ").trim()
 
-    /**
-     * Clip element bounds to the visible screen rectangle and return normalized
-     * [left, top, right, bottom, cx, cy] anchored to the VISIBLE center — never off-screen edges.
-     */
-    fun visibleNormalizedBounds(
-        left: Int, top: Int, right: Int, bottom: Int,
-        screenW: Int, screenH: Int
-    ): IntArray? {
-        if (screenW <= 0 || screenH <= 0) return null
-        val vl = left.coerceIn(0, screenW)
-        val vt = top.coerceIn(0, screenH)
-        val vr = right.coerceIn(0, screenW)
-        val vb = bottom.coerceIn(0, screenH)
-        if (vr <= vl || vb <= vt) return null
-        val nL = Math.round(vl * 1000f / screenW).coerceIn(0, 1000)
-        val nT = Math.round(vt * 1000f / screenH).coerceIn(0, 1000)
-        val nR = Math.round(vr * 1000f / screenW).coerceIn(0, 1000)
-        val nB = Math.round(vb * 1000f / screenH).coerceIn(0, 1000)
-        val nCx = Math.round(((vl + vr) * 0.5f) * 1000f / screenW).coerceIn(0, 1000)
-        val nCy = Math.round(((vt + vb) * 0.5f) * 1000f / screenH).coerceIn(0, 1000)
-        return intArrayOf(nL, nT, nR, nB, nCx, nCy)
-    }
-
-    private fun normalizeLabel(raw: String): String =
-        wsRe.replace(nonWordRe.replace(raw.lowercase(), " "), " ").trim()
-
-    private fun hasMeaningfulText(raw: String): Boolean {
-        val norm = normalizeLabel(raw)
-        return norm.length >= 2 && norm.any { it.isLetterOrDigit() }
-    }
-
-    /** True when two element labels plausibly refer to the same UI target (supports Bengali + English). */
-    fun labelsCompatible(expected: String, actual: String): Boolean {
-        val e = normalizeLabel(expected)
-        val a = normalizeLabel(actual)
-        if (e.isEmpty() || a.isEmpty()) return true
-        if (e == a || e in a || a in e) return true
-        val eTokens = e.split(' ').filter { it.length >= 2 }.toSet()
-        val aTokens = a.split(' ').filter { it.length >= 2 }.toSet()
-        if (eTokens.isEmpty() || aTokens.isEmpty()) return false
-        return eTokens.any { it in aTokens }
-    }
-
-    /**
-     * True when a labeled tap is about to hit a completely different labeled control
-     * (e.g. popup/ad/shift put "Cancel"/"Remove" where "Send"/"Add Friend" used to be).
-     */
-    fun isWrongTargetCollision(expectedLabel: String, actualLabel: String): Boolean {
-        if (!hasMeaningfulText(expectedLabel) || !hasMeaningfulText(actualLabel)) return false
-        return !labelsCompatible(expectedLabel, actualLabel)
-    }
-
-    /** Squared distance from point (px, py) to axis-aligned box [l..r, t..b] (0 if inside). */
-    private fun distSqToBox(px: Int, py: Int, l: Int, t: Int, r: Int, b: Int): Int {
-        val dx = when {
-            px < l -> l - px
-            px > r -> px - r
-            else -> 0
+    private fun extractTargetPhrase(query: String): String {
+        var cur = query.trim().trim('"', '\'', '“', '”', '.', '।', '!', '?')
+        repeat(4) {
+            val next = cur
+                .replace(stripPrefixRe, "")
+                .replace(stripSuffixRe, "")
+                .trim(' ', '-', '—', '"', '\'', '“', '”')
+            if (next == cur) return@repeat
+            cur = next
         }
-        val dy = when {
-            py < t -> t - py
-            py > b -> py - b
-            else -> 0
+        // Handle Bengali attached suffix like "Search-এ" or "People-এ" or "Settingsএ"
+        if (cur.endsWith("এ") && cur.length >= 3 && cur[cur.length - 2].isLetter() && cur[cur.length - 2].code < 128) {
+            cur = cur.dropLast(1).trim()
         }
-        return dx * dx + dy * dy
+        return cur
     }
 
-    /**
-     * Magnetically snap a tap/long_press/type coordinate to the exact live clickable/input node:
-     * 1) If [expectedElement] has a resId/label, snap to the closest matching live control (<= 140 norm shift).
-     * 2) If pure visual tap (no targetId) lands just outside (<= 26 norm) a small button/input on empty space,
-     *    snap dead-center onto that button so near-miss clicks never hit dead background.
-     */
-    fun snapToExactLiveElement(
-        action: AgentAction,
-        expectedElement: ScreenElement?,
-        liveElems: List<ScreenElement>,
-        maxIdentityShiftNorm: Int = 140,
-        maxMagneticGapNorm: Int = 26
-    ): SnapResult {
-        if (action.action !in setOf("tap", "long_press", "type") ||
-            action.x !in 0..1000 || action.y !in 0..1000 || liveElems.isEmpty()
+    fun tryMatch(
+        goal: String,
+        activeSubgoal: String?,
+        elements: List<ScreenElement>,
+        recentHistory: List<String>,
+        lastNoChange: Boolean
+    ): AgentAction? {
+        if (lastNoChange || elements.isEmpty()) return null
+        val query = (activeSubgoal?.takeIf { it.isNotBlank() } ?: goal).trim()
+        if (query.length < 2 || query.length > 70) return null
+        if (sensitiveRe.containsMatchIn(goal) || sensitiveRe.containsMatchIn(query)) return null
+        if (complexIntentRe.containsMatchIn(query)) return null
+
+        val lastLines = recentHistory.takeLast(3).joinToString("\n").lowercase()
+
+        when {
+            navBackRe.matches(query) -> {
+                if ("back " in lastLines) return null
+                return AgentAction("back", reason = "দ্রুত Back", confidence = 0.96)
+            }
+            navHomeRe.matches(query) -> {
+                if ("home " in lastLines) return null
+                return AgentAction("home", reason = "হোম স্ক্রিনে যাচ্ছি", confidence = 0.96)
+            }
+            navScrollDownRe.matches(query) -> {
+                return AgentAction("scroll_down", reason = "নিচে স্ক্রল", confidence = 0.95)
+            }
+            navScrollUpRe.matches(query) -> {
+                return AgentAction("scroll_up", reason = "উপরে স্ক্রল", confidence = 0.95)
+            }
+        }
+
+        val hasExplicitVerb = explicitActionRe.containsMatchIn(query)
+        val rawPhrase = extractTargetPhrase(query)
+        val targetNorm = normalize(rawPhrase)
+        if (targetNorm.length < 2) return null
+        val wordCount = targetNorm.split(' ').count { it.isNotBlank() }
+        // Require either explicit tap/open phrasing OR short direct 1-3 word button name
+        if (!hasExplicitVerb && wordCount > 3) return null
+
+        val interactive = elements.filter { el ->
+            (el.kind == "button" || el.kind == "input") &&
+                !el.state.contains("disabled", ignoreCase = true) &&
+                el.cx in 0..1000 && el.cy in 0..1000 &&
+                el.label.isNotBlank()
+        }
+        if (interactive.isEmpty()) return null
+
+        val exactMatches = interactive.filter { normalize(it.label) == targetNorm }
+        val chosen = when {
+            exactMatches.size == 1 -> exactMatches[0]
+            exactMatches.size > 1 -> return null // ambiguous duplicates — let LLM pick using {in:context}
+            wordCount == 1 && targetNorm.length >= 4 -> {
+                val wordRe = Regex("""(?:^|\s)${Regex.escape(targetNorm)}(?:\s|$)""")
+                val boundedMatches = interactive.filter { el ->
+                    val elNorm = normalize(el.label)
+                    elNorm.length <= targetNorm.length + 14 && wordRe.containsMatchIn(elNorm)
+                }
+                if (boundedMatches.size == 1) boundedMatches[0] else return null
+            }
+            else -> return null
+        }
+
+        // Prevent repeating the exact same fast-path tap twice in a row
+        val chosenNorm = normalize(chosen.label)
+        if (recentHistory.takeLast(3).any { line ->
+                val low = line.lowercase()
+                ("skydive" in low || "tap" in low) && (chosen.id.lowercase() in low || chosenNorm in normalize(line))
+            }
         ) {
-            return SnapResult(action, snapped = false)
-        }
-        val interactive = liveElems.filter {
-            (it.kind == "button" || it.kind == "input") && !it.state.contains("disabled")
-        }
-        if (interactive.isEmpty()) return SnapResult(action, snapped = false)
-
-        val maxShiftSq = maxIdentityShiftNorm * maxIdentityShiftNorm
-        if (expectedElement != null) {
-            val expRes = expectedElement.resId.trim()
-            val expLabel = expectedElement.label.trim()
-            if (expRes.isNotEmpty() || expLabel.length >= 2) {
-                val matches = interactive.filter { el ->
-                    val resOk = expRes.isNotEmpty() && el.resId.trim().equals(expRes, ignoreCase = true)
-                    val labelOk = expLabel.length >= 2 && labelsCompatible(expLabel, el.label)
-                    when {
-                        expRes.isNotEmpty() && expLabel.length >= 2 -> resOk && labelOk
-                        expRes.isNotEmpty() -> resOk
-                        else -> labelOk
-                    }
-                }
-                val best = matches.minByOrNull { el ->
-                    val dx = el.cx - action.x
-                    val dy = el.cy - action.y
-                    dx * dx + dy * dy
-                }
-                if (best != null) {
-                    val dx = best.cx - action.x
-                    val dy = best.cy - action.y
-                    if (dx * dx + dy * dy <= maxShiftSq) {
-                        val moved = dx * dx + dy * dy > 16
-                        return SnapResult(
-                            action = action.copy(x = best.cx, y = best.cy, targetId = best.id),
-                            snapped = moved,
-                            reason = best.label.ifBlank { best.resId },
-                            matchedElement = best
-                        )
-                    }
-                }
-            }
+            return null
         }
 
-        // Pure visual coordinate tap: if already inside an enabled interactive button, keep exact target
-        val alreadyInside = interactive.any { el ->
-            action.x in el.left..el.right && action.y in el.top..el.bottom
-        }
-        if (alreadyInside) return SnapResult(action, snapped = false)
-
-        // Near-miss magnetic snap onto closest small/medium interactive element within gap radius
-        val maxGapSq = maxMagneticGapNorm * maxMagneticGapNorm
-        val nearest = interactive
-            .filter { el ->
-                val bw = (el.right - el.left).coerceAtLeast(1)
-                val bh = (el.bottom - el.top).coerceAtLeast(1)
-                bw * bh < 180_000 // never magnetically snap onto giant full-screen containers
-            }
-            .map { el -> el to distSqToBox(action.x, action.y, el.left, el.top, el.right, el.bottom) }
-            .filter { (_, dSq) -> dSq in 1..maxGapSq }
-            .minByOrNull { (_, dSq) -> dSq }
-            ?.first
-
-        if (nearest != null) {
-            return SnapResult(
-                action = action.copy(x = nearest.cx, y = nearest.cy, targetId = nearest.id),
-                snapped = true,
-                reason = nearest.label.ifBlank { nearest.resId.ifBlank { nearest.id } },
-                matchedElement = nearest
-            )
-        }
-        return SnapResult(action, snapped = false)
+        return AgentAction(
+            action = "tap",
+            x = chosen.cx,
+            y = chosen.cy,
+            targetId = chosen.id,
+            reason = "Skydive ফাস্ট ট্যাপ: ${chosen.label.take(28)}",
+            confidence = 0.96
+        )
     }
 }
-
 

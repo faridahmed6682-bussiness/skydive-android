@@ -255,7 +255,7 @@ class AgentEngine(
                     fail("Accessibility চালু নেই — Settings থেকে DivePilot চালু করুন"); return
                 }
                 if (!stealth()) overlay.hideMarker()
-                Thread.sleep(if (step == resumeStep) 90 else 30)
+                Thread.sleep(if (step == resumeStep) 40 else 15)
                 if (stopRequested) return
 
                 // Apply any mid-task Live voice steering immediately before capturing/planning next step.
@@ -303,147 +303,177 @@ class AgentEngine(
                 var cleanJpegForGrounding: String? = null
                 var blackFrame = false
                 var combinedElems: List<ScreenElement> = screenElems
-
-                if (useTextOnly) {
-                    val size = a11y.realScreenSize()
-                    w = size.first; h = size.second
-                    if (!stealth() && settings.debugOverlay) overlay.showDebugElements(combinedElems)
-                    val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
-                    val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "⚡ ${it.take(22)}" } ?: "দ্রুত দেখছি…")
-                    uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
-                    notifyStep(step, 0, goal, phaseLabel)
-                } else {
-                    if (capture == null) {
-                        fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
-                    }
-                    // In stealth mode no chrome/pointer/status pill exists, avoiding capture flicker & delay.
-                    val needHideChrome = !stealth() || settings.showBubble
-                    if (needHideChrome) overlay.prepareForCapture()
-                    var bitmap = capture.captureBitmap()
-                    if (bitmap == null) { Thread.sleep(250); bitmap = capture.captureBitmap() }
-                    if (needHideChrome) overlay.restoreAfterCapture()
-                    if (bitmap == null) {
-                        fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
-                        return
-                    }
-                    // Coordinate scaling must match physical screen dimensions for accurate gestures.
-                    val realSize = a11y.realScreenSize()
-                    w = realSize.first; h = realSize.second
-                    blackFrame = isNearBlack(bitmap)
-                    val effGroundingUrl = settings.effectiveGroundingBaseUrl()
-                    val needCleanShot = !blackFrame && (
-                        (!richTree && settings.omniParserUrl.isNotBlank()) ||
-                            (settings.groundingEnabled && effGroundingUrl.isNotBlank())
-                        )
-                    val rawJpeg = if (needCleanShot) ModelClient.screenshotBase64(bitmap, emptyList()) else null
-                    if (settings.groundingEnabled && effGroundingUrl.isNotBlank() && !blackFrame) {
-                        cleanJpegForGrounding = rawJpeg
-                    }
-                    if (!blackFrame && !richTree) {
-                        var extraElems: List<ScreenElement> = emptyList()
-                        if (settings.omniParserUrl.isNotBlank() && rawJpeg != null) {
-                            extraElems = OmniParserClient.parseScreenshot(settings.omniParserUrl, rawJpeg)
-                            if (extraElems.isNotEmpty()) {
-                                log("👁️ OmniParser: ${extraElems.size}টা visual element শনাক্ত")
-                            }
-                        }
-                        if (extraElems.isEmpty() && settings.ocrFallbackEnabled) {
-                            val ocrStart = System.currentTimeMillis()
-                            extraElems = OcrFallback.recognize(bitmap, screenElems)
-                            if (extraElems.isNotEmpty()) {
-                                log("🔤 OCR (on-device): ${extraElems.size}টা লেখা (${System.currentTimeMillis() - ocrStart}ms)")
-                            }
-                        }
-                        if (extraElems.isNotEmpty()) combinedElems = screenElems + extraElems
-                    }
-                    val maxDetailShot = !settings.tokenSaverEnabled || loopGuard.isStuck || lastNoChange ||
-                        usedPlannerThisStep || step == resumeStep || ModelClient.shouldUseHighDetail(combinedElems)
-                    b64 = ModelClient.screenshotBase64(
-                        bitmap,
-                        if (blackFrame) emptyList() else combinedElems,
-                        maxDetail = maxDetailShot
-                    )
-                    bitmap.recycle()
-                    if (blackFrame && combinedElems.isEmpty()) {
-                        fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
-                        return
-                    }
-                    if (!stealth() && settings.debugOverlay && !blackFrame) overlay.showDebugElements(combinedElems)
-                    val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
-                    val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "🪂 ${it.take(22)}" } ?: "স্ক্রিন দেখছি…")
-                    uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
-                    notifyStep(step, 0, goal, phaseLabel)
-                }
-                val tokenSaver = settings.tokenSaverEnabled
-                val uiPayload = if (tokenSaver) {
-                    val comp = ElementCompressor.compress(combinedElems)
-                    TokenTracker.recordSaved(comp.estimatedSavedTokens)
-                    comp.text
-                } else {
-                    combinedElems.joinToString("\n") { it.toPromptLine() }
-                }
-                val (promptHistory, savedHistTok) = if (tokenSaver) {
-                    HistoryPruner.prune(history, maxRecent = 10)
-                } else {
-                    history to 0L
-                }
-                if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
-                val activeGoalForSkills = plan.activeSubgoal ?: goal
-                skillPackStore.ensurePackForApp(beforePkg, activeGoalForSkills) { msg -> log(msg) }
-                val skillBlock = AppSkillRegistry.promptFor(
-                    beforePkg,
-                    isStuck = loopGuard.isStuck || lastNoChange,
-                    goal = goal
-                ) + skillPackStore.promptBlockWithEmbeddings(beforePkg, activeGoalForSkills, settings.geminiKey())
-                val chatBlock = if (ChatContextAnalyzer.isChatGoal(goal, beforePkg, screenElems)) {
-                    ChatContextAnalyzer.toPromptBlock(ChatContextAnalyzer.extractThread(screenElems))
-                } else ""
-                val blacklistBlock = blacklist.promptBlock(screenSig)
-                val stepEstimatedChars = uiPayload.length + promptHistory.sumOf { it.length } + skillBlock.length + chatBlock.length
-                val stepLanes = if (usedPlannerThisStep) {
-                    TierLaneSelector.selectPlannerLanes(
-                        settings.lanes(), settings.plannerModel, settings.strictVisionRouting
-                    )
-                } else {
-                    TierLaneSelector.selectWorkerLanes(
-                        settings.lanes(), settings.workerModel,
-                        requireVision = b64 != null,
-                        strictVision = settings.strictVisionRouting,
-                        hasImage = b64 != null,
-                        estimatedChars = stepEstimatedChars
-                    )
-                }
-                val tierTag = if (usedPlannerThisStep) "Planner" else "Worker"
                 var usedLane = ""
                 var usedMs = 0L
-                val rawBatch = try {
-                    ModelClient.nextActionBatchWithFailover(
-                        stepLanes, goal, promptHistory,
-                        "Pkg: $beforePkg\n" +
-                            plan.promptBlock() +
-                            taskCounter.promptBlock() +
-                            (if (kbOpenThisStep) "Keyboard: OPEN covering bottom y>=$kbTopThisStep..1000. If your target is obscured beneath the keyboard, press enter or back to close keyboard.\n" else "") +
-                            skillBlock +
-                            blacklistBlock +
-                            chatBlock +
-                            (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
-                            learnedText(
-                                goalQuery = plan.activeSubgoal ?: goal,
-                                liveElems = screenElems,
-                                screenSig = screenSig,
-                                compact = tokenSaver
-                            ) + uiPayload, b64,
-                        log = { log(it) }, isStopped = { stopRequested },
-                        onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms },
-                        tokenSaver = tokenSaver,
-                        requireVision = b64 != null && settings.strictVisionRouting,
-                        respectTierOrder = true,
-                        allowChunking = settings.actionChunkingEnabled
-                    )
-                } catch (e: ModelException) {
-                    fail("❌ ${e.message}"); return
-                } catch (e: Exception) {
-                    fail("❌ Network/model error: ${e.message}"); return
+
+                val fastStartMs = System.currentTimeMillis()
+                val fastCandidate = if (!usedPlannerThisStep && !lastNoChange &&
+                    !taskCounter.isTracking
+                ) {
+                    SkydiveFastPath.tryMatch(
+                        goal = goal,
+                        activeSubgoal = plan.activeSubgoal,
+                        elements = screenElems,
+                        recentHistory = history,
+                        lastNoChange = lastNoChange
+                    )?.takeUnless { cand ->
+                        blacklist.isBlacklisted(screenSig, cand)
+                    }
+                } else null
+
+                val rawBatch: List<AgentAction>
+                var uiPayload = ""
+                val plannerTier: String
+                if (fastCandidate != null) {
+                    val size = a11y.realScreenSize()
+                    w = size.first; h = size.second
+                    rawBatch = listOf(fastCandidate)
+                    usedLane = "Skydive FastPath (0 LLM)"
+                    usedMs = (System.currentTimeMillis() - fastStartMs).coerceAtLeast(1L)
+                    plannerTier = "Skydive"
+                    TokenTracker.recordZeroLlmHit(850L)
+                    uiStatus("⚡ ${fastCandidate.reason.take(26)}", showStop = true)
+                    notifyStep(step, 0, goal, "⚡ Skydive দ্রুত ক্লিক")
+                } else {
+                    if (useTextOnly) {
+                        val size = a11y.realScreenSize()
+                        w = size.first; h = size.second
+                        if (!stealth() && settings.debugOverlay) overlay.showDebugElements(combinedElems)
+                        val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
+                        val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "⚡ ${it.take(22)}" } ?: "দ্রুত দেখছি…")
+                        uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
+                        notifyStep(step, 0, goal, phaseLabel)
+                    } else {
+                        if (capture == null) {
+                            fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
+                        }
+                        // In stealth mode no chrome/pointer/status pill exists, avoiding capture flicker & delay.
+                        val needHideChrome = !stealth() || settings.showBubble
+                        if (needHideChrome) overlay.prepareForCapture()
+                        var bitmap = capture.captureBitmap()
+                        if (bitmap == null) { Thread.sleep(250); bitmap = capture.captureBitmap() }
+                        if (needHideChrome) overlay.restoreAfterCapture()
+                        if (bitmap == null) {
+                            fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
+                            return
+                        }
+                        // Coordinate scaling must match physical screen dimensions for accurate gestures.
+                        val realSize = a11y.realScreenSize()
+                        w = realSize.first; h = realSize.second
+                        blackFrame = isNearBlack(bitmap)
+                        val effGroundingUrl = settings.effectiveGroundingBaseUrl()
+                        val needCleanShot = !blackFrame && (
+                            (!richTree && settings.omniParserUrl.isNotBlank()) ||
+                                (settings.groundingEnabled && effGroundingUrl.isNotBlank())
+                            )
+                        val rawJpeg = if (needCleanShot) ModelClient.screenshotBase64(bitmap, emptyList()) else null
+                        if (settings.groundingEnabled && effGroundingUrl.isNotBlank() && !blackFrame) {
+                            cleanJpegForGrounding = rawJpeg
+                        }
+                        if (!blackFrame && !richTree) {
+                            var extraElems: List<ScreenElement> = emptyList()
+                            if (settings.omniParserUrl.isNotBlank() && rawJpeg != null) {
+                                extraElems = OmniParserClient.parseScreenshot(settings.omniParserUrl, rawJpeg)
+                                if (extraElems.isNotEmpty()) {
+                                    log("👁️ OmniParser: ${extraElems.size}টা visual element শনাক্ত")
+                                }
+                            }
+                            if (extraElems.isEmpty() && settings.ocrFallbackEnabled) {
+                                val ocrStart = System.currentTimeMillis()
+                                extraElems = OcrFallback.recognize(bitmap, screenElems)
+                                if (extraElems.isNotEmpty()) {
+                                    log("🔤 OCR (on-device): ${extraElems.size}টা লেখা (${System.currentTimeMillis() - ocrStart}ms)")
+                                }
+                            }
+                            if (extraElems.isNotEmpty()) combinedElems = screenElems + extraElems
+                        }
+                        val maxDetailShot = !settings.tokenSaverEnabled || loopGuard.isStuck || lastNoChange ||
+                            usedPlannerThisStep || step == resumeStep || ModelClient.shouldUseHighDetail(combinedElems)
+                        b64 = ModelClient.screenshotBase64(
+                            bitmap,
+                            if (blackFrame) emptyList() else combinedElems,
+                            maxDetail = maxDetailShot
+                        )
+                        bitmap.recycle()
+                        if (blackFrame && combinedElems.isEmpty()) {
+                            fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
+                            return
+                        }
+                        if (!stealth() && settings.debugOverlay && !blackFrame) overlay.showDebugElements(combinedElems)
+                        val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
+                        val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "🪂 ${it.take(22)}" } ?: "স্ক্রিন দেখছি…")
+                        uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
+                        notifyStep(step, 0, goal, phaseLabel)
+                    }
+                    val tokenSaver = settings.tokenSaverEnabled
+                    uiPayload = if (tokenSaver) {
+                        val comp = ElementCompressor.compress(combinedElems)
+                        TokenTracker.recordSaved(comp.estimatedSavedTokens)
+                        comp.text
+                    } else {
+                        combinedElems.joinToString("\n") { it.toPromptLine() }
+                    }
+                    val (promptHistory, savedHistTok) = if (tokenSaver) {
+                        HistoryPruner.prune(history, maxRecent = 10)
+                    } else {
+                        history to 0L
+                    }
+                    if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
+                    val activeGoalForSkills = plan.activeSubgoal ?: goal
+                    skillPackStore.ensurePackForApp(beforePkg, activeGoalForSkills) { msg -> log(msg) }
+                    val skillBlock = AppSkillRegistry.promptFor(
+                        beforePkg,
+                        isStuck = loopGuard.isStuck || lastNoChange,
+                        goal = goal
+                    ) + skillPackStore.promptBlockWithEmbeddings(beforePkg, activeGoalForSkills, settings.geminiKey())
+                    val chatBlock = if (ChatContextAnalyzer.isChatGoal(goal, beforePkg, screenElems)) {
+                        ChatContextAnalyzer.toPromptBlock(ChatContextAnalyzer.extractThread(screenElems))
+                    } else ""
+                    val blacklistBlock = blacklist.promptBlock(screenSig)
+                    val stepEstimatedChars = uiPayload.length + promptHistory.sumOf { it.length } + skillBlock.length + chatBlock.length
+                    val stepLanes = if (usedPlannerThisStep) {
+                        TierLaneSelector.selectPlannerLanes(
+                            settings.lanes(), settings.plannerModel, settings.strictVisionRouting
+                        )
+                    } else {
+                        TierLaneSelector.selectWorkerLanes(
+                            settings.lanes(), settings.workerModel,
+                            requireVision = b64 != null,
+                            strictVision = settings.strictVisionRouting,
+                            hasImage = b64 != null,
+                            estimatedChars = stepEstimatedChars
+                        )
+                    }
+                    plannerTier = if (usedPlannerThisStep) "Planner" else "Worker"
+                    rawBatch = try {
+                        ModelClient.nextActionBatchWithFailover(
+                            stepLanes, goal, promptHistory,
+                            "Pkg: $beforePkg\n" +
+                                plan.promptBlock() +
+                                taskCounter.promptBlock() +
+                                (if (kbOpenThisStep) "Keyboard: OPEN covering bottom y>=$kbTopThisStep..1000. If your target is obscured beneath the keyboard, press enter or back to close keyboard.\n" else "") +
+                                skillBlock +
+                                blacklistBlock +
+                                chatBlock +
+                                (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
+                                learnedText(
+                                    goalQuery = plan.activeSubgoal ?: goal,
+                                    liveElems = screenElems,
+                                    screenSig = screenSig,
+                                    compact = tokenSaver
+                                ) + uiPayload, b64,
+                            log = { log(it) }, isStopped = { stopRequested },
+                            onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms },
+                            tokenSaver = tokenSaver,
+                            requireVision = b64 != null && settings.strictVisionRouting,
+                            respectTierOrder = true,
+                            allowChunking = settings.actionChunkingEnabled
+                        )
+                    } catch (e: ModelException) {
+                        fail("❌ ${e.message}"); return
+                    } catch (e: Exception) {
+                        fail("❌ Network/model error: ${e.message}"); return
+                    }
                 }
                 if (stopRequested) return
                 val rawAction = rawBatch.first()
@@ -451,7 +481,7 @@ class AgentEngine(
                     rawBatch.drop(1).map { ActionParser.resolveTarget(it, combinedElems) }
                 } else emptyList()
                 var action = ActionParser.resolveTarget(rawAction, combinedElems)
-                val timingTag = if (usedMs > 0) " [$tierTag • ${usedMs}ms • $usedLane]" else " [$tierTag]"
+                val timingTag = if (usedMs > 0) " [$plannerTier • ${usedMs}ms • $usedLane]" else " [$plannerTier]"
                 // Dual-Model Split: optional dedicated Grounding lane (Gemini Robotics ER 2 / UI-TARS / AutoGLM).
                 var visuallyGrounded = false
                 val groundingUrl = settings.effectiveGroundingBaseUrl()
@@ -855,7 +885,7 @@ class AgentEngine(
                         ClickPrecisionGuard.normToPx(execAction.y, h),
                         label
                     )
-                    if (glideMs > 0L) Thread.sleep((glideMs + 15L).coerceAtMost(330L))
+                    if (glideMs > 0L) Thread.sleep((glideMs + 8L).coerceAtMost(160L))
                 }
                 if (needsGate) {
                     val approved = awaitApproval(execAction, targetText)
@@ -880,7 +910,7 @@ class AgentEngine(
                         ClickPrecisionGuard.normToPx(execAction.x, w),
                         ClickPrecisionGuard.normToPx(execAction.y, h)
                     )
-                    Thread.sleep(45)
+                    Thread.sleep(25)
                 }
                 if (!stealth() && (execAction.action == "swipe" || execAction.action.startsWith("scroll"))) {
                     val sx = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.x, w) else w / 2

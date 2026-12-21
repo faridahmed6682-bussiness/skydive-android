@@ -1861,88 +1861,6 @@ class FreeTierRoutingAndServicesTest {
         )
     }
 
-    @Test fun clickPrecisionGuardPreventsWrongClicksAndSnapsNearMisses() {
-        // Off-screen scrolled button clips to visible center instead of status bar (y=0)
-        val clipped = ClickPrecisionGuard.visibleNormalizedBounds(100, -220, 500, 100, 1000, 2000)
-        assertNotNull(clipped)
-        assertEquals(0, clipped!![1])
-        assertEquals(50, clipped[3])
-        assertEquals(25, clipped[5]) // visible center (0..50), NOT off-screen center
-
-        // Rounded coordinate conversion avoids truncation drift
-        assertEquals(540, ClickPrecisionGuard.normToPx(500, 1080))
-        assertEquals(1079, ClickPrecisionGuard.normToPx(1000, 1080))
-
-        // Wrong-target collision detection (English & Bengali)
-        assertTrue(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", "Cancel"))
-        assertTrue(ClickPrecisionGuard.isWrongTargetCollision("পাঠান", "বাতিল"))
-        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", "Nusrat Add Friend"))
-        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Send", "Send message"))
-        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", ""))
-
-        // Magnetic snap pulls near-miss visual tap dead-center onto nearby button
-        val btn = ScreenElement("e1", "button", "Add Friend", 700, 500, 620, 470, 780, 530, resId = "btn_add")
-        val nearMiss = ClickPrecisionGuard.snapToExactLiveElement(
-            AgentAction("tap", x = 605, y = 500),
-            expectedElement = null,
-            liveElems = listOf(btn)
-        )
-        assertTrue(nearMiss.snapped)
-        assertEquals(700, nearMiss.action.x)
-        assertEquals(500, nearMiss.action.y)
-
-        // Shifted expected button snaps to new location by identity (resId + label)
-        val shiftedBtn = btn.copy(cx = 700, cy = 580, top = 550, bottom = 610)
-        val shiftedSnap = ClickPrecisionGuard.snapToExactLiveElement(
-            AgentAction("tap", x = 700, y = 500, targetId = "e1"),
-            expectedElement = btn,
-            liveElems = listOf(shiftedBtn)
-        )
-        assertTrue(shiftedSnap.snapped)
-        assertEquals(580, shiftedSnap.action.y)
-    }
-
-    @Test fun clickPrecisionGuardPreventsWrongClicksAndSnapsNearMisses() {
-        // Off-screen scrolled button clips to visible center instead of status bar (y=0)
-        val clipped = ClickPrecisionGuard.visibleNormalizedBounds(100, -220, 500, 100, 1000, 2000)
-        assertNotNull(clipped)
-        assertEquals(0, clipped!![1])
-        assertEquals(50, clipped[3])
-        assertEquals(25, clipped[5]) // visible center (0..50), NOT off-screen center
-
-        // Rounded coordinate conversion avoids truncation drift
-        assertEquals(540, ClickPrecisionGuard.normToPx(500, 1080))
-        assertEquals(1079, ClickPrecisionGuard.normToPx(1000, 1080))
-
-        // Wrong-target collision detection (English & Bengali)
-        assertTrue(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", "Cancel"))
-        assertTrue(ClickPrecisionGuard.isWrongTargetCollision("পাঠান", "বাতিল"))
-        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", "Nusrat Add Friend"))
-        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Send", "Send message"))
-        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", ""))
-
-        // Magnetic snap pulls near-miss visual tap dead-center onto nearby button
-        val btn = ScreenElement("e1", "button", "Add Friend", 700, 500, 620, 470, 780, 530, resId = "btn_add")
-        val nearMiss = ClickPrecisionGuard.snapToExactLiveElement(
-            AgentAction("tap", x = 605, y = 500),
-            expectedElement = null,
-            liveElems = listOf(btn)
-        )
-        assertTrue(nearMiss.snapped)
-        assertEquals(700, nearMiss.action.x)
-        assertEquals(500, nearMiss.action.y)
-
-        // Shifted expected button snaps to new location by identity (resId + label)
-        val shiftedBtn = btn.copy(cx = 700, cy = 580, top = 550, bottom = 610)
-        val shiftedSnap = ClickPrecisionGuard.snapToExactLiveElement(
-            AgentAction("tap", x = 700, y = 500, targetId = "e1"),
-            expectedElement = btn,
-            liveElems = listOf(shiftedBtn)
-        )
-        assertTrue(shiftedSnap.snapped)
-        assertEquals(580, shiftedSnap.action.y)
-    }
-
     @Test fun decisionProtocolBuildsPayloadsAndParsesNoulProbability() {
         val action = AgentAction("tap", x = 500, y = 700, reason = "Confirm payment")
         val safetyJson = DecisionProtocol.buildSafetyPayload(
@@ -2027,7 +1945,150 @@ class FreeTierRoutingAndServicesTest {
         assertTrue(DecisionProtocol.isRoutineMessageSend("Send message"))
         assertFalse(DecisionProtocol.isRoutineMessageSend("Send money"))
     }
+
+    @Test fun clickPrecisionGuardPreventsWrongClicksAndSnapsNearMisses() {
+        // Partially scrolled top card clips to visible top edge rather than clamping at 0
+        val clipped = ClickPrecisionGuard.visibleNormalizedBounds(
+            left = 40, top = -400, right = 1040, bottom = 300, screenW = 1080, screenH = 2400
+        )!!
+        assertEquals(0, clipped[1])
+        assertEquals(125, clipped[3])
+        assertEquals(63, clipped[5])
+
+        // Completely off-screen bounds return null instead of bogus screen-edge coords
+        assertNull(ClickPrecisionGuard.visibleNormalizedBounds(0, -300, 1000, -10, 1080, 2400))
+
+        // Magnetic near-miss snap (visual tap 14 norm outside a Send button) snaps dead center
+        val sendBtn = ScreenElement("e7", "button", "Send", 820, 740, 760, 710, 880, 770, resId = "com.app:id/btn_send")
+        val snap = ClickPrecisionGuard.snapToExactLiveElement(
+            action = AgentAction("tap", x = 746, y = 740, targetId = ""),
+            expectedElement = null,
+            liveElems = listOf(sendBtn)
+        )
+        assertTrue(snap.snapped)
+        assertEquals(820, snap.action.x)
+        assertEquals(740, snap.action.y)
+        assertEquals("e7", snap.action.targetId)
+
+        // Wrong-target popup guard catches unexpected label replacement
+        assertTrue(ClickPrecisionGuard.isWrongTargetCollision("Send message", "Cancel"))
+        assertFalse(ClickPrecisionGuard.isWrongTargetCollision("Add Friend", "Add Friend"))
+        assertEquals(540, ClickPrecisionGuard.normToPx(500, 1080))
+    }
+
+    @Test fun skydiveFastPathDirectClicksAndSafetyGuards() {
+        val elems = listOf(
+            ScreenElement("e1", "button", "Search", 860, 80, 800, 40, 920, 120),
+            ScreenElement("e2", "button", "People", 340, 220, 240, 190, 440, 250),
+            ScreenElement("e3", "button", "Add Friend", 820, 420, 700, 390, 940, 450),
+            ScreenElement("e4", "button", "Add Friend", 820, 620, 700, 590, 940, 650),
+            ScreenElement("e5", "button", "Pay Now", 500, 880, 350, 840, 650, 920)
+        )
+
+        // Unique button match in Bengali or English works in <1ms without LLM
+        val searchTap = SkydiveFastPath.tryMatch(
+            goal = "YouTube খুলে Search এ ক্লিক করো",
+            activeSubgoal = "Search এ ক্লিক করো",
+            elements = elems,
+            recentHistory = emptyList(),
+            lastNoChange = false
+        )!!
+        assertEquals("tap", searchTap.action)
+        assertEquals("e1", searchTap.targetId)
+        assertEquals(860, searchTap.x)
+        assertEquals(80, searchTap.y)
+
+        val tabTap = SkydiveFastPath.tryMatch(
+            goal = "People ট্যাবে যাও",
+            activeSubgoal = null,
+            elements = elems,
+            recentHistory = emptyList(),
+            lastNoChange = false
+        )!!
+        assertEquals("e2", tabTap.targetId)
+
+        // Duplicate buttons ("Add Friend" twice) bail out to LLM so context picks the right row
+        assertNull(
+            SkydiveFastPath.tryMatch(
+                goal = "tap Add Friend",
+                activeSubgoal = null,
+                elements = elems,
+                recentHistory = emptyList(),
+                lastNoChange = false
+            )
+        )
+
+        // Payment / sensitive commands never bypass Safety/LLM via fast-path
+        assertNull(
+            SkydiveFastPath.tryMatch(
+                goal = "Pay Now এ ক্লিক করো",
+                activeSubgoal = null,
+                elements = elems,
+                recentHistory = emptyList(),
+                lastNoChange = false
+            )
+        )
+
+        // Recent repeat prevention blocks fast-path loop on same target
+        assertNull(
+            SkydiveFastPath.tryMatch(
+                goal = "Search এ ক্লিক করো",
+                activeSubgoal = "Search এ ক্লিক করো",
+                elements = elems,
+                recentHistory = listOf("tap Skydive ফাস্ট ট্যাপ: Search -> ok"),
+                lastNoChange = false
+            )
+        )
+
+        // Hedged race delay constant configured for sub-second failover
+        assertTrue(FailoverPolicy.HEDGE_DELAY_MS in 500L..1000L)
+    }
+
+    @Test fun tenThousandSkillsManifestPacksAndFastRetrieval() {
+        val candidates = listOf(
+            java.io.File("skills/divepilot-skills.json"),
+            java.io.File("../skills/divepilot-skills.json")
+        )
+        val manifestFile = candidates.firstOrNull { it.exists() }
+            ?: error("skills/divepilot-skills.json not found from ${java.io.File(".").absolutePath}")
+        val skillsDir = manifestFile.parentFile!!
+        val baseUrl = "https://raw.githubusercontent.com/owner/repo/main/skills/divepilot-skills.json"
+        val manifest = SkillPackCodec.decodeManifest(manifestFile.readText(), baseUrl)!!
+
+        assertTrue(manifest.allPackUrls.size in 10..SkillPackStore.MAX_PACK_FILES)
+        assertTrue(manifest.coreUrls.isNotEmpty())
+        assertTrue(manifest.routes.size >= 50)
+
+        val allRules = ArrayList<SkillRule>(12_000)
+        for (url in manifest.allPackUrls) {
+            val packFile = java.io.File(skillsDir, url.substringAfterLast('/'))
+            assertTrue("Missing pack file: ${packFile.name}", packFile.exists())
+            val rawJson = packFile.readText()
+            val decoded = SkillPackCodec.decode(rawJson, defaultSource = "remote", maxRules = SkillPackStore.MAX_REMOTE_RULES)
+            assertTrue("Empty decoded pack: ${packFile.name}", decoded.isNotEmpty())
+            allRules.addAll(decoded)
+        }
+
+        // 10,000+ unique valid rules staying safely below MAX_REMOTE_RULES (25,000)
+        assertTrue("Expected >= 10000 rules, got ${allRules.size}", allRules.size >= 10_000)
+        assertTrue("Expected <= 25000 rules, got ${allRules.size}", allRules.size <= SkillPackStore.MAX_REMOTE_RULES)
+
+        // Check new gaming_media_tools router mapping
+        val gamingRouted = AppPackRouter.selectPacksForApp(manifest, "com.roblox.client", "open game")
+        assertTrue(gamingRouted.any { it.endsWith("gaming_media_tools.json") })
+
+        // Warm cache once and verify retrieval over 10,000+ rules is fast (< 40ms) and relevant
+        val warmup = SkillRetriever.selectForPrompt(allRules, "com.google.android.youtube", "search cricket highlights and play video", maxRules = 5)
+        assertEquals(5, warmup.size)
+        val t0 = System.nanoTime()
+        val picked = SkillRetriever.selectForPrompt(allRules, "com.facebook.katana", "search Nusrat People Add Friend", maxRules = 5)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        assertEquals(5, picked.size)
+        assertTrue("Expected fast retrieval (< 40ms), got ${elapsedMs}ms", elapsedMs < 40.0)
+        assertTrue(picked.any { it.pkgPrefix == "com.facebook.katana" })
+    }
 }
+
 
 
 

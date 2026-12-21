@@ -480,12 +480,25 @@ object SkillRetriever {
         "the", "and", "for", "with", "from", "this", "that", "into", "after", "then",
         "করো", "করে", "দাও", "যদি", "হলে", "থেকে", "দিয়ে", "দিয়ে", "জন্য", "এবং", "তারপর"
     )
+    private const val MAX_TOKEN_CACHE = 30_000
+    private val ruleTokenCache = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
 
     fun tokenize(text: String): Set<String> =
         wordRegex.findAll(text.lowercase())
             .map { it.value }
             .filter { it !in stopWords }
             .toSet()
+
+    private fun cachedRuleTokens(r: SkillRule): Set<String> {
+        val key = "${r.id}|${r.rule.hashCode()}"
+        ruleTokenCache[key]?.let { return it }
+        if (ruleTokenCache.size > MAX_TOKEN_CACHE) {
+            ruleTokenCache.clear()
+        }
+        val computed = tokenize(r.rule)
+        ruleTokenCache.putIfAbsent(key, computed)
+        return computed
+    }
 
     fun inferTags(text: String): List<String> =
         tokenize(text).take(6).toList()
@@ -500,36 +513,54 @@ object SkillRetriever {
         if (rules.isEmpty() || maxRules <= 0) return emptyList()
         val lowPkg = pkg.trim().lowercase()
         val goalTokens = tokenize(goal)
-        return rules
-            .asSequence()
-            .filter { it.enabled && it.rule.isNotBlank() }
-            .filter { r ->
-                r.pkgPrefix == "*" || (lowPkg.isNotBlank() && lowPkg.startsWith(r.pkgPrefix, ignoreCase = true))
+        val keepCap = (maxRules * 4).coerceAtLeast(16)
+        val cmp = compareBy<Pair<SkillRule, Float>> { it.second }.thenBy { it.first.updatedAtMs }
+        val minHeap = java.util.PriorityQueue(keepCap + 2, cmp)
+
+        for (r in rules) {
+            if (!r.enabled || r.rule.isBlank()) continue
+            if (r.pkgPrefix != "*" && (lowPkg.isBlank() || !lowPkg.startsWith(r.pkgPrefix, ignoreCase = true))) {
+                continue
             }
-            .map { r ->
-                var score = 0f
-                score += if (r.pkgPrefix == "*") 2f else 12f
-                score += when (r.source) {
-                    "custom" -> 6f
-                    "learned" -> (4 + r.successCount.coerceAtMost(5)).toFloat()
-                    else -> 2f
-                }
-                if (goalTokens.isNotEmpty()) {
-                    val tagMatches = r.intentTags.count { tag ->
-                        goalTokens.any { gt -> gt == tag || gt.contains(tag) || tag.contains(gt) }
+            var score = if (r.pkgPrefix == "*") 2f else 12f
+            score += when (r.source) {
+                "custom" -> 6f
+                "learned" -> (4 + r.successCount.coerceAtMost(5)).toFloat()
+                else -> 2f
+            }
+            if (goalTokens.isNotEmpty()) {
+                var tagMatches = 0
+                for (tag in r.intentTags) {
+                    if (goalTokens.any { gt -> gt == tag || gt.contains(tag) || tag.contains(gt) }) {
+                        tagMatches++
                     }
-                    score += tagMatches * 5f
-                    val ruleTokens = tokenize(r.rule)
-                    val ruleMatches = goalTokens.intersect(ruleTokens).size
-                    score += ruleMatches * 2f
                 }
-                semanticScores[r.id]?.let { score += it }
-                r to score
+                score += tagMatches * 5f
+                val ruleTokens = cachedRuleTokens(r)
+                var ruleMatches = 0
+                for (gt in goalTokens) {
+                    if (gt in ruleTokens) ruleMatches++
+                }
+                score += ruleMatches * 2f
             }
+            semanticScores[r.id]?.let { score += it }
+            val cand = r to score
+            if (minHeap.size < keepCap) {
+                minHeap.offer(cand)
+            } else {
+                val head = minHeap.peek()
+                if (head != null && cmp.compare(cand, head) > 0) {
+                    minHeap.poll()
+                    minHeap.offer(cand)
+                }
+            }
+        }
+        return minHeap
             .sortedWith(
                 compareByDescending<Pair<SkillRule, Float>> { it.second }
                     .thenByDescending { it.first.updatedAtMs }
             )
+            .asSequence()
             .map { it.first }
             .distinctBy { it.rule.lowercase() }
             .take(maxRules)
@@ -633,6 +664,7 @@ object AppPackRouter {
         listOf("android.settings", "vending", "nbu.files", "deskclock", "calculator", "camera", "gallery", "gboard", "weather", "translate", "shareit", "zapya") to listOf("system", "util"),
         listOf("duolingo", "coursera", "udemy", "khan", "quizlet", "kindle", "medium", "substack", "bbc", "prothom", "shikho", "tenminuteschool", "10minute") to listOf("learn", "news", "book"),
         listOf("spotify", "soundcloud", "shazam", "deezer", "jiosaavn", "mxtech", "vlc", "play.games") to listOf("entertain", "music", "game"),
+        listOf("roblox", "freefire", "tencent.ig", "pubg", "ludo", "chess", "mobile.legends", "screenrecorder", "cloudflare", "torproject", "steam", "supercell", "mojang") to listOf("gaming", "game"),
         listOf("bkash", "nagad", "rocket", "upay", "paypal", "wise", "revolut", "splitwise", "wallet", "gpay", "paisa") to listOf("finance", "bangladesh", "south_asia"),
         listOf("mygp", "myrobi", "mybl", "banglalink", "teletalk", "bdjobs", "riddmik", "daraz", "pathao", "chaldal", "rokomari", "bikroy", "hoichoi", "chorki", "toffee", "shikho") to listOf("bangladesh", "south_asia")
     )
@@ -684,11 +716,36 @@ class SkillPackStore(context: Context) {
     private val file = File(context.filesDir, "divepilot-skills.json")
     private val manifestFile = File(context.filesDir, "divepilot-skill-manifest.json")
     private val rules = LinkedHashMap<String, SkillRule>()
+    private val pkgBuckets = HashMap<String, MutableList<SkillRule>>()
     private var manifest: SkillPackManifest? = null
     private val inFlightUrls = HashSet<String>()
     private val failedUrlAtMs = HashMap<String, Long>()
 
-    init { load() }
+    init {
+        load()
+        rebuildIndex()
+    }
+
+    private fun rebuildIndex() {
+        pkgBuckets.clear()
+        for (r in rules.values) {
+            pkgBuckets.getOrPut(r.pkgPrefix) { ArrayList() }.add(r)
+        }
+    }
+
+    private fun candidateRulesForLocked(pkg: String): List<SkillRule> {
+        val lowPkg = pkg.trim().lowercase()
+        val out = ArrayList<SkillRule>()
+        pkgBuckets["*"]?.let { out.addAll(it) }
+        if (lowPkg.isNotBlank()) {
+            for ((prefix, list) in pkgBuckets) {
+                if (prefix != "*" && lowPkg.startsWith(prefix, ignoreCase = true)) {
+                    out.addAll(list)
+                }
+            }
+        }
+        return out
+    }
 
     @Synchronized fun all(): List<SkillRule> =
         rules.values.sortedWith(
@@ -727,6 +784,7 @@ class SkillPackStore(context: Context) {
             updatedAtMs = System.currentTimeMillis()
         )
         rules[id] = item
+        rebuildIndex()
         persist()
         return item
     }
@@ -749,13 +807,17 @@ class SkillPackStore(context: Context) {
                 added++
             }
         }
+        rebuildIndex()
         persist()
         return added
     }
 
     @Synchronized fun remove(id: String): Boolean {
         val removed = rules.remove(id) != null
-        if (removed) persist()
+        if (removed) {
+            rebuildIndex()
+            persist()
+        }
         return removed
     }
 
@@ -771,6 +833,7 @@ class SkillPackStore(context: Context) {
         manifest = null
         inFlightUrls.clear()
         failedUrlAtMs.clear()
+        rebuildIndex()
         try { if (manifestFile.exists()) manifestFile.delete() } catch (_: Exception) {}
         persist()
     }
@@ -780,12 +843,14 @@ class SkillPackStore(context: Context) {
         manifest = null
         inFlightUrls.clear()
         failedUrlAtMs.clear()
+        rebuildIndex()
         try { if (manifestFile.exists()) manifestFile.delete() } catch (_: Exception) {}
         persist()
     }
 
     @Synchronized fun promptBlock(pkg: String, goal: String, maxRules: Int = 5): String {
-        val selected = SkillRetriever.selectForPrompt(rules.values.toList(), pkg, goal, maxRules)
+        val candidates = candidateRulesForLocked(pkg)
+        val selected = SkillRetriever.selectForPrompt(candidates, pkg, goal, maxRules)
         return SkillRetriever.formatPromptBlock(selected)
     }
 
@@ -801,7 +866,7 @@ class SkillPackStore(context: Context) {
         geminiKey: String,
         maxRules: Int = 5
     ): String {
-        val snapshot = synchronized(this) { rules.values.toList() }
+        val snapshot = synchronized(this) { candidateRulesForLocked(pkg) }
         if (snapshot.isEmpty()) return ""
         val prefiltered = SkillRetriever.selectForPrompt(snapshot, pkg, goal, maxRules = 20)
         if (geminiKey.isBlank() || prefiltered.size <= maxRules || !GeminiEmbeddingClient.isAvailable()) {
@@ -943,6 +1008,7 @@ class SkillPackStore(context: Context) {
             manifest = combinedManifest
             inFlightUrls.clear()
             failedUrlAtMs.clear()
+            rebuildIndex()
             persist()
             persistManifest()
         }
@@ -999,6 +1065,7 @@ class SkillPackStore(context: Context) {
                             updatedAtMs = System.currentTimeMillis()
                         )
                     }
+                    rebuildIndex()
                     persist()
                     persistManifest()
                 }

@@ -100,6 +100,7 @@ object RateLimitParser {
 object FailoverPolicy {
     const val MAX_ATTEMPTS_PER_STEP = 18
     const val MAX_CONSECUTIVE_PER_PROVIDER = 3
+    const val HEDGE_DELAY_MS = 750L
 
     /** Cooldown after a lane failure; 0 = do not retry other lanes for this error. */
     fun cooldownMs(httpCode: Int): Long = when (httpCode) {
@@ -253,7 +254,7 @@ object ModelClient {
         .callTimeout(5, TimeUnit.SECONDS)
         .build()
 
-    @Volatile private var activeCall: Call? = null
+    private val activeCalls = java.util.concurrent.ConcurrentHashMap.newKeySet<Call>()
     private val cooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val keyCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val keySoftCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -574,24 +575,65 @@ object ModelClient {
                 .thenBy { if (respectTierOrder) 0.0 else laneScore(laneId(it)) }
         )
 
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val failoverLock = Any()
         var lastError: Exception? = null
-        var attempts = 0
         val skippedKeysThisStep = HashSet<String>()
         val skippedModelsThisStep = HashSet<String>()
         val softSkippedKeysThisStep = HashSet<String>()
         val providerFailuresThisStep = HashMap<String, Int>()
         val deferredByProvider = ArrayList<ModelLane>()
 
+        fun handleLaneError(lane: ModelLane, e: Exception) {
+            val provider = FailoverPolicy.providerKeyOf(lane.baseUrl)
+            val kid = keyId(lane)
+            val mid = modelId(lane)
+            if (e is ModelException) {
+                synchronized(failoverLock) { lastError = e }
+                if (!FailoverPolicy.shouldFailover(e.httpCode)) throw e
+                recordFailure(lane, e.httpCode, e.retryAfterMs)
+                synchronized(failoverLock) {
+                    when {
+                        FailoverPolicy.isKeyAuthError(e.httpCode) -> {
+                            skippedKeysThisStep.add(kid)
+                            log("🔑 ${lane.label} key বাতিল/অবৈধ (${e.httpCode}) — পরের key-তে যাচ্ছি")
+                        }
+                        FailoverPolicy.isModelMissingError(e.httpCode) -> {
+                            skippedModelsThisStep.add(mid)
+                            log("🚫 ${lane.model} পাওয়া যায়নি (404) — পরের model/provider-এ যাচ্ছি")
+                        }
+                        FailoverPolicy.isRateLimitError(e.httpCode) -> {
+                            softSkippedKeysThisStep.add(kid)
+                            providerFailuresThisStep[provider] = (providerFailuresThisStep[provider] ?: 0) + 1
+                            log("🔀 ${lane.label} limit (429) — পরের key/provider-এ যাচ্ছি")
+                        }
+                        else -> {
+                            providerFailuresThisStep[provider] = (providerFailuresThisStep[provider] ?: 0) + 1
+                            log("🔀 ${lane.label} ব্যর্থ (${e.message}) — পরের lane-এ যাচ্ছি")
+                        }
+                    }
+                }
+            } else {
+                recordFailure(lane, 0)
+                synchronized(failoverLock) {
+                    lastError = e
+                    providerFailuresThisStep[provider] = (providerFailuresThisStep[provider] ?: 0) + 1
+                }
+                log("🔀 ${lane.label} ব্যর্থ (${e.message}) — পরের lane-এ যাচ্ছি")
+            }
+        }
+
         fun tryLane(lane: ModelLane, allowSoftSkipped: Boolean): List<AgentAction>? {
             if (isStopped()) throw ModelException("থামানো হয়েছে")
             val lid = laneId(lane)
             val kid = keyId(lane)
             val mid = modelId(lane)
-            val provider = FailoverPolicy.providerKeyOf(lane.baseUrl)
-            if (kid in skippedKeysThisStep || mid in skippedModelsThisStep) return null
-            if (!allowSoftSkipped && kid in softSkippedKeysThisStep) return null
+            synchronized(failoverLock) {
+                if (kid in skippedKeysThisStep || mid in skippedModelsThisStep) return null
+                if (!allowSoftSkipped && kid in softSkippedKeysThisStep) return null
+            }
             val t0 = System.currentTimeMillis()
-            attempts++
+            val attemptIdx = attempts.incrementAndGet()
             keyLastUsedSeq[kid] = roundRobinSeq.incrementAndGet()
             return try {
                 val batch = nextActionBatch(
@@ -609,51 +651,184 @@ object ModelClient {
                 clearFailureOnSuccess(lane)
                 recordLatency(lid, elapsed)
                 onTiming(lane.label, elapsed)
-                if (attempts > 1) log("✅ Failover সফল: ${lane.label} (${elapsed}ms)")
+                if (attemptIdx > 1) log("✅ Failover সফল: ${lane.label} (${elapsed}ms)")
                 batch
             } catch (e: ModelException) {
                 if (isStopped()) throw e
-                lastError = e
-                if (!FailoverPolicy.shouldFailover(e.httpCode)) throw e
-                recordFailure(lane, e.httpCode, e.retryAfterMs)
-                when {
-                    FailoverPolicy.isKeyAuthError(e.httpCode) -> {
-                        skippedKeysThisStep.add(kid)
-                        log("🔑 ${lane.label} key বাতিল/অবৈধ (${e.httpCode}) — পরের key-তে যাচ্ছি")
-                    }
-                    FailoverPolicy.isModelMissingError(e.httpCode) -> {
-                        skippedModelsThisStep.add(mid)
-                        log("🚫 ${lane.model} পাওয়া যায়নি (404) — পরের model/provider-এ যাচ্ছি")
-                    }
-                    FailoverPolicy.isRateLimitError(e.httpCode) -> {
-                        softSkippedKeysThisStep.add(kid)
-                        val count = (providerFailuresThisStep[provider] ?: 0) + 1
-                        providerFailuresThisStep[provider] = count
-                        log("🔀 ${lane.label} limit (429) — পরের key/provider-এ যাচ্ছি")
-                    }
-                    else -> {
-                        val count = (providerFailuresThisStep[provider] ?: 0) + 1
-                        providerFailuresThisStep[provider] = count
-                        log("🔀 ${lane.label} ব্যর্থ (${e.message}) — পরের lane-এ যাচ্ছি")
-                    }
-                }
+                handleLaneError(lane, e)
                 null
             } catch (e: Exception) {
                 if (isStopped()) throw e
-                lastError = e
-                recordFailure(lane, 0)
-                val count = (providerFailuresThisStep[provider] ?: 0) + 1
-                providerFailuresThisStep[provider] = count
-                log("🔀 ${lane.label} ব্যর্থ (${e.message}) — পরের lane-এ যাচ্ছি")
+                handleLaneError(lane, e)
                 null
             }
         }
 
+        fun tryHedgedPair(lane1: ModelLane, lane2: ModelLane): List<AgentAction>? {
+            val winnerLock = Any()
+            var winnerBatch: List<AgentAction>? = null
+            var winnerLane: ModelLane? = null
+            var winnerElapsed = 0L
+            var fatalErr: ModelException? = null
+            val lane1Call = java.util.concurrent.atomic.AtomicReference<Call?>(null)
+            val lane2Call = java.util.concurrent.atomic.AtomicReference<Call?>(null)
+            val lane1Canceled = java.util.concurrent.atomic.AtomicBoolean(false)
+            val lane2Canceled = java.util.concurrent.atomic.AtomicBoolean(false)
+            val phase1Latch = java.util.concurrent.CountDownLatch(1)
+            val doneLatch = java.util.concurrent.CountDownLatch(1)
+            val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+            fun runWorker(
+                lane: ModelLane,
+                myCallRef: java.util.concurrent.atomic.AtomicReference<Call?>,
+                myCanceled: java.util.concurrent.atomic.AtomicBoolean,
+                otherCallRef: java.util.concurrent.atomic.AtomicReference<Call?>,
+                otherCanceled: java.util.concurrent.atomic.AtomicBoolean,
+                isPrimary: Boolean
+            ) {
+                val lid = laneId(lane)
+                val kid = keyId(lane)
+                val t0 = System.currentTimeMillis()
+                attempts.incrementAndGet()
+                keyLastUsedSeq[kid] = roundRobinSeq.incrementAndGet()
+                try {
+                    val batch = nextActionBatch(
+                        lane.baseUrl, lane.apiKey, lane.model, goal, history, screenText,
+                        if (lane.vision) jpegBase64 else null,
+                        tokenSaver = tokenSaver, pairingId = lane.pairingId,
+                        allowChunking = allowChunking,
+                        onHeaders = { headers -> recordQuota(lane, headers) },
+                        onCallCreated = { c ->
+                            myCallRef.set(c)
+                            val shouldAbort = synchronized(winnerLock) { winnerBatch != null } || isStopped()
+                            if (shouldAbort) {
+                                myCanceled.set(true)
+                                try { c.cancel() } catch (_: Exception) {}
+                            }
+                        }
+                    )
+                    val first = batch.first()
+                    if (first.action == "need_screenshot" && !lane.vision && jpegBase64 != null) {
+                        throw ModelException("text lane screenshot চেয়েছে — vision lane-এ যাচ্ছি")
+                    }
+                    val elapsed = System.currentTimeMillis() - t0
+                    clearFailureOnSuccess(lane)
+                    recordLatency(lid, elapsed)
+                    synchronized(winnerLock) {
+                        if (winnerBatch == null) {
+                            winnerBatch = batch
+                            winnerLane = lane
+                            winnerElapsed = elapsed
+                            otherCanceled.set(true)
+                            try { otherCallRef.get()?.cancel() } catch (_: Exception) {}
+                            doneLatch.countDown()
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (!myCanceled.get() && !isStopped()) {
+                        try {
+                            handleLaneError(lane, e)
+                        } catch (fatal: ModelException) {
+                            synchronized(winnerLock) { if (fatalErr == null) fatalErr = fatal }
+                        }
+                    }
+                } finally {
+                    if (isPrimary) phase1Latch.countDown()
+                    if (completedCount.incrementAndGet() >= 2) {
+                        doneLatch.countDown()
+                    }
+                }
+            }
+
+            val t1 = Thread(
+                { runWorker(lane1, lane1Call, lane1Canceled, lane2Call, lane2Canceled, isPrimary = true) },
+                "divepilot-hedge-1"
+            ).apply { isDaemon = true; start() }
+
+            val hedgeDeadline = System.currentTimeMillis() + FailoverPolicy.HEDGE_DELAY_MS
+            while (!isStopped()) {
+                val rem = hedgeDeadline - System.currentTimeMillis()
+                if (rem <= 0L) break
+                if (phase1Latch.await(minOf(80L, rem), TimeUnit.MILLISECONDS)) break
+            }
+
+            synchronized(winnerLock) {
+                winnerBatch?.let { batch ->
+                    val wLane = winnerLane ?: lane1
+                    onTiming(wLane.label, winnerElapsed)
+                    return batch
+                }
+            }
+            if (isStopped()) {
+                lane1Canceled.set(true)
+                try { lane1Call.get()?.cancel() } catch (_: Exception) {}
+                throw ModelException("থামানো হয়েছে")
+            }
+
+            // Launch lane2 in parallel if lane1 failed early or took > 750ms.
+            val lane1StillRunning = phase1Latch.count > 0L
+            if (lane1StillRunning) {
+                log("⚡ প্যারালাল হেজ রেস (${FailoverPolicy.HEDGE_DELAY_MS}ms+): ${lane1.label} এর সাথে ${lane2.label} চালু")
+            }
+            val t2 = Thread(
+                { runWorker(lane2, lane2Call, lane2Canceled, lane1Call, lane1Canceled, isPrimary = false) },
+                "divepilot-hedge-2"
+            ).apply { isDaemon = true; start() }
+
+            while (!isStopped() && !doneLatch.await(80L, TimeUnit.MILLISECONDS)) {
+                synchronized(winnerLock) {
+                    if (winnerBatch != null) break
+                }
+            }
+
+            synchronized(winnerLock) {
+                winnerBatch?.let { batch ->
+                    val wLane = winnerLane ?: lane1
+                    onTiming(wLane.label, winnerElapsed)
+                    if (wLane != lane1 || lane1StillRunning) {
+                        log("⚡ প্যারালাল জয়ী: ${wLane.label} (${winnerElapsed}ms)")
+                    }
+                    return batch
+                }
+                fatalErr?.let { throw it }
+            }
+            if (isStopped()) {
+                lane1Canceled.set(true)
+                lane2Canceled.set(true)
+                try { lane1Call.get()?.cancel() } catch (_: Exception) {}
+                try { lane2Call.get()?.cancel() } catch (_: Exception) {}
+                throw ModelException("থামানো হয়েছে")
+            }
+            try { t1.join(120) } catch (_: Exception) {}
+            try { t2.join(120) } catch (_: Exception) {}
+            return null
+        }
+
+        val canHedgeFirstPair = ordered.size >= 2 &&
+            effectiveCooldownUntil(ordered[0]) <= now &&
+            effectiveCooldownUntil(ordered[1]) <= now &&
+            (keySoftCooldownUntil[keyId(ordered[0])] ?: 0L) <= now &&
+            (keySoftCooldownUntil[keyId(ordered[1])] ?: 0L) <= now &&
+            (keyId(ordered[0]) != keyId(ordered[1]) ||
+                modelId(ordered[0]) != modelId(ordered[1]) ||
+                ordered[0].baseUrl != ordered[1].baseUrl)
+
+        val remainingPass1 = if (canHedgeFirstPair) {
+            val hedgedResult = tryHedgedPair(ordered[0], ordered[1])
+            if (hedgedResult != null) return hedgedResult
+            ordered.drop(2)
+        } else {
+            ordered
+        }
+
         // Pass 1: healthy lanes across providers (jump to next provider after 3 consecutive failures).
-        for (lane in ordered) {
-            if (attempts >= FailoverPolicy.MAX_ATTEMPTS_PER_STEP) break
+        for (lane in remainingPass1) {
+            if (attempts.get() >= FailoverPolicy.MAX_ATTEMPTS_PER_STEP) break
             val provider = FailoverPolicy.providerKeyOf(lane.baseUrl)
-            if ((providerFailuresThisStep[provider] ?: 0) >= FailoverPolicy.MAX_CONSECUTIVE_PER_PROVIDER) {
+            val defer = synchronized(failoverLock) {
+                (providerFailuresThisStep[provider] ?: 0) >= FailoverPolicy.MAX_CONSECUTIVE_PER_PROVIDER
+            }
+            if (defer) {
                 deferredByProvider.add(lane)
                 continue
             }
@@ -663,17 +838,19 @@ object ModelClient {
 
         // Pass 2: if primary passes didn't succeed, try deferred lanes up to the step budget.
         for (lane in deferredByProvider) {
-            if (attempts >= FailoverPolicy.MAX_ATTEMPTS_PER_STEP) break
+            if (attempts.get() >= FailoverPolicy.MAX_ATTEMPTS_PER_STEP) break
             val result = tryLane(lane, allowSoftSkipped = true)
             if (result != null) return result
         }
 
-        throw ModelException("সব provider/model ব্যর্থ ($attempts চেষ্টা) — শেষ error: ${lastError?.message}")
+        throw ModelException("সব provider/model ব্যর্থ (${attempts.get()} চেষ্টা) — শেষ error: ${lastError?.message}")
     }
 
-    /** Interrupt a hung model call immediately (STOP). */
+    /** Interrupt any hung/hedged model calls immediately (STOP). */
     fun cancelActive() {
-        try { activeCall?.cancel() } catch (_: Exception) {}
+        for (c in activeCalls) {
+            try { c.cancel() } catch (_: Exception) {}
+        }
     }
 
     fun screenshotBase64(
@@ -880,7 +1057,8 @@ Rules:
         goal: String, history: List<String>, screenText: String, jpegBase64: String?,
         tokenSaver: Boolean = true, pairingId: String = "",
         allowChunking: Boolean = true,
-        onHeaders: (okhttp3.Headers) -> Unit = {}
+        onHeaders: (okhttp3.Headers) -> Unit = {},
+        onCallCreated: (Call) -> Unit = {}
     ): List<AgentAction> {
         val url = FailoverPolicy.chatCompletionsUrl(baseUrl)
         val sys = systemPrompt(tokenSaver, allowChunking = allowChunking)
@@ -942,7 +1120,8 @@ Rules:
             else -> httpClient
         }
         val call = client.newCall(reqBuilder.build())
-        activeCall = call
+        activeCalls.add(call)
+        onCallCreated(call)
         try {
             call.execute().use { resp ->
                 val code = resp.code
@@ -1000,7 +1179,7 @@ Rules:
                 return batch
             }
         } finally {
-            if (activeCall === call) activeCall = null
+            activeCalls.remove(call)
         }
     }
 
@@ -1184,7 +1363,7 @@ Rules:
                     .forEach { (k, v) -> reqBuilder.header(k, v) }
                 val client = if (lane.pairingId.isNotBlank()) testHttpClient else httpClient
                 val call = client.newCall(reqBuilder.build())
-                activeCall = call
+                activeCalls.add(call)
                 try {
                     call.execute().use { resp ->
                         val raw = resp.body?.string() ?: ""
@@ -1211,7 +1390,7 @@ Rules:
                         }
                     }
                 } finally {
-                    if (activeCall === call) activeCall = null
+                    activeCalls.remove(call)
                 }
             } catch (_: Exception) {
                 if (isStopped()) return null
