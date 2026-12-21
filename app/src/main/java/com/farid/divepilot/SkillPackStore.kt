@@ -1,18 +1,14 @@
 package com.farid.divepilot
 
 import android.content.Context
-import java.io.BufferedReader
-import java.io.BufferedWriter
 import java.io.File
-import java.io.Reader
-import java.io.Writer
 import java.net.HttpURLConnection
 import java.net.URL
 
 /**
  * Externalizable Skydive-style Skill & Rule Store.
- * Supports up to 1,000,000 rules across 200 category/app packs OUTSIDE the APK (remote JSON / GitHub Raw)
- * with On-Demand lazy loading, disk-sharded pack caching, O(1) package buckets, and top-5 RAG prompt injection.
+ * Keeps thousands of app-specific & universal workflow rules OUTSIDE the APK (remote JSON / GitHub Raw)
+ * and injects only the top 3-5 relevant rules for the current app + goal into the LLM prompt.
  */
 data class SkillRule(
     val id: String,
@@ -35,15 +31,6 @@ data class SkillPackManifest(
     val allPackUrls: List<String> = emptyList(),
     val routes: Map<String, List<String>> = emptyMap(),
     val loadedUrls: Set<String> = emptySet(),
-    val updatedAtMs: Long = 0L
-)
-
-/** Per-pack disk shard metadata so up to 1,000,000 skills never overload RAM or rewrite on every edit. */
-data class PackCacheMeta(
-    val url: String,
-    val fileName: String,
-    val ruleCount: Int,
-    val pkgs: List<String> = emptyList(),
     val updatedAtMs: Long = 0L
 )
 
@@ -438,102 +425,6 @@ object SkillPackCodec {
         return out.distinct().take(maxItems)
     }
 
-    fun encodeToWriter(rules: Iterable<SkillRule>, writer: Writer) {
-        writer.write("{\"skills\":[")
-        var first = true
-        for (r in rules) {
-            if (!first) writer.write(",") else first = false
-            writer.write("{\"id\":\"")
-            writer.write(esc(r.id))
-            writer.write("\",\"pkg\":\"")
-            writer.write(esc(r.pkgPrefix))
-            writer.write("\",\"rule\":\"")
-            writer.write(esc(r.rule))
-            writer.write("\",\"source\":\"")
-            writer.write(esc(r.source))
-            writer.write("\",\"count\":")
-            writer.write(r.successCount.toString())
-            writer.write(",\"enabled\":")
-            writer.write(r.enabled.toString())
-            writer.write(",\"updated\":")
-            writer.write(r.updatedAtMs.toString())
-            writer.write(",\"tags\":[")
-            r.intentTags.forEachIndexed { tIdx, tag ->
-                if (tIdx > 0) writer.write(",")
-                writer.write("\"")
-                writer.write(esc(tag))
-                writer.write("\"")
-            }
-            writer.write("]}")
-        }
-        writer.write("]}")
-    }
-
-    fun encodePackIndex(items: Collection<PackCacheMeta>): String = buildString {
-        append("{\"packs\":[")
-        items.forEachIndexed { idx, p ->
-            if (idx > 0) append(',')
-            append("{\"url\":\"").append(esc(p.url)).append('"')
-            append(",\"file\":\"").append(esc(p.fileName)).append('"')
-            append(",\"count\":").append(p.ruleCount)
-            append(",\"updated\":").append(p.updatedAtMs)
-            append(",\"pkgs\":[")
-            p.pkgs.forEachIndexed { pIdx, pkg ->
-                if (pIdx > 0) append(',')
-                append('"').append(esc(pkg)).append('"')
-            }
-            append("]}")
-        }
-        append("]}")
-    }
-
-    fun decodePackIndex(json: String?): List<PackCacheMeta> {
-        if (json.isNullOrBlank()) return emptyList()
-        val body = extractArrayBody(json, "packs") ?: return emptyList()
-        val out = ArrayList<PackCacheMeta>()
-        for (obj in extractObjects(body)) {
-            val url = ActionParser.stringField(obj, "url")?.trim().orEmpty()
-            val file = ActionParser.stringField(obj, "file")?.trim().orEmpty()
-            if (url.isBlank() || file.isBlank() || file.contains('/') || file.contains('\\') || file.contains("..")) continue
-            val count = (ActionParser.intField(obj, "count") ?: 0).coerceAtLeast(0)
-            val updated = ActionParser.doubleField(obj, "updated")?.toLong() ?: 0L
-            val pkgs = parseStringArray(extractArrayBody(obj, "pkgs"), maxLength = 120, maxItems = 5000, lowercase = true)
-            out.add(PackCacheMeta(url, file, count, pkgs, updated))
-        }
-        return out
-    }
-
-    private fun parseRuleObject(obj: String, defaultSource: String, now: Long): SkillRule? {
-        val rawRule = ActionParser.stringField(obj, "rule")
-            ?: ActionParser.stringField(obj, "tip")
-            ?: return null
-        val cleanRule = SkillPrivacy.normalizeRule(rawRule)
-        if (!SkillPrivacy.isSafeRule(cleanRule)) return null
-        val pkg = SkillPrivacy.normalizePkg(
-            ActionParser.stringField(obj, "pkg")
-                ?: ActionParser.stringField(obj, "package")
-                ?: "*"
-        )
-        val src = ActionParser.stringField(obj, "source")
-            ?.lowercase()
-            ?.takeIf { it in setOf("custom", "remote", "learned") }
-            ?: defaultSource
-        val id = ActionParser.stringField(obj, "id")?.takeIf { it.isNotBlank() }
-            ?: SkillPrivacy.stableId(pkg, cleanRule, src)
-        val tags = parseStringArray(extractArrayBody(obj, "tags"))
-            .ifEmpty { SkillRetriever.inferTags(cleanRule) }
-        return SkillRule(
-            id = id,
-            pkgPrefix = pkg,
-            intentTags = tags,
-            rule = cleanRule,
-            source = src,
-            successCount = (ActionParser.intField(obj, "count") ?: 1).coerceAtLeast(1),
-            enabled = ActionParser.boolField(obj, "enabled") ?: true,
-            updatedAtMs = ActionParser.doubleField(obj, "updated")?.toLong() ?: now
-        )
-    }
-
     fun decode(json: String?, defaultSource: String = "remote", maxRules: Int = SkillPackStore.MAX_REMOTE_RULES): List<SkillRule> {
         if (json.isNullOrBlank()) return emptyList()
         val trimmed = json.trim()
@@ -544,151 +435,36 @@ object SkillPackCodec {
         val now = System.currentTimeMillis()
         for (obj in extractObjects(body)) {
             if (out.size >= maxRules) break
-            parseRuleObject(obj, defaultSource, now)?.let { out.add(it) }
-        }
-        return out
-    }
-
-    /**
-     * Streaming skill JSON decoder: parses one `{...}` rule object at a time directly from a `Reader`
-     * so 10-25 MB remote packs never duplicate full JSON strings in RAM.
-     */
-    fun decodeStream(
-        reader: Reader,
-        defaultSource: String = "remote",
-        maxRules: Int = SkillPackStore.MAX_REMOTE_RULES
-    ): List<SkillRule> {
-        if (maxRules <= 0) return emptyList()
-        val br = if (reader is BufferedReader) reader else BufferedReader(reader, 16 * 1024)
-        val out = ArrayList<SkillRule>()
-        val now = System.currentTimeMillis()
-
-        var topDepth = 0
-        var inString = false
-        var escape = false
-        var readingTopKey = false
-        val keyBuf = StringBuilder(32)
-        var lastTopKey = ""
-        var expectingColon = false
-        var expectingSkillsArray = false
-        var skipArrayDepth = 0
-
-        var inSkillsArray = false
-        var objDepth = 0
-        val objBuf = StringBuilder(512)
-
-        while (true) {
-            val code = br.read()
-            if (code < 0) break
-            val c = code.toChar()
-
-            if (!inSkillsArray) {
-                if (inString) {
-                    if (escape) {
-                        if (readingTopKey && keyBuf.length < 40) keyBuf.append(c)
-                        escape = false
-                    } else if (c == '\\') {
-                        escape = true
-                    } else if (c == '"') {
-                        inString = false
-                        if (readingTopKey) {
-                            lastTopKey = keyBuf.toString()
-                            readingTopKey = false
-                            expectingColon = true
-                        }
-                    } else if (readingTopKey && keyBuf.length < 40) {
-                        keyBuf.append(c)
-                    }
-                    continue
-                }
-
-                if (skipArrayDepth > 0) {
-                    when (c) {
-                        '"' -> inString = true
-                        '[' -> skipArrayDepth++
-                        ']' -> skipArrayDepth--
-                    }
-                    continue
-                }
-
-                if (c == '"') {
-                    inString = true
-                    if (topDepth == 1 && !expectingSkillsArray) {
-                        readingTopKey = true
-                        keyBuf.setLength(0)
-                    }
-                    expectingColon = false
-                    continue
-                }
-
-                if (c.isWhitespace()) continue
-
-                if (expectingColon) {
-                    if (c == ':') {
-                        expectingColon = false
-                        expectingSkillsArray = (lastTopKey == "skills")
-                        continue
-                    }
-                    expectingColon = false
-                }
-
-                if (expectingSkillsArray) {
-                    expectingSkillsArray = false
-                    if (c == '[') {
-                        inSkillsArray = true
-                        continue
-                    }
-                }
-
-                when (c) {
-                    '[' -> {
-                        if (topDepth == 0) {
-                            inSkillsArray = true
-                        } else {
-                            skipArrayDepth = 1
-                        }
-                    }
-                    '{' -> topDepth++
-                    '}' -> if (topDepth > 0) topDepth--
-                }
-            } else {
-                if (objDepth == 0) {
-                    if (c.isWhitespace() || c == ',') continue
-                    if (c == ']') break
-                    if (c == '{') {
-                        objDepth = 1
-                        inString = false
-                        escape = false
-                        objBuf.setLength(0)
-                        objBuf.append('{')
-                    }
-                    continue
-                }
-
-                if (objBuf.length < 8192) objBuf.append(c)
-                if (inString) {
-                    if (escape) {
-                        escape = false
-                    } else if (c == '\\') {
-                        escape = true
-                    } else if (c == '"') {
-                        inString = false
-                    }
-                } else {
-                    when (c) {
-                        '"' -> inString = true
-                        '{' -> objDepth++
-                        '}' -> {
-                            objDepth--
-                            if (objDepth == 0) {
-                                parseRuleObject(objBuf.toString(), defaultSource, now)?.let { out.add(it) }
-                                objBuf.setLength(0)
-                                if (out.size >= maxRules) break
-                            }
-                        }
-                    }
-                }
-            }
+            val rawRule = ActionParser.stringField(obj, "rule")
+                ?: ActionParser.stringField(obj, "tip")
+                ?: continue
+            val cleanRule = SkillPrivacy.normalizeRule(rawRule)
+            if (!SkillPrivacy.isSafeRule(cleanRule)) continue
+            val pkg = SkillPrivacy.normalizePkg(
+                ActionParser.stringField(obj, "pkg")
+                    ?: ActionParser.stringField(obj, "package")
+                    ?: "*"
+            )
+            val src = ActionParser.stringField(obj, "source")
+                ?.lowercase()
+                ?.takeIf { it in setOf("custom", "remote", "learned") }
+                ?: defaultSource
+            val id = ActionParser.stringField(obj, "id")?.takeIf { it.isNotBlank() }
+                ?: SkillPrivacy.stableId(pkg, cleanRule, src)
+            val tags = parseStringArray(extractArrayBody(obj, "tags"))
+                .ifEmpty { SkillRetriever.inferTags(cleanRule) }
+            out.add(
+                SkillRule(
+                    id = id,
+                    pkgPrefix = pkg,
+                    intentTags = tags,
+                    rule = cleanRule,
+                    source = src,
+                    successCount = (ActionParser.intField(obj, "count") ?: 1).coerceAtLeast(1),
+                    enabled = ActionParser.boolField(obj, "enabled") ?: true,
+                    updatedAtMs = ActionParser.doubleField(obj, "updated")?.toLong() ?: now
+                )
+            )
         }
         return out
     }
@@ -843,33 +619,27 @@ object SkillLearner {
  */
 object AppPackRouter {
     private val pkgToCategoryTokens: List<Pair<List<String>, List<String>>> = listOf(
-        listOf("facebook", "instagram", "threads", "twitter", "linkedin", "snapchat", "reddit", "pinterest", "discord", "quora", "bluesky", "tumblr", "mastodon") to listOf("social", "comment"),
+        listOf("facebook", "instagram", "threads", "twitter", "linkedin", "snapchat", "reddit", "pinterest", "discord", "quora", "bluesky", "tumblr") to listOf("social"),
         listOf("youtube", "tiktok", "musically", "netflix", "hoichoi", "chorki", "toffee", "bongo", "twitch", "vimeo", "snackvideo", "likee", "primevideo", "disney") to listOf("video", "stream"),
-        listOf("whatsapp", "orca", "mlite", "messenger", "telegram", "imoim", "viber", "signal", "line", "wechat", "zoom", "teams", "truecaller", "dialer", "contacts", "messaging", "sms") to listOf("chat", "messag", "call", "etiquette"),
-        listOf("chrome", "firefox", "edge", "brave", "opera", "duckduckgo", "browser", "emmx", "quicksearchbox", "wikipedia") to listOf("browser", "search", "web", "form"),
+        listOf("whatsapp", "orca", "mlite", "messenger", "telegram", "imoim", "viber", "signal", "line", "wechat", "zoom", "teams", "truecaller", "dialer", "contacts") to listOf("messag", "call", "chat"),
+        listOf("chrome", "firefox", "edge", "brave", "opera", "duckduckgo", "browser", "emmx", "quicksearchbox", "wikipedia") to listOf("browser", "search", "web"),
         listOf("daraz", "amazon", "aliexpress", "ebay", "shopee", "lazada", "flipkart", "meesho", "myntra", "chaldal", "bikroy", "rokomari", "temu", "shein", "etsy", "alibaba") to listOf("ecom", "shop"),
         listOf("foodpanda", "pathao", "ubercab", "uber", "bolt", "grab", "swiggy", "zomato", "doordash", "shohoz", "obhai", "indrive", "hungrynaki") to listOf("food", "ride", "delivery"),
         listOf("maps", "waze", "booking", "airbnb", "agoda", "tripadvisor", "skyscanner", "flightradar") to listOf("map", "travel"),
-        listOf("gmail", "outlook", "yahoo", "docs", "drive", "sheets", "slides", "keep", "calendar", "notion", "obsidian", "todoist", "trello", "slack", "office", "acrobat", "camscanner") to listOf("prod", "doc", "mail", "chat"),
+        listOf("gmail", "outlook", "yahoo", "docs", "drive", "sheets", "slides", "keep", "calendar", "notion", "obsidian", "todoist", "trello", "slack", "office", "acrobat", "camscanner") to listOf("prod", "doc", "mail"),
         listOf("capcut", "lemon.lv", "inshot", "canva", "picsart", "snapseed", "lightroom", "photos", "kinemaster", "frontrow.vlog", "vneditor", "alight", "remini", "pixellab", "photoroom") to listOf("photo", "edit"),
-        listOf("android.settings", "vending", "nbu.files", "deskclock", "calculator", "camera", "gallery", "gboard", "weather", "translate", "shareit", "zapya") to listOf("system", "util", "keyboard"),
+        listOf("android.settings", "vending", "nbu.files", "deskclock", "calculator", "camera", "gallery", "gboard", "weather", "translate", "shareit", "zapya") to listOf("system", "util"),
         listOf("duolingo", "coursera", "udemy", "khan", "quizlet", "kindle", "medium", "substack", "bbc", "prothom", "shikho", "tenminuteschool", "10minute") to listOf("learn", "news", "book"),
         listOf("spotify", "soundcloud", "shazam", "deezer", "jiosaavn", "mxtech", "vlc", "play.games") to listOf("entertain", "music", "game"),
         listOf("bkash", "nagad", "rocket", "upay", "paypal", "wise", "revolut", "splitwise", "wallet", "gpay", "paisa") to listOf("finance", "bangladesh", "south_asia"),
         listOf("mygp", "myrobi", "mybl", "banglalink", "teletalk", "bdjobs", "riddmik", "daraz", "pathao", "chaldal", "rokomari", "bikroy", "hoichoi", "chorki", "toffee", "shikho") to listOf("bangladesh", "south_asia")
     )
 
-    private val goalToPackTokens: List<Pair<List<String>, List<String>>> = listOf(
-        listOf("chat", "reply", "message", "dm", "inbox", "চ্যাট", "রিপ্লাই", "মেসেজ", "ইনবক্স", "পাঠাও") to listOf("chat", "messag", "etiquette"),
-        listOf("comment", "কমেন্ট", "পোস্ট", "post", "like", "share", "শেয়ার") to listOf("comment", "social"),
-        listOf("form", "apply", "ফর্ম", "পূরণ", "type", "টাইপ") to listOf("form", "recovery", "core")
-    )
-
     fun selectPacksForApp(
         manifest: SkillPackManifest?,
         pkg: String,
         goal: String = "",
-        maxToLoad: Int = 3
+        maxToLoad: Int = 2
     ): List<String> {
         if (manifest == null || manifest.allPackUrls.isEmpty() || maxToLoad <= 0) return emptyList()
         val lowPkg = pkg.trim().lowercase()
@@ -889,15 +659,11 @@ object AppPackRouter {
                 }
             }
 
-        // 2. Category keyword fallback from package name + goal intent tokens against pack filename
-        val lowGoal = goal.lowercase()
-        val haystack = "$lowPkg $lowGoal"
+        // 2. Category keyword fallback from package name + goal tokens against pack filename
+        val haystack = "$lowPkg ${goal.lowercase()}"
         val matchedCategoryTokens = LinkedHashSet<String>()
         for ((appKeys, catTokens) in pkgToCategoryTokens) {
             if (appKeys.any { it in haystack }) matchedCategoryTokens.addAll(catTokens)
-        }
-        for ((goalKeys, catTokens) in goalToPackTokens) {
-            if (goalKeys.any { it in lowGoal }) matchedCategoryTokens.addAll(catTokens)
         }
         if (matchedCategoryTokens.isNotEmpty()) {
             for (url in pending) {
@@ -915,162 +681,32 @@ object AppPackRouter {
 class SkillPackStore(context: Context) {
     private val file = File(context.filesDir, "divepilot-skills.json")
     private val manifestFile = File(context.filesDir, "divepilot-skill-manifest.json")
-    private val packIndexFile = File(context.filesDir, "divepilot-skill-pack-index.json")
-    private val packsDir = File(context.filesDir, "skill_packs").apply { mkdirs() }
-
     private val rules = LinkedHashMap<String, SkillRule>()
-    private val pkgBuckets = HashMap<String, LinkedHashMap<String, SkillRule>>()
-    private val packMeta = LinkedHashMap<String, PackCacheMeta>()
-    private val hydratedPacks = LinkedHashMap<String, MutableList<String>>(16, 0.75f, true)
-    private var inRamRemoteNonCoreCount = 0
     private var manifest: SkillPackManifest? = null
     private val inFlightUrls = HashSet<String>()
     private val failedUrlAtMs = HashMap<String, Long>()
 
     init { load() }
 
-    private fun putInMemory(r: SkillRule) {
-        val prev = rules.put(r.id, r)
-        if (prev != null && prev.pkgPrefix != r.pkgPrefix) {
-            pkgBuckets[prev.pkgPrefix]?.let { b ->
-                b.remove(r.id)
-                if (b.isEmpty()) pkgBuckets.remove(prev.pkgPrefix)
-            }
-        }
-        pkgBuckets.getOrPut(r.pkgPrefix) { LinkedHashMap() }[r.id] = r
-        if (prev == null && r.source == "remote" && r.pkgPrefix != "*") {
-            inRamRemoteNonCoreCount++
-        } else if (prev != null) {
-            val wasNonCoreRemote = prev.source == "remote" && prev.pkgPrefix != "*"
-            val isNonCoreRemote = r.source == "remote" && r.pkgPrefix != "*"
-            if (wasNonCoreRemote && !isNonCoreRemote) inRamRemoteNonCoreCount--
-            if (!wasNonCoreRemote && isNonCoreRemote) inRamRemoteNonCoreCount++
-        }
-    }
-
-    private fun removeFromMemory(id: String): SkillRule? {
-        val old = rules.remove(id) ?: return null
-        pkgBuckets[old.pkgPrefix]?.let { b ->
-            b.remove(id)
-            if (b.isEmpty()) pkgBuckets.remove(old.pkgPrefix)
-        }
-        if (old.source == "remote" && old.pkgPrefix != "*") {
-            inRamRemoteNonCoreCount = (inRamRemoteNonCoreCount - 1).coerceAtLeast(0)
-        }
-        return old
-    }
-
-    private fun packFileName(url: String): String =
-        "pack_${url.hashCode().toUInt().toString(16)}.json"
-
-    private fun savePackShard(fileName: String, packRules: List<SkillRule>) {
-        try {
-            packsDir.mkdirs()
-            val outFile = File(packsDir, fileName)
-            outFile.bufferedWriter(Charsets.UTF_8).use { w ->
-                SkillPackCodec.encodeToWriter(packRules, w)
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun loadPackShard(fileName: String, maxRules: Int): List<SkillRule> {
-        return try {
-            val f = File(packsDir, fileName)
-            if (!f.exists()) emptyList()
-            else f.bufferedReader(Charsets.UTF_8).use { r ->
-                SkillPackCodec.decodeStream(r, defaultSource = "remote", maxRules = maxRules)
-            }
-        } catch (_: Exception) { emptyList() }
-    }
-
-    private fun evictColdRemotePacksLocked() {
-        if (inRamRemoteNonCoreCount <= MAX_RAM_REMOTE_RULES) return
-        val coreSet = manifest?.coreUrls?.toSet().orEmpty()
-        val it = hydratedPacks.entries.iterator()
-        while (it.hasNext() && inRamRemoteNonCoreCount > MAX_RAM_REMOTE_RULES) {
-            val entry = it.next()
-            if (entry.key in coreSet) continue
-            for (id in entry.value) {
-                val cur = rules[id]
-                if (cur != null && cur.source == "remote" && cur.pkgPrefix != "*") {
-                    removeFromMemory(id)
+    @Synchronized fun all(): List<SkillRule> =
+        rules.values.sortedWith(
+            compareBy<SkillRule> {
+                when (it.source) {
+                    "custom" -> 0
+                    "learned" -> 1
+                    else -> 2
                 }
-            }
-            it.remove()
-        }
-    }
-
-    private fun hydrateMatchingDiskPacksLocked(pkg: String) {
-        if (packMeta.isEmpty()) return
-        val lowPkg = pkg.trim().lowercase()
-        val toHydrate = ArrayList<PackCacheMeta>()
-        for (meta in packMeta.values) {
-            if (meta.url in hydratedPacks) {
-                hydratedPacks[meta.url] // refresh LRU order
-                continue
-            }
-            val matches = meta.pkgs.any { p ->
-                p == "*" || (lowPkg.isNotBlank() && lowPkg.startsWith(p, ignoreCase = true))
-            }
-            if (matches) toHydrate.add(meta)
-        }
-        for (meta in toHydrate) {
-            val loaded = loadPackShard(meta.fileName, MAX_REMOTE_RULES)
-            if (loaded.isEmpty()) continue
-            val nonCoreIds = ArrayList<String>()
-            for (r in loaded) {
-                putInMemory(r)
-                if (r.pkgPrefix != "*") nonCoreIds.add(r.id)
-            }
-            hydratedPacks[meta.url] = nonCoreIds
-        }
-        if (toHydrate.isNotEmpty()) evictColdRemotePacksLocked()
-    }
-
-    private fun candidateRulesForLocked(pkg: String): List<SkillRule> {
-        val lowPkg = pkg.trim().lowercase()
-        val out = ArrayList<SkillRule>(128)
-        pkgBuckets["*"]?.values?.let { out.addAll(it) }
-        if (lowPkg.isNotBlank()) {
-            pkgBuckets[lowPkg]?.values?.let { out.addAll(it) }
-            for ((prefix, bucket) in pkgBuckets) {
-                if (prefix != "*" && prefix != lowPkg && lowPkg.startsWith(prefix, ignoreCase = true)) {
-                    out.addAll(bucket.values)
-                }
-            }
-        }
-        return out
-    }
-
-    @Synchronized fun previewRules(limit: Int = 40): List<SkillRule> {
-        if (limit <= 0) return emptyList()
-        val custom = ArrayList<SkillRule>()
-        val learned = ArrayList<SkillRule>()
-        val remote = ArrayList<SkillRule>()
-        for (r in rules.values) {
-            when (r.source) {
-                "custom" -> custom.add(r)
-                "learned" -> learned.add(r)
-                else -> if (remote.size < limit) remote.add(r)
-            }
-        }
-        custom.sortByDescending { it.updatedAtMs }
-        learned.sortByDescending { it.updatedAtMs }
-        remote.sortByDescending { it.updatedAtMs }
-        return (custom + learned + remote).take(limit)
-    }
-
-    @Synchronized fun all(): List<SkillRule> = previewRules(250)
+            }.thenByDescending { it.updatedAtMs }
+        )
 
     @Synchronized fun counts(): Triple<Int, Int, Int> {
-        var custom = 0; var inRamRemote = 0; var learned = 0
+        var custom = 0; var remote = 0; var learned = 0
         for (r in rules.values) when (r.source) {
             "custom" -> custom++
             "learned" -> learned++
-            else -> inRamRemote++
+            else -> remote++
         }
-        val shardedRemote = packMeta.values.sumOf { it.ruleCount }
-        return Triple(custom, maxOf(inRamRemote, shardedRemote), learned)
+        return Triple(custom, remote, learned)
     }
 
     @Synchronized fun addCustom(pkgPrefix: String, ruleText: String, tags: List<String> = emptyList()): SkillRule? {
@@ -1088,8 +724,8 @@ class SkillPackStore(context: Context) {
             enabled = true,
             updatedAtMs = System.currentTimeMillis()
         )
-        putInMemory(item)
-        persistUserRules()
+        rules[id] = item
+        persist()
         return item
     }
 
@@ -1101,30 +737,27 @@ class SkillPackStore(context: Context) {
             if (!SkillPrivacy.isSafeRule(item.rule)) continue
             val existing = rules[item.id]
             if (existing != null) {
-                putInMemory(
-                    existing.copy(
-                        successCount = existing.successCount + 1,
-                        updatedAtMs = now,
-                        intentTags = (existing.intentTags + item.intentTags).distinct().take(12)
-                    )
+                rules[item.id] = existing.copy(
+                    successCount = existing.successCount + 1,
+                    updatedAtMs = now,
+                    intentTags = (existing.intentTags + item.intentTags).distinct().take(12)
                 )
             } else {
-                putInMemory(item.copy(updatedAtMs = now))
+                rules[item.id] = item.copy(updatedAtMs = now)
                 added++
             }
         }
-        persistUserRules()
+        persist()
         return added
     }
 
     @Synchronized fun remove(id: String): Boolean {
-        val removed = removeFromMemory(id) ?: return false
-        if (removed.source != "remote") persistUserRules()
-        return true
+        val removed = rules.remove(id) != null
+        if (removed) persist()
+        return removed
     }
 
-    @Synchronized fun cachedPacksCount(): Int =
-        maxOf(manifest?.loadedUrls?.size ?: 0, packMeta.size)
+    @Synchronized fun cachedPacksCount(): Int = manifest?.loadedUrls?.size ?: 0
 
     @Synchronized fun pendingPacksCount(): Int {
         val m = manifest ?: return 0
@@ -1132,42 +765,29 @@ class SkillPackStore(context: Context) {
     }
 
     @Synchronized fun clearRemote() {
-        val remoteIds = rules.values.filter { it.source == "remote" }.map { it.id }
-        for (id in remoteIds) removeFromMemory(id)
+        rules.entries.removeAll { it.value.source == "remote" }
         manifest = null
-        packMeta.clear()
-        hydratedPacks.clear()
         inFlightUrls.clear()
         failedUrlAtMs.clear()
         try { if (manifestFile.exists()) manifestFile.delete() } catch (_: Exception) {}
-        try { if (packIndexFile.exists()) packIndexFile.delete() } catch (_: Exception) {}
-        try { packsDir.listFiles()?.forEach { it.delete() } } catch (_: Exception) {}
-        persistUserRules()
+        persist()
     }
 
     @Synchronized fun clearAll() {
         rules.clear()
-        pkgBuckets.clear()
-        inRamRemoteNonCoreCount = 0
         manifest = null
-        packMeta.clear()
-        hydratedPacks.clear()
         inFlightUrls.clear()
         failedUrlAtMs.clear()
         try { if (manifestFile.exists()) manifestFile.delete() } catch (_: Exception) {}
-        try { if (packIndexFile.exists()) packIndexFile.delete() } catch (_: Exception) {}
-        try { packsDir.listFiles()?.forEach { it.delete() } } catch (_: Exception) {}
-        persistUserRules()
+        persist()
     }
 
     @Synchronized fun promptBlock(pkg: String, goal: String, maxRules: Int = 5): String {
-        hydrateMatchingDiskPacksLocked(pkg)
-        val candidates = candidateRulesForLocked(pkg)
-        val selected = SkillRetriever.selectForPrompt(candidates, pkg, goal, maxRules)
+        val selected = SkillRetriever.selectForPrompt(rules.values.toList(), pkg, goal, maxRules)
         return SkillRetriever.formatPromptBlock(selected)
     }
 
-    private fun downloadHttpsToTempFile(url: String, maxBytes: Int): Pair<File?, String?> {
+    private fun downloadHttpsJson(url: String, maxBytes: Int): Pair<String?, String?> {
         if (!url.startsWith("https://", ignoreCase = true)) {
             return null to "❌ কেবল HTTPS লিংক অনুমোদিত"
         }
@@ -1175,70 +795,51 @@ class SkillPackStore(context: Context) {
             requestMethod = "GET"
             setRequestProperty("Accept", "application/json")
             connectTimeout = 12_000
-            readTimeout = 25_000
+            readTimeout = 20_000
         }
-        var tmpFile: File? = null
         return try {
             val code = conn.responseCode
             if (code !in 200..299) {
                 null to "❌ স্কিল প্যাক নামানো যায়নি (HTTP $code)"
             } else {
-                packsDir.mkdirs()
-                tmpFile = File.createTempFile("dp_dl_", ".tmp", packsDir)
                 val stream = conn.inputStream
-                val buf = ByteArray(16 * 1024)
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(8192)
                 var total = 0
-                tmpFile.outputStream().use { fos ->
-                    while (true) {
-                        val n = stream.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > maxBytes) {
-                            tmpFile.delete()
-                            return null to "❌ ফাইলটি অনেক বড় (সর্বোচ্চ ${maxBytes / (1024 * 1024)} MB)"
-                        }
-                        fos.write(buf, 0, n)
+                while (true) {
+                    val n = stream.read(chunk)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        return null to "❌ ফাইলটি অনেক বড় (সর্বোচ্চ ${maxBytes / (1024 * 1024)} MB)"
                     }
+                    buf.write(chunk, 0, n)
                 }
-                tmpFile to null
+                buf.toString("UTF-8") to null
             }
         } catch (e: Exception) {
-            try { tmpFile?.delete() } catch (_: Exception) {}
             null to "❌ নেটওয়ার্ক ত্রুটি: ${e.message?.take(100) ?: "unknown"}"
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun parseTempPackFile(tmp: File, url: String, maxRules: Int): Pair<SkillPackManifest?, List<SkillRule>> {
-        val len = tmp.length()
-        if (len <= 512L * 1024L) {
-            val text = tmp.readText(Charsets.UTF_8)
-            val m = SkillPackCodec.decodeManifest(text, url, MAX_PACK_FILES)
-            if (m != null) return m to emptyList()
-        }
-        val parsed = tmp.bufferedReader(Charsets.UTF_8).use { r ->
-            SkillPackCodec.decodeStream(r, defaultSource = "remote", maxRules = maxRules)
-        }
-        return null to parsed
-    }
-
     /**
-     * Hybrid sync supporting up to 1,000,000 rules across 200 packs:
-     * - Streams each download via temp files & saves sharded pack files on disk (`skill_packs/`).
-     * - In On-Demand mode, fetches only `core` packs immediately and indexes up to 200 packs for lazy load.
-     * - In Full Sync mode, downloads all packs up to 1,000,000 rules and keeps up to 120,000 hot rules in RAM.
+     * Hybrid sync:
+     * - When `onDemand = true` and the URL points to a manifest (`"packs":[...]`), fetches ONLY the small
+     *   core pack(s) immediately and caches the manifest index so app-specific packs lazy-load on first use.
+     * - When `onDemand = false`, downloads all packs in the manifest up front (Full Sync).
+     * - Direct single-pack JSON (`{"skills":[...]}`) works identically in both modes.
      */
     fun syncFromRemote(rawUrlOrRepo: String, onDemand: Boolean = true): String {
         val seeds = SkillPackCodec.resolvePackUrls(rawUrlOrRepo)
         if (seeds.isEmpty()) {
             return "❌ সঠিক HTTPS URL অথবা owner/repo লিখুন"
         }
+        val collected = LinkedHashMap<String, SkillRule>()
         val loadedPackUrls = LinkedHashSet<String>()
-        val newMeta = LinkedHashMap<String, PackCacheMeta>()
-        val newCoreRules = ArrayList<Pair<String, List<SkillRule>>>()
-        var totalRemoteSaved = 0
-        var totalBytes = 0L
+        var combinedManifest: SkillPackManifest? = null
+        var totalBytes = 0
         var lastError: String? = null
 
         val queue = ArrayDeque<String>()
@@ -1247,114 +848,93 @@ class SkillPackStore(context: Context) {
         val allManifestCore = LinkedHashSet<String>()
         val allManifestRoutes = LinkedHashMap<String, List<String>>()
 
-        fun handlePackDownload(url: String, allowManifest: Boolean) {
-            val remainingBytes = (MAX_TOTAL_BYTES - totalBytes).coerceAtLeast(0L)
-            if (remainingBytes < 1024L) return
-            val cap = minOf(MAX_PACK_BYTES.toLong(), remainingBytes).toInt()
-            val (tmp, err) = downloadHttpsToTempFile(url, cap)
-            if (err != null || tmp == null) {
-                lastError = err ?: "❌ স্কিল প্যাক নামানো যায়নি"
-                return
-            }
-            try {
-                totalBytes += tmp.length()
-                val room = (MAX_REMOTE_RULES - totalRemoteSaved).coerceAtLeast(0)
-                val (m, parsed) = parseTempPackFile(tmp, url, room)
-                if (allowManifest && m != null) {
-                    allManifestPacks.addAll(m.allPackUrls)
-                    allManifestCore.addAll(m.coreUrls)
-                    allManifestRoutes.putAll(m.routes)
-                    val toFetch = if (onDemand) m.coreUrls else m.allPackUrls
-                    for (u in toFetch) {
-                        if (u !in visited && queue.size + visited.size < MAX_PACK_FILES) queue.addLast(u)
-                    }
-                } else if (parsed.isNotEmpty()) {
-                    val fName = packFileName(url)
-                    savePackShard(fName, parsed)
-                    val pkgs = parsed.map { it.pkgPrefix }.distinct()
-                    newMeta[url] = PackCacheMeta(url, fName, parsed.size, pkgs, System.currentTimeMillis())
-                    loadedPackUrls.add(url)
-                    totalRemoteSaved += parsed.size
-                    newCoreRules.add(url to parsed)
-                }
-            } finally {
-                try { tmp.delete() } catch (_: Exception) {}
-            }
-        }
-
         for (seed in seeds) {
             if (!visited.add(seed)) continue
-            handlePackDownload(seed, allowManifest = true)
-        }
-        while (queue.isNotEmpty() && loadedPackUrls.size < MAX_PACK_FILES && totalRemoteSaved < MAX_REMOTE_RULES) {
-            val url = queue.removeFirst()
-            if (!visited.add(url)) continue
-            handlePackDownload(url, allowManifest = false)
+            val remainingBytes = (MAX_TOTAL_BYTES - totalBytes).coerceAtLeast(0)
+            if (remainingBytes < 1024) break
+            val (body, err) = downloadHttpsJson(seed, minOf(MAX_PACK_BYTES, remainingBytes))
+            if (err != null || body == null) {
+                lastError = err ?: "❌ স্কিল প্যাক নামানো যায়নি"
+                continue
+            }
+            totalBytes += body.toByteArray(Charsets.UTF_8).size
+            val m = SkillPackCodec.decodeManifest(body, seed, MAX_PACK_FILES)
+            if (m != null) {
+                allManifestPacks.addAll(m.allPackUrls)
+                allManifestCore.addAll(m.coreUrls)
+                allManifestRoutes.putAll(m.routes)
+                val toFetch = if (onDemand) m.coreUrls else m.allPackUrls
+                for (u in toFetch) if (u !in visited && queue.size + visited.size < MAX_PACK_FILES) queue.addLast(u)
+            } else {
+                val parsed = SkillPackCodec.decode(body, defaultSource = "remote", maxRules = MAX_REMOTE_RULES - collected.size)
+                if (parsed.isNotEmpty()) {
+                    loadedPackUrls.add(seed)
+                    for (r in parsed) collected[r.id] = r
+                }
+            }
         }
 
-        val combinedManifest = if (allManifestPacks.isNotEmpty()) {
-            SkillPackManifest(
+        while (queue.isNotEmpty() && loadedPackUrls.size < MAX_PACK_FILES && collected.size < MAX_REMOTE_RULES) {
+            val url = queue.removeFirst()
+            if (!visited.add(url)) continue
+            val remainingBytes = (MAX_TOTAL_BYTES - totalBytes).coerceAtLeast(0)
+            if (remainingBytes < 1024) break
+            val (body, err) = downloadHttpsJson(url, minOf(MAX_PACK_BYTES, remainingBytes))
+            if (err != null || body == null) {
+                lastError = err ?: "❌ স্কিল প্যাক নামানো যায়নি"
+                continue
+            }
+            totalBytes += body.toByteArray(Charsets.UTF_8).size
+            val parsed = SkillPackCodec.decode(body, defaultSource = "remote", maxRules = MAX_REMOTE_RULES - collected.size)
+            if (parsed.isNotEmpty()) {
+                loadedPackUrls.add(url)
+                for (r in parsed) collected[r.id] = r
+            }
+        }
+
+        if (allManifestPacks.isNotEmpty()) {
+            combinedManifest = SkillPackManifest(
                 coreUrls = allManifestCore.toList(),
                 allPackUrls = allManifestPacks.toList(),
                 routes = allManifestRoutes,
                 loadedUrls = loadedPackUrls.toSet(),
                 updatedAtMs = System.currentTimeMillis()
             )
-        } else null
+        }
 
-        if (totalRemoteSaved == 0) {
+        if (collected.isEmpty()) {
             return lastError ?: "⚠️ কোনো বৈধ নিরাপদ স্কিল পাওয়া যায়নি"
         }
         synchronized(this) {
-            val oldIds = rules.values.filter { it.source == "remote" }.map { it.id }
-            for (id in oldIds) removeFromMemory(id)
-            hydratedPacks.clear()
-            packMeta.clear()
-            // Remove stale shard files no longer in newMeta
-            val keepFiles = newMeta.values.mapTo(HashSet()) { it.fileName }
-            try {
-                packsDir.listFiles()?.forEach { f ->
-                    if (f.name.startsWith("pack_") && f.name !in keepFiles) f.delete()
-                }
-            } catch (_: Exception) {}
-            packMeta.putAll(newMeta)
+            // Replace only remote rules; preserve all user custom & learned rules.
+            rules.entries.removeAll { it.value.source == "remote" }
+            for (r in collected.values) rules[r.id] = r
             manifest = combinedManifest
             inFlightUrls.clear()
             failedUrlAtMs.clear()
-
-            for ((url, packRules) in newCoreRules) {
-                val nonCoreIds = ArrayList<String>()
-                for (r in packRules) {
-                    putInMemory(r)
-                    if (r.pkgPrefix != "*") nonCoreIds.add(r.id)
-                }
-                hydratedPacks[url] = nonCoreIds
-            }
-            evictColdRemotePacksLocked()
-            persistUserRules()
+            persist()
             persistManifest()
-            persistPackIndex()
         }
         val pendingCount = combinedManifest?.let { m -> m.allPackUrls.count { it !in m.loadedUrls } } ?: 0
         return when {
             onDemand && pendingCount > 0 ->
-                "✅ ${totalRemoteSaved}টি কোর স্কিল সিঙ্ক হয়েছে • ${pendingCount}টি অ্যাপ প্যাক দরকারে অটো-লোড হবে"
+                "✅ ${collected.size}টি কোর স্কিল সিঙ্ক হয়েছে • ${pendingCount}টি অ্যাপ প্যাক দরকারে অটো-লোড হবে"
             loadedPackUrls.size > 1 ->
-                "✅ ${totalRemoteSaved}টি রিমোট স্কিল (${loadedPackUrls.size}টি প্যাক) সিঙ্ক ও ক্যাশ হয়েছে"
+                "✅ ${collected.size}টি রিমোট স্কিল (${loadedPackUrls.size}টি প্যাক) সিঙ্ক ও ক্যাশ হয়েছে"
             else ->
-                "✅ ${totalRemoteSaved}টি রিমোট স্কিল সিঙ্ক ও ক্যাশ হয়েছে"
+                "✅ ${collected.size}টি রিমোট স্কিল সিঙ্ক ও ক্যাশ হয়েছে"
         }
     }
 
     /**
      * Non-blocking lazy loader: when an app is opened and a matching pack is not yet cached,
-     * downloads ONLY that pack in a background daemon thread and caches it as a disk shard.
+     * downloads ONLY that pack in a background daemon thread so memory & initial sync stay tiny.
      */
     fun ensurePackForApp(pkg: String, goal: String = "", onLoaded: ((String) -> Unit)? = null) {
         val now = System.currentTimeMillis()
         val toFetch: List<String> = synchronized(this) {
             val m = manifest ?: return
-            val candidates = AppPackRouter.selectPacksForApp(m, pkg, goal, maxToLoad = 3)
+            val candidates = AppPackRouter.selectPacksForApp(m, pkg, goal, maxToLoad = 2)
             candidates.filter { url ->
                 if (url in inFlightUrls) return@filter false
                 val lastFail = failedUrlAtMs[url] ?: 0L
@@ -1365,49 +945,31 @@ class SkillPackStore(context: Context) {
 
         Thread({
             for (url in toFetch) {
-                val (tmp, err) = downloadHttpsToTempFile(url, MAX_PACK_BYTES)
-                if (err != null || tmp == null) {
+                val (body, err) = downloadHttpsJson(url, MAX_PACK_BYTES)
+                if (err != null || body == null) {
                     synchronized(this) {
                         inFlightUrls.remove(url)
                         failedUrlAtMs[url] = System.currentTimeMillis()
                     }
                     continue
                 }
-                val parsed = try {
-                    val room = synchronized(this) {
-                        (MAX_REMOTE_RULES - packMeta.values.sumOf { it.ruleCount }).coerceAtLeast(0)
-                    }
-                    tmp.bufferedReader(Charsets.UTF_8).use { r ->
-                        SkillPackCodec.decodeStream(r, defaultSource = "remote", maxRules = room)
-                    }
-                } finally {
-                    try { tmp.delete() } catch (_: Exception) {}
+                val parsed = synchronized(this) {
+                    val room = (MAX_REMOTE_RULES - rules.values.count { it.source == "remote" }).coerceAtLeast(0)
+                    SkillPackCodec.decode(body, defaultSource = "remote", maxRules = room)
                 }
                 val fileName = url.substringAfterLast('/')
                 synchronized(this) {
                     inFlightUrls.remove(url)
-                    if (parsed.isNotEmpty()) {
-                        val shardName = packFileName(url)
-                        savePackShard(shardName, parsed)
-                        val pkgs = parsed.map { it.pkgPrefix }.distinct()
-                        packMeta[url] = PackCacheMeta(url, shardName, parsed.size, pkgs, System.currentTimeMillis())
-                        val nonCoreIds = ArrayList<String>()
-                        for (r in parsed) {
-                            putInMemory(r)
-                            if (r.pkgPrefix != "*") nonCoreIds.add(r.id)
-                        }
-                        hydratedPacks[url] = nonCoreIds
-                        evictColdRemotePacksLocked()
-                        val cur = manifest
-                        if (cur != null) {
-                            manifest = cur.copy(
-                                loadedUrls = cur.loadedUrls + url,
-                                updatedAtMs = System.currentTimeMillis()
-                            )
-                        }
-                        persistManifest()
-                        persistPackIndex()
+                    for (r in parsed) rules[r.id] = r
+                    val cur = manifest
+                    if (cur != null) {
+                        manifest = cur.copy(
+                            loadedUrls = cur.loadedUrls + url,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
                     }
+                    persist()
+                    persistManifest()
                 }
                 if (parsed.isNotEmpty()) {
                     onLoaded?.invoke("📦 অন-ডিমান্ড স্কিল প্যাক লোড হয়েছে: $fileName (${parsed.size}টি নিয়ম)")
@@ -1422,54 +984,23 @@ class SkillPackStore(context: Context) {
     private fun load() {
         try {
             if (file.exists()) {
-                file.bufferedReader(Charsets.UTF_8).use { r ->
-                    SkillPackCodec.decodeStream(r, defaultSource = "custom", maxRules = MAX_LOAD_RULES)
-                }.forEach { putInMemory(it) }
+                SkillPackCodec.decode(file.readText(), defaultSource = "custom", maxRules = MAX_LOAD_RULES)
+                    .forEach { rules[it.id] = it }
             }
         } catch (_: Exception) {}
         try {
             if (manifestFile.exists()) {
                 manifest = SkillPackCodec.decodeManifest(
-                    manifestFile.readText(Charsets.UTF_8),
+                    manifestFile.readText(),
                     basePackUrl = "https://local.cache/skills/divepilot-skills.json",
                     maxPacks = MAX_PACK_FILES
                 )
             }
         } catch (_: Exception) {}
-        try {
-            if (packIndexFile.exists()) {
-                val metas = SkillPackCodec.decodePackIndex(packIndexFile.readText(Charsets.UTF_8))
-                for (m in metas) packMeta[m.url] = m
-                // Always hydrate core / universal ("*") packs + recent packs within RAM cap
-                val ordered = metas.sortedByDescending { "*" in it.pkgs }
-                for (m in ordered) {
-                    if (inRamRemoteNonCoreCount >= MAX_RAM_REMOTE_RULES && "*" !in m.pkgs) continue
-                    val loaded = loadPackShard(m.fileName, MAX_REMOTE_RULES)
-                    if (loaded.isNotEmpty()) {
-                        val nonCoreIds = ArrayList<String>()
-                        for (r in loaded) {
-                            putInMemory(r)
-                            if (r.pkgPrefix != "*") nonCoreIds.add(r.id)
-                        }
-                        hydratedPacks[m.url] = nonCoreIds
-                    }
-                }
-                evictColdRemotePacksLocked()
-            }
-        } catch (_: Exception) {}
     }
 
-    private fun persistUserRules() {
-        try {
-            val keepInMain = if (packMeta.isEmpty()) {
-                rules.values
-            } else {
-                rules.values.filter { it.source != "remote" }
-            }
-            file.bufferedWriter(Charsets.UTF_8).use { w ->
-                SkillPackCodec.encodeToWriter(keepInMain, w)
-            }
-        } catch (_: Exception) {}
+    private fun persist() {
+        try { file.writeText(SkillPackCodec.encode(rules.values.toList())) } catch (_: Exception) {}
     }
 
     private fun persistManifest() {
@@ -1478,28 +1009,17 @@ class SkillPackStore(context: Context) {
             if (m == null) {
                 if (manifestFile.exists()) manifestFile.delete()
             } else {
-                manifestFile.writeText(SkillPackCodec.encodeManifest(m), Charsets.UTF_8)
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun persistPackIndex() {
-        try {
-            if (packMeta.isEmpty()) {
-                if (packIndexFile.exists()) packIndexFile.delete()
-            } else {
-                packIndexFile.writeText(SkillPackCodec.encodePackIndex(packMeta.values), Charsets.UTF_8)
+                manifestFile.writeText(SkillPackCodec.encodeManifest(m))
             }
         } catch (_: Exception) {}
     }
 
     companion object {
-        const val MAX_PACK_BYTES = 25 * 1024 * 1024
-        const val MAX_TOTAL_BYTES = 250L * 1024L * 1024L
-        const val MAX_REMOTE_RULES = 1_000_000
-        const val MAX_LOAD_RULES = 1_050_000
-        const val MAX_RAM_REMOTE_RULES = 120_000
-        const val MAX_PACK_FILES = 200
+        const val MAX_PACK_BYTES = 10 * 1024 * 1024
+        const val MAX_TOTAL_BYTES = 20 * 1024 * 1024
+        const val MAX_REMOTE_RULES = 25_000
+        const val MAX_LOAD_RULES = 26_000
+        const val MAX_PACK_FILES = 20
         const val FAILED_RETRY_COOLDOWN_MS = 10 * 60_000L
 
         @Volatile private var instance: SkillPackStore? = null

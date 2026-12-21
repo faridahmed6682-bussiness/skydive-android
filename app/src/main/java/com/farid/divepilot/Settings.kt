@@ -149,7 +149,7 @@ object TierLaneSelector {
     fun plannerStrengthRank(model: String): Int {
         val m = model.lowercase()
         return when {
-            "gemini-4" in m || "pro" in m || "120b" in m -> 0
+            "helium" in m || "gemini-4" in m || "pro" in m || "120b" in m -> 0
             "gemini-3.8" in m || "maverick" in m || "31b" in m || "super-vl" in m || "glm-4.6v" in m -> 1
             "gemini-3.6" in m || "qwen3.8" in m || "26b" in m || "scout" in m || "autoglm" in m -> 2
             "flash-lite" in m -> 3
@@ -163,7 +163,7 @@ object TierLaneSelector {
             "flash-lite" in m || "scout" in m || "26b" in m -> 0
             "gemini-3.6" in m || "qwen3.8" in m || "glm-4.6v" in m || "flash" in m -> 1
             "gemini-3.8" in m || "maverick" in m || "31b" in m -> 2
-            "gemini-4" in m || "120b" in m || "pro" in m -> 3
+            "helium" in m || "gemini-4" in m || "120b" in m || "pro" in m -> 3
             else -> 4
         }
     }
@@ -224,8 +224,9 @@ object FreeProviders {
             "Gemini 3.5 Flash-Lite" to "gemini-3.5-flash-lite",
             "Gemini 3.8 Flash" to "gemini-3.8-flash",
             "Gemini 4 Hydrogen" to "gemini-4-hydrogen",
+            "Gemini Helium" to "gemini-helium",
             "Gemini 3.6 Flash" to "gemini-3.6-flash",
-            "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite"), 5, vision = true, visionModels = setOf("gemini-3.5-flash-lite","gemini-3.8-flash","gemini-4-hydrogen","gemini-3.6-flash","gemini-3.1-flash-lite")),
+            "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite"), 5, vision = true, visionModels = setOf("gemini-3.5-flash-lite","gemini-3.8-flash","gemini-4-hydrogen","gemini-helium","gemini-3.6-flash","gemini-3.1-flash-lite")),
         FreeProvider("zai", "Z.ai GLM", "https://api.z.ai/api/paas/v4", listOf(
             "Z.ai GLM-4.7 Flash" to "glm-4.7-flash",
             "Z.ai GLM-4.5 Flash" to "glm-4.5-flash",
@@ -286,6 +287,12 @@ object Presets {
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "gemini-4-hydrogen",
             "Free tier; জটিল কাজের জন্য শক্তিশালী।"
+        ),
+        ModelPreset(
+            "Gemini Helium (free, flagship)",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-helium",
+            "Google AI Studio free tier; সবচেয়ে শক্তিশালী ভিশন ও জটিল পরিকল্পনার জন্য।"
         ),
         ModelPreset(
             "Gemini 3.6 Flash (free)",

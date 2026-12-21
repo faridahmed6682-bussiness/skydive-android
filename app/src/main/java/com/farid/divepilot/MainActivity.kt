@@ -562,25 +562,18 @@ class MainActivity : ComponentActivity() {
         onToggleTraining = { setTraining(!trainingActive) },
         onClearTraining = {
             trainingStore.clear()
-            appendLog("🗑️ সব ট্রেনিং ডাটা (স্পট ও স্ক্রিন) মোছা হয়েছে")
+            appendLog("🗑️ Training data মোছা")
             refreshAllState()
         },
         onImportTrainingUri = { uri ->
             Thread {
                 val msg = try {
-                    val raw = contentResolver.openInputStream(uri)?.use { stream ->
-                        val bytes = stream.readBytes()
-                        if (bytes.size > 5 * 1024 * 1024) throw Exception("ফাইল ৫ MB-এর বেশি")
-                        String(bytes, Charsets.UTF_8)
-                    } ?: throw Exception("ফাইল পড়া যায়নি")
-                    val (spotsAdded, screensAdded) = trainingStore.importJson(raw, replaceExisting = false)
-                    if (spotsAdded == 0 && screensAdded == 0) {
-                        "⚠️ কোনো নতুন নিরাপদ ট্রেনিং ডাটা পাওয়া যায়নি"
-                    } else {
-                        "📥 ট্রেনিং ইমপোর্ট হয়েছে: ${spotsAdded}টি স্পট, ${screensAdded}টি স্ক্রিন"
-                    }
+                    val json = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    val (spotsAdded, screensAdded) = trainingStore.importJson(json, replaceExisting = false)
+                    if (spotsAdded == 0 && screensAdded == 0) "⚠️ ফাইল থেকে কোনো নতুন training data পাওয়া যায়নি"
+                    else "✅ Import সফল: ${spotsAdded}টা spot, ${screensAdded}টা screen যোগ হয়েছে"
                 } catch (e: Exception) {
-                    "❌ ইমপোর্ট ব্যর্থ: ${e.message ?: "unknown"}"
+                    "❌ Import ব্যর্থ: ${e.message}"
                 }
                 runOnUiThread {
                     appendLog(msg)
@@ -592,13 +585,12 @@ class MainActivity : ComponentActivity() {
         onExportTrainingUri = { uri ->
             Thread {
                 val msg = try {
-                    val payload = trainingStore.exportJson()
-                    contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(payload.toByteArray(Charsets.UTF_8))
-                    } ?: throw Exception("ফাইল লেখা যায়নি")
-                    "📤 ট্রেনিং ডাটা ফাইল হিসেবে সেভ হয়েছে"
+                    val json = trainingStore.exportJson()
+                    contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
+                        ?: throw IllegalStateException("ফাইল খোলা যায়নি")
+                    "✅ Training data export সম্পন্ন"
                 } catch (e: Exception) {
-                    "❌ এক্সপোর্ট ব্যর্থ: ${e.message ?: "unknown"}"
+                    "❌ Export ব্যর্থ: ${e.message}"
                 }
                 runOnUiThread {
                     appendLog(msg)
@@ -703,24 +695,18 @@ class MainActivity : ComponentActivity() {
                 catch (e: Exception) { toast("Token সেভ হয়নি: ${e.message}"); return@DivePilotActions }
             }
             if (settings.githubRepo.isBlank()) {
-                toast("Repo লিখুন (owner/repo)")
+                toast("GitHub repo (owner/repo) বসান")
             } else {
                 appendLog("⬇️ GitHub থেকে training import হচ্ছে…")
                 Thread {
-                    val result = try {
-                        val (spotsAdded, screensAdded) = trainingStore.downloadFromGitHub(
-                            settings.githubRepo,
-                            settings.githubToken()
-                        )
-                        if (spotsAdded == 0 && screensAdded == 0) {
-                            "⚠️ নতুন কোনো নিরাপদ ট্রেনিং ডাটা পাওয়া যায়নি"
-                        } else {
-                            "✅ GitHub থেকে ইমপোর্ট হয়েছে: ${spotsAdded}টি স্পট, ${screensAdded}টি স্ক্রিন"
-                        }
+                    val msg = try {
+                        val effectiveToken = if (settings.hasGithubToken()) settings.githubToken() else ""
+                        val (spotsAdded, screensAdded) = trainingStore.downloadFromGitHub(settings.githubRepo, effectiveToken)
+                        "✅ GitHub থেকে import সফল: ${spotsAdded}টা spot, ${screensAdded}টা screen যোগ হয়েছে"
                     } catch (e: Exception) { "❌ ${e.message}" }
                     runOnUiThread {
-                        appendLog(result)
-                        toast(result)
+                        appendLog(msg)
+                        toast(msg)
                         refreshAllState()
                     }
                 }.start()
@@ -794,7 +780,7 @@ class MainActivity : ComponentActivity() {
                 trainingSummary = trainingStore.summary(),
                 learnedSpots = trainingStore.allSpots(),
                 savedMacros = macroStore.all(),
-                skillRules = skillPackStore.previewRules(40),
+                skillRules = skillPackStore.all(),
                 customRulesCount = skillPackStore.counts().first,
                 remoteRulesCount = skillPackStore.counts().second,
                 learnedRulesCount = skillPackStore.counts().third,
