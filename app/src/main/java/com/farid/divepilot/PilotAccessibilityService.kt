@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import java.util.concurrent.atomic.AtomicLong
 
 object WindowFilter {
     /**
@@ -46,9 +47,20 @@ class PilotAccessibilityService : AccessibilityService() {
                 currentPackage = pkg
             }
         }
+        val type = event?.eventType ?: 0
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+            type == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_FOCUSED
+        ) {
+            uiChangeSeq.incrementAndGet()
+            synchronized(uiChangeLock) { uiChangeLock.notifyAll() }
+        }
         val listener = trainingListener ?: return
-        if (event?.eventType != AccessibilityEvent.TYPE_VIEW_CLICKED) return
-        val node = event.source ?: return
+        if (type != AccessibilityEvent.TYPE_VIEW_CLICKED) return
+        val node = event?.source ?: return
         if (node.isPassword || isSensitiveField(node)) return
         val label = listOfNotNull(
             node.text?.toString(), node.contentDescription?.toString(), nodeHint(node)
@@ -60,6 +72,22 @@ class PilotAccessibilityService : AccessibilityService() {
         val x = (bounds.centerX() * 1000 / screenW).coerceIn(0, 1000)
         val y = (bounds.centerY() * 1000 / screenH).coerceIn(0, 1000)
         listener(currentPackage, label, x, y)
+    }
+
+    /** Current Accessibility event sequence number for event-driven settle waits. */
+    fun currentUiSeq(): Long = uiChangeSeq.get()
+
+    /** Blocks up to [maxWaitMs] until an Accessibility UI event advances past [sinceSeq]. */
+    fun awaitUiEvent(sinceSeq: Long, maxWaitMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs.coerceAtLeast(1L)
+        synchronized(uiChangeLock) {
+            while (uiChangeSeq.get() == sinceSeq) {
+                val rem = deadline - System.currentTimeMillis()
+                if (rem <= 0L) return false
+                try { uiChangeLock.wait(rem) } catch (_: InterruptedException) { return false }
+            }
+            return true
+        }
     }
 
     override fun onInterrupt() { /* user/system interrupted feedback */ }
@@ -755,5 +783,7 @@ class PilotAccessibilityService : AccessibilityService() {
         @Volatile var instance: PilotAccessibilityService? = null
         @Volatile var currentPackage: String = ""
         @Volatile var trainingListener: ((String, String, Int, Int) -> Unit)? = null
+        private val uiChangeSeq = AtomicLong(0L)
+        private val uiChangeLock = Object()
     }
 }

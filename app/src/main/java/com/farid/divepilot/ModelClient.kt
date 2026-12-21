@@ -266,7 +266,34 @@ object ModelClient {
     private val verifiedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val keyQuotaMap = java.util.concurrent.ConcurrentHashMap<String, QuotaInfo>()
     private val keyScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val prewarmedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var lastKeyScanMs = 0L
+
+    /** Non-blocking DNS/TCP/TLS warm-up so step 1 skips cold handshake latency (~250-600ms). */
+    fun prewarmEndpoints(baseUrls: Collection<String>) {
+        val origins = SkydiveLatencyPolicy.prewarmOrigins(baseUrls, maxOrigins = 3)
+        if (origins.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val due = origins.filter { origin ->
+            val prev = prewarmedAtMs[origin] ?: 0L
+            now - prev > 120_000L
+        }
+        if (due.isEmpty()) return
+        due.forEach { prewarmedAtMs[it] = now }
+        Thread({
+            for (origin in due) {
+                try {
+                    val req = Request.Builder().url(origin).head().build()
+                    probeHttpClient.newCall(req).execute().use { it.body?.close() }
+                } catch (_: Exception) {
+                    // Best-effort warm-up only; never blocks or fails agent tasks.
+                }
+            }
+        }, "DivePilot-Prewarm").apply {
+            isDaemon = true
+            start()
+        }
+    }
 
     fun resetCooldowns() {
         cooldownUntil.clear()
@@ -1092,14 +1119,16 @@ Rules:
         } else {
             userText
         }
+        val fastReasoning = SkydiveLatencyPolicy.fastReasoningEffort(baseUrl, model)
         val body = JSONObject().apply {
             put("model", model)
             put("temperature", 0)
             put("max_tokens", when {
-                jpegBase64 == null && tokenSaver -> if (allowChunking) 380 else 280
-                tokenSaver -> if (allowChunking) 480 else 380
+                jpegBase64 == null && tokenSaver -> if (allowChunking) 340 else 260
+                tokenSaver -> if (allowChunking) 460 else 360
                 else -> 580
             })
+            if (fastReasoning != null) put("reasoning_effort", fastReasoning)
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
                     put("role", "system"); put("content", sys)
@@ -1109,77 +1138,91 @@ Rules:
                 })
             })
         }
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .post(body.toString().toRequestBody(jsonMediaType))
-            .header("X-Title", "DivePilot")
-        FailoverPolicy.requestHeaders(apiKey, pairingId).forEach { (k, v) -> reqBuilder.header(k, v) }
-        val client = when {
-            pairingId.isNotBlank() -> testHttpClient // Render free-tier cold start can take >8s
-            jpegBase64 == null -> fastHttpClient
-            else -> httpClient
-        }
-        val call = client.newCall(reqBuilder.build())
-        activeCalls.add(call)
-        onCallCreated(call)
-        try {
-            call.execute().use { resp ->
-                val code = resp.code
-                val text = resp.body?.string() ?: ""
-                onHeaders(resp.headers)
-                if (code !in 200..299) {
-                    val hint = when (code) {
-                        401, 403 -> "API key ঠিক নেই বা অনুমতি নেই"
-                        404 -> "model পাওয়া যায়নি — model নাম চেক করুন"
-                        429 -> "free limit শেষ/ব্যস্ত — একটু পরে বা অন্য preset"
-                        else -> "provider error"
-                    }
-                    val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
-                        ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
-                    throw ModelException("$hint (HTTP $code)", code, retryMs)
-                }
-                val root = JSONObject(text)
-                root.optJSONObject("error")?.let { err ->
-                    val errMsg = err.optString("message").ifBlank { err.toString() }
-                    throw ModelException("Provider error: ${errMsg.take(140)}")
-                }
-                val choices = root.optJSONArray("choices")
-                if (choices == null || choices.length() == 0) {
-                    throw ModelException("Model কোনো উত্তর দেয়নি (empty choices)")
-                }
-                val message = choices.getJSONObject(0).optJSONObject("message")
-                    ?: throw ModelException("Model-এর উত্তর ফরম্যাট ঠিক নেই")
-                val content = when (val c = message.opt("content")) {
-                    is String -> c
-                    is JSONArray -> buildString {
-                        for (i in 0 until c.length()) {
-                            val part = c.optJSONObject(i) ?: continue
-                            append(part.optString("text", ""))
-                        }
-                    }
-                    else -> ""
-                }
-                // Track real API token usage when provided; fallback to char-based estimate.
-                val usage = root.optJSONObject("usage")
-                val estImg = if (jpegBase64 != null) 258L else 0L
-                val promptTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0L }
-                    ?: (TokenTracker.estimateTokens(sys + userText) + estImg)
-                val completionTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0L }
-                    ?: TokenTracker.estimateTokens(content)
-                TokenTracker.recordCall(promptTok, completionTok)
-                if (tokenSaver) {
-                    val verbosePromptTok = TokenTracker.estimateTokens(systemPrompt(false))
-                    TokenTracker.recordSaved((verbosePromptTok - TokenTracker.estimateTokens(sys)).coerceAtLeast(0L))
-                }
-                val batch = if (allowChunking) ActionParser.parseBatch(content, maxSteps = 5)
-                    else listOfNotNull(ActionParser.parse(content))
-                if (batch.isEmpty()) {
-                    throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")
-                }
-                return batch
+        fun executeRequest(payload: JSONObject): Triple<Int, String, okhttp3.Headers> {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .header("X-Title", "DivePilot")
+            FailoverPolicy.requestHeaders(apiKey, pairingId).forEach { (k, v) -> reqBuilder.header(k, v) }
+            val client = when {
+                pairingId.isNotBlank() -> testHttpClient // Render free-tier cold start can take >8s
+                jpegBase64 == null -> fastHttpClient
+                else -> httpClient
             }
-        } finally {
-            activeCalls.remove(call)
+            val call = client.newCall(reqBuilder.build())
+            activeCalls.add(call)
+            onCallCreated(call)
+            return try {
+                call.execute().use { resp ->
+                    Triple(resp.code, resp.body?.string() ?: "", resp.headers)
+                }
+            } finally {
+                activeCalls.remove(call)
+            }
+        }
+        try {
+            var (code, text, headers) = executeRequest(body)
+            // Safe fallback if a specific Gemini snapshot rejects reasoning_effort="none".
+            if (code == 400 && fastReasoning != null && text.contains("reasoning", ignoreCase = true)) {
+                body.remove("reasoning_effort")
+                val retryRes = executeRequest(body)
+                code = retryRes.first
+                text = retryRes.second
+                headers = retryRes.third
+            }
+            onHeaders(headers)
+            if (code !in 200..299) {
+                val hint = when (code) {
+                    401, 403 -> "API key ঠিক নেই বা অনুমতি নেই"
+                    404 -> "model পাওয়া যায়নি — model নাম চেক করুন"
+                    429 -> "free limit শেষ/ব্যস্ত — একটু পরে বা অন্য preset"
+                    else -> "provider error"
+                }
+                val retryMs = RateLimitParser.parseDurationMs(headers["Retry-After"])
+                    ?: RateLimitParser.parseDurationMs(headers["x-ratelimit-reset-requests"])
+                throw ModelException("$hint (HTTP $code)", code, retryMs)
+            }
+            val root = JSONObject(text)
+            root.optJSONObject("error")?.let { err ->
+                val errMsg = err.optString("message").ifBlank { err.toString() }
+                throw ModelException("Provider error: ${errMsg.take(140)}")
+            }
+            val choices = root.optJSONArray("choices")
+            if (choices == null || choices.length() == 0) {
+                throw ModelException("Model কোনো উত্তর দেয়নি (empty choices)")
+            }
+            val message = choices.getJSONObject(0).optJSONObject("message")
+                ?: throw ModelException("Model-এর উত্তর ফরম্যাট ঠিক নেই")
+            val content = when (val c = message.opt("content")) {
+                is String -> c
+                is JSONArray -> buildString {
+                    for (i in 0 until c.length()) {
+                        val part = c.optJSONObject(i) ?: continue
+                        append(part.optString("text", ""))
+                    }
+                }
+                else -> ""
+            }
+            // Track real API token usage when provided; fallback to char-based estimate.
+            val usage = root.optJSONObject("usage")
+            val estImg = if (jpegBase64 != null) 258L else 0L
+            val promptTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0L }
+                ?: (TokenTracker.estimateTokens(sys + userText) + estImg)
+            val completionTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0L }
+                ?: TokenTracker.estimateTokens(content)
+            TokenTracker.recordCall(promptTok, completionTok)
+            if (tokenSaver) {
+                val verbosePromptTok = TokenTracker.estimateTokens(systemPrompt(false))
+                TokenTracker.recordSaved((verbosePromptTok - TokenTracker.estimateTokens(sys)).coerceAtLeast(0L))
+            }
+            val batch = if (allowChunking) ActionParser.parseBatch(content, maxSteps = 5)
+                else listOfNotNull(ActionParser.parse(content))
+            if (batch.isEmpty()) {
+                throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")
+            }
+            return batch
+        } catch (e: Exception) {
+            throw e
         }
     }
 

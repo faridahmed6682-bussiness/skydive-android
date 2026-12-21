@@ -206,6 +206,9 @@ class AgentEngine(
             }
             uiStatus("🪂 ভাবছি…", showStop = true)
             val allLanes = settings.lanes()
+            if (allLanes.isNotEmpty()) {
+                ModelClient.prewarmEndpoints(allLanes.map { it.baseUrl })
+            }
             val plannerLanes = TierLaneSelector.selectPlannerLanes(
                 allLanes, settings.plannerModel, settings.strictVisionRouting
             )
@@ -307,16 +310,23 @@ class AgentEngine(
                 var usedMs = 0L
 
                 val fastStartMs = System.currentTimeMillis()
+                val fastCacheGoal = plan.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal
                 val fastCandidate = if (!usedPlannerThisStep && !lastNoChange &&
                     !taskCounter.isTracking
                 ) {
-                    SkydiveFastPath.tryMatch(
+                    (SkydiveFastPath.tryMatch(
                         goal = goal,
                         activeSubgoal = plan.activeSubgoal,
                         elements = screenElems,
                         recentHistory = history,
                         lastNoChange = lastNoChange
-                    )?.takeUnless { cand ->
+                    ) ?: SkydiveActionCache.lookup(
+                        pkg = beforePkg,
+                        screenSig = screenSig,
+                        goal = fastCacheGoal,
+                        elements = screenElems,
+                        recentHistory = history
+                    ))?.takeUnless { cand ->
                         blacklist.isBlacklisted(screenSig, cand)
                     }
                 } else null
@@ -325,15 +335,16 @@ class AgentEngine(
                 var uiPayload = ""
                 val plannerTier: String
                 if (fastCandidate != null) {
+                    val isCacheHit = fastCandidate.reason.startsWith("⚡ ActionCache")
                     val size = a11y.realScreenSize()
                     w = size.first; h = size.second
                     rawBatch = listOf(fastCandidate)
-                    usedLane = "Skydive FastPath (0 LLM)"
+                    usedLane = if (isCacheHit) "ActionCache (0 LLM)" else "Skydive FastPath (0 LLM)"
                     usedMs = (System.currentTimeMillis() - fastStartMs).coerceAtLeast(1L)
-                    plannerTier = "Skydive"
+                    plannerTier = if (isCacheHit) "ActionCache" else "Skydive"
                     TokenTracker.recordZeroLlmHit(850L)
                     uiStatus("⚡ ${fastCandidate.reason.take(26)}", showStop = true)
-                    notifyStep(step, 0, goal, "⚡ Skydive দ্রুত ক্লিক")
+                    notifyStep(step, 0, goal, if (isCacheHit) "⚡ ActionCache ক্লিক" else "⚡ Skydive দ্রুত ক্লিক")
                 } else {
                     if (useTextOnly) {
                         val size = a11y.realScreenSize()
@@ -885,7 +896,9 @@ class AgentEngine(
                         ClickPrecisionGuard.normToPx(execAction.y, h),
                         label
                     )
-                    if (glideMs > 0L) Thread.sleep((glideMs + 8L).coerceAtMost(160L))
+                    if (glideMs > 0L && plannerTier !in setOf("Skydive", "ActionCache")) {
+                        Thread.sleep((glideMs + 6L).coerceAtMost(85L))
+                    }
                 }
                 if (needsGate) {
                     val approved = awaitApproval(execAction, targetText)
@@ -930,9 +943,9 @@ class AgentEngine(
                 if (!stealth()) overlay.hideMarker()
                 val isBrowserNow = TapStrategy.isBrowserPackage(beforePkg)
                 val settleBudgetMs = when {
-                    execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 1600L
-                    execAction.action == "type" -> 600L
-                    else -> 950L
+                    execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 1250L
+                    execAction.action == "type" -> 420L
+                    else -> 720L
                 }
                 var tapFinalChanged = false
                 if (ok && execAction.action in setOf("tap", "long_press")) {
@@ -942,7 +955,7 @@ class AgentEngine(
                             val clicked = a11y.clickAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
-                            if (clicked) finalChanged = waitForScreenSettle(a11y, beforeSnap, 900L)
+                            if (clicked) finalChanged = waitForScreenSettle(a11y, beforeSnap, 480L)
                         } else if (!needsGate && !SafetyGate.needsApproval(execAction, goal, targetText)) {
                             val tapped = awaitGesture { done ->
                                 a11y.tap(
@@ -954,7 +967,7 @@ class AgentEngine(
                             }
                             log(if (tapped) "🔁 Node click-এ বদলায়নি — touch gesture দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
-                            if (tapped) finalChanged = waitForScreenSettle(a11y, beforeSnap, 900L)
+                            if (tapped) finalChanged = waitForScreenSettle(a11y, beforeSnap, 480L)
                         } else {
                             log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
                         }
@@ -963,7 +976,7 @@ class AgentEngine(
                             val ancestorClicked = a11y.clickAncestorAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             if (ancestorClicked) {
                                 log("🔁 ক্লিকেবল প্যারেন্ট কন্টেইনার দিয়ে আবার চেষ্টা")
-                                finalChanged = waitForScreenSettle(a11y, beforeSnap, 650L)
+                                finalChanged = waitForScreenSettle(a11y, beforeSnap, 420L)
                             }
                         }
                         if (!finalChanged && execAction.action == "tap" && !stopRequested && !needsGate) {
@@ -1045,7 +1058,18 @@ class AgentEngine(
                     execAction.x in 0..1000 && execAction.y in 0..1000 && resolvedLabel.isNotBlank()
                 ) {
                     val spotSucceeded = ok && tapFinalChanged && !lastNoChange
+                    val activeGoalKey = plan.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal
                     if (spotSucceeded) {
+                        SkydiveActionCache.recordSuccess(
+                            pkg = beforePkg,
+                            screenSig = screenSig,
+                            goal = activeGoalKey,
+                            resId = matchedEl?.resId.orEmpty(),
+                            label = resolvedLabel,
+                            x = execAction.x,
+                            y = execAction.y,
+                            sensitive = stepGatedOrSensitive
+                        )
                         pendingSpots.recordCandidate(
                             PendingLearnedSpot(
                                 pkg = beforePkg,
@@ -1057,6 +1081,7 @@ class AgentEngine(
                             )
                         )
                     } else {
+                        SkydiveActionCache.invalidate(beforePkg, screenSig, activeGoalKey)
                         trainingStore.recordOutcome(
                             pkg = beforePkg,
                             label = resolvedLabel,
@@ -1343,26 +1368,34 @@ class AgentEngine(
     }
 
     /**
-     * Dynamic UI-settle wait: returns fast when native apps finish immediately,
-     * and waits up to [maxWaitMs] for WebView/Chrome loads and slide animations to stabilize.
+     * Event-driven UI-settle wait: sleeps on Accessibility event signals instead of
+     * polling snapshots blindly, returning immediately (~50-120ms) once a native screen settles.
      */
     private fun waitForScreenSettle(a11y: PilotAccessibilityService, beforeSnap: String, maxWaitMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + maxWaitMs
         var sawChange = false
         var lastSnap = beforeSnap
-        var stablePolls = 0
-        while (!stopRequested && System.currentTimeMillis() < deadline) {
-            Thread.sleep(40)
+        var stableCount = 0
+        var lastSeq = a11y.currentUiSeq()
+        while (!stopRequested) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) break
+            // Wake instantly on the next Accessibility UI change event (or check every 120ms max).
+            val waitSlice = if (sawChange) remaining.coerceAtMost(95L) else remaining.coerceAtMost(140L)
+            val gotEvent = a11y.awaitUiEvent(lastSeq, waitSlice)
+            lastSeq = a11y.currentUiSeq()
             val now = a11y.screenSnapshot()
             if (now != beforeSnap) {
                 sawChange = true
                 if (now == lastSnap) {
-                    stablePolls++
-                    if (stablePolls >= 2) return true
+                    stableCount++
+                    if (stableCount >= 1) return true
                 } else {
-                    stablePolls = 0
+                    stableCount = 0
                     lastSnap = now
                 }
+            } else if (!gotEvent && System.currentTimeMillis() >= deadline) {
+                break
             }
         }
         return sawChange
@@ -1587,8 +1620,9 @@ class AgentEngine(
                 // Only tap first when the target really is an editable field —
                 // never let a "type" action press a Send/Submit button.
                 if (tx >= 0 && ty >= 0 && a11y.isEditableAt(tx, ty)) {
+                    val focusSeq = a11y.currentUiSeq()
                     awaitGesture { done -> a11y.tap(tx.toFloat(), ty.toFloat(), false, done) }
-                    Thread.sleep(260)
+                    a11y.awaitUiEvent(focusSeq, 180L)
                 }
                 if (a11y.focusedIsPassword()) {
                     log("🔒 Password field — নিজে লিখুন"); ExecResult(false)
@@ -1609,8 +1643,9 @@ class AgentEngine(
                     if (!firstVerified) {
                         log("⌨️ কীবোর্ড রিকভারি — ইনপুট বক্স ক্লিয়ার করে আবার লেখার চেষ্টা করছি")
                         if (tx >= 0 && ty >= 0) {
+                            val retrySeq = a11y.currentUiSeq()
                             awaitGesture { done -> a11y.tap(px(action.x, w), px(action.y, h), false, done) }
-                            Thread.sleep(320)
+                            a11y.awaitUiEvent(retrySeq, 220L)
                         }
                         attempt = a11y.clearInputAndType(
                             text = action.text,

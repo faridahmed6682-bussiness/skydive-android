@@ -1574,3 +1574,169 @@ object SkydiveFastPath {
     }
 }
 
+/**
+ * Safe, bounded LRU Action Cache for 0-LLM sub-50ms replay of verified non-sensitive
+ * taps keyed by (package, screenSig, normalizedGoal). Never stores password/OTP/PIN/payment
+ * or destructive actions, and immediately invalidates any entry that causes NO_CHANGE.
+ */
+object SkydiveActionCache {
+    data class Entry(
+        val key: String,
+        val pkg: String,
+        val resId: String,
+        val label: String,
+        val x: Int,
+        val y: Int,
+        val hitCount: Int = 1,
+        val lastUsedMs: Long = System.currentTimeMillis()
+    )
+
+    private const val MAX_ENTRIES = 250
+    private val sensitiveRe = Regex(
+        """(?i)\b(pay|payment|bkash|nagad|rocket|upay|send\s*money|transfer|delete|remove|uninstall|password|passcode|otp|pin|confirm\s*order|checkout|logout|sign\s*out|block|report)\b|টাকা|পেমেন্ট|ডিলিট|মুছ|আনইনস্টল|পাসওয়ার্ড|পাসওয়ার্ড|ওটিপি|পিন"""
+    )
+    private val wsRe = Regex("""\s+""")
+
+    private val entries = object : LinkedHashMap<String, Entry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    private fun normalizeGoal(goal: String): String =
+        wsRe.replace(goal.trim().lowercase(), " ").take(96)
+
+    fun cacheKey(pkg: String, screenSig: String, goal: String): String =
+        "${pkg.trim().lowercase()}|${screenSig.trim()}|${normalizeGoal(goal)}"
+
+    fun isSafeToCache(goal: String, label: String, resId: String, sensitive: Boolean): Boolean {
+        if (sensitive) return false
+        if (label.isBlank() && resId.isBlank()) return false
+        if (sensitiveRe.containsMatchIn(goal) || sensitiveRe.containsMatchIn(label)) return false
+        return true
+    }
+
+    @Synchronized fun recordSuccess(
+        pkg: String,
+        screenSig: String,
+        goal: String,
+        resId: String,
+        label: String,
+        x: Int,
+        y: Int,
+        sensitive: Boolean = false
+    ): Boolean {
+        if (pkg.isBlank() || screenSig.isBlank() || goal.isBlank()) return false
+        if (x !in 0..1000 || y !in 0..1000) return false
+        if (!isSafeToCache(goal, label, resId, sensitive)) return false
+        val key = cacheKey(pkg, screenSig, goal)
+        val prev = entries[key]
+        entries[key] = Entry(
+            key = key,
+            pkg = pkg.trim().lowercase(),
+            resId = resId.trim(),
+            label = label.trim().take(80),
+            x = x,
+            y = y,
+            hitCount = (prev?.hitCount ?: 0) + 1,
+            lastUsedMs = System.currentTimeMillis()
+        )
+        return true
+    }
+
+    /**
+     * Resolves a cached tap against live [elements]. Returns null unless exactly one
+     * enabled live element matches cleanly by resource-id or label near the cached spot.
+     */
+    @Synchronized fun lookup(
+        pkg: String,
+        screenSig: String,
+        goal: String,
+        elements: List<ScreenElement>,
+        recentHistory: List<String> = emptyList()
+    ): AgentAction? {
+        if (pkg.isBlank() || screenSig.isBlank() || goal.isBlank() || elements.isEmpty()) return null
+        val key = cacheKey(pkg, screenSig, goal)
+        val entry = entries[key] ?: return null
+        if (!isSafeToCache(goal, entry.label, entry.resId, sensitive = false)) {
+            entries.remove(key)
+            return null
+        }
+        val interactive = elements.filter { el ->
+            (el.kind == "button" || el.kind == "input") &&
+                !el.state.contains("disabled", ignoreCase = true) &&
+                el.cx in 0..1000 && el.cy in 0..1000
+        }
+        val byRes = if (entry.resId.isNotBlank()) {
+            interactive.filter { it.resId.equals(entry.resId, ignoreCase = true) }
+        } else emptyList()
+        val chosen = when {
+            byRes.size == 1 -> byRes[0]
+            byRes.size > 1 -> byRes.minByOrNull { dxDySq(it.cx, it.cy, entry.x, entry.y) }
+                ?.takeIf { dxDySq(it.cx, it.cy, entry.x, entry.y) <= 100 * 100 }
+            entry.label.length >= 2 -> {
+                val byLabel = interactive.filter { ClickPrecisionGuard.labelsCompatible(entry.label, it.label) }
+                if (byLabel.size == 1) byLabel[0]
+                else byLabel.minByOrNull { dxDySq(it.cx, it.cy, entry.x, entry.y) }
+                    ?.takeIf { dxDySq(it.cx, it.cy, entry.x, entry.y) <= 80 * 80 }
+            }
+            else -> null
+        } ?: return null
+
+        // Avoid repeating the exact same cached tap back-to-back.
+        val lastTwo = recentHistory.takeLast(2).joinToString(" ").lowercase()
+        if ("actioncache" in lastTwo && chosen.id.lowercase() in lastTwo) return null
+
+        return AgentAction(
+            action = "tap",
+            x = chosen.cx,
+            y = chosen.cy,
+            targetId = chosen.id,
+            reason = "⚡ ActionCache: ${chosen.label.ifBlank { entry.resId }.take(26)}",
+            confidence = 0.94
+        )
+    }
+
+    @Synchronized fun invalidate(pkg: String, screenSig: String, goal: String) {
+        entries.remove(cacheKey(pkg, screenSig, goal))
+    }
+
+    @Synchronized fun size(): Int = entries.size
+
+    @Synchronized fun clear() {
+        entries.clear()
+    }
+
+    private fun dxDySq(x1: Int, y1: Int, x2: Int, y2: Int): Int {
+        val dx = x1 - x2
+        val dy = y1 - y2
+        return dx * dx + dy * dy
+    }
+}
+
+/** Speed-tuning helper for low-latency Gemini thinking disable & safe pre-warm URLs. */
+object SkydiveLatencyPolicy {
+    /**
+     * Returns `"none"` ONLY for fast Gemini 2.5 Flash / Flash-Lite OpenAI-compat models
+     * so thinking overhead drops to ~0ms on UI automation steps without breaking Pro or
+     * third-party OpenAI-compat endpoints.
+     */
+    fun fastReasoningEffort(baseUrl: String, model: String): String? {
+        val urlLow = baseUrl.trim().lowercase()
+        val modelLow = model.trim().lowercase()
+        if ("generativelanguage.googleapis.com" !in urlLow) return null
+        if ("2.5-flash" in modelLow || "flash-lite" in modelLow) return "none"
+        return null
+    }
+
+    /** Extract distinct HTTPS origins to pre-warm DNS/TCP/TLS before step 1. */
+    fun prewarmOrigins(baseUrls: Collection<String>, maxOrigins: Int = 3): List<String> =
+        baseUrls.mapNotNull { raw ->
+            val clean = raw.trim()
+            if (!clean.startsWith("https://", ignoreCase = true)) return@mapNotNull null
+            val schemeEnd = clean.indexOf("://") + 3
+            val hostEnd = clean.indexOf('/', schemeEnd).takeIf { it > schemeEnd } ?: clean.length
+            clean.substring(0, hostEnd)
+        }.distinct().take(maxOrigins)
+}
+
+
