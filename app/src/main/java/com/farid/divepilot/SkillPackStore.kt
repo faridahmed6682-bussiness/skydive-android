@@ -790,9 +790,10 @@ class SkillPackStore(context: Context) {
     }
 
     /**
-     * Hybrid RAG retrieval: uses fast local lexical scoring first, and when a Gemini key is present
-     * with more matching candidates than [maxRules], re-ranks the top 20 candidates via
-     * Gemini Embedding 2 / 1 (cached in memory, 0 calls on cache hit).
+     * Zero-blocking hybrid RAG retrieval:
+     * - Applies cached Gemini Embedding 2 / 1 scores synchronously (0 ms).
+     * - If vectors aren't cached yet, warms them asynchronously in the background for the next step
+     *   so the current step never stalls waiting on embedding HTTP calls.
      */
     fun promptBlockWithEmbeddings(
         pkg: String,
@@ -806,14 +807,14 @@ class SkillPackStore(context: Context) {
         if (geminiKey.isBlank() || prefiltered.size <= maxRules || !GeminiEmbeddingClient.isAvailable()) {
             return SkillRetriever.formatPromptBlock(prefiltered.take(maxRules))
         }
-        val semanticScores = try {
-            GeminiEmbeddingClient.computeSkillScores(geminiKey, goal, prefiltered)
-        } catch (_: Exception) {
-            emptyMap()
+        val cachedScores = GeminiEmbeddingClient.getCachedSkillScores(goal, prefiltered)
+        if (cachedScores.isEmpty()) {
+            GeminiEmbeddingClient.warmSkillScoresAsync(geminiKey, goal, prefiltered)
+            return SkillRetriever.formatPromptBlock(prefiltered.take(maxRules))
         }
-        val finalSelected = if (semanticScores.isNotEmpty()) {
-            SkillRetriever.selectForPrompt(prefiltered, pkg, goal, maxRules = maxRules, semanticScores = semanticScores)
-        } else prefiltered.take(maxRules)
+        val finalSelected = SkillRetriever.selectForPrompt(
+            prefiltered, pkg, goal, maxRules = maxRules, semanticScores = cachedScores
+        )
         return SkillRetriever.formatPromptBlock(finalSelected)
     }
 

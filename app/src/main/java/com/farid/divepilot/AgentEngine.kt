@@ -210,7 +210,7 @@ class AgentEngine(
                 allLanes, settings.plannerModel, settings.strictVisionRouting
             )
             var plan = HierarchicalPlanner.decompose(goal)
-            if (resumeHistory.isEmpty() && (plan.isMultiStep || hasFollowUpAction(goal)) && plannerLanes.isNotEmpty()) {
+            if (resumeHistory.isEmpty() && (plan.isMultiStep || (goal.length > 70 && hasFollowUpAction(goal))) && plannerLanes.isNotEmpty()) {
                 val planned = ModelClient.planTask(
                     plannerLanes, goal, PilotAccessibilityService.currentPackage,
                     isStopped = { stopRequested }
@@ -858,9 +858,9 @@ class AgentEngine(
                 if (!stealth()) overlay.hideMarker()
                 val isBrowserNow = TapStrategy.isBrowserPackage(beforePkg)
                 val settleBudgetMs = when {
-                    execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 2400L
-                    execAction.action == "type" -> 900L
-                    else -> 1400L
+                    execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 1600L
+                    execAction.action == "type" -> 600L
+                    else -> 950L
                 }
                 var tapFinalChanged = false
                 if (ok && execAction.action in setOf("tap", "long_press")) {
@@ -1277,7 +1277,7 @@ class AgentEngine(
         var lastSnap = beforeSnap
         var stablePolls = 0
         while (!stopRequested && System.currentTimeMillis() < deadline) {
-            Thread.sleep(55)
+            Thread.sleep(40)
             val now = a11y.screenSnapshot()
             if (now != beforeSnap) {
                 sawChange = true

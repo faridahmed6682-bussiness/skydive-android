@@ -188,6 +188,50 @@ object GeminiEmbeddingClient {
         return EmbeddingMath.parseEmbeddingValues(raw)
     }
 
+    private val warming = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Zero-latency lookup (0 ms, memory-only): scores candidates using only already-cached vectors.
+     * Never performs network I/O on the agent step hot path.
+     */
+    fun getCachedSkillScores(goal: String, candidates: List<SkillRule>): Map<String, Float> {
+        if (goal.isBlank() || candidates.isEmpty()) return emptyMap()
+        val goalKey = goal.trim().take(500).lowercase()
+        val capped = candidates.take(24)
+        val (queryVec, map) = synchronized(cacheLock) {
+            val q = vectorCache[goalKey] ?: return emptyMap()
+            val m = HashMap<String, FloatArray>()
+            for (r in capped) {
+                val textKey = "${r.pkgPrefix} ${r.intentTags.joinToString(" ")} ${r.rule}".trim().take(500).lowercase()
+                val v = vectorCache[textKey]
+                if (v != null && v.size == q.size) m[r.id] = v
+            }
+            q to m
+        }
+        return if (map.isEmpty()) emptyMap() else EmbeddingMath.scoreCandidates(queryVec, map)
+    }
+
+    /**
+     * Non-blocking background warmer: fetches & caches vectors for future steps without delaying the current step.
+     */
+    fun warmSkillScoresAsync(apiKey: String, goal: String, candidates: List<SkillRule>) {
+        if (apiKey.isBlank() || goal.isBlank() || candidates.isEmpty() || !isAvailable()) return
+        if (!warming.compareAndSet(false, true)) return
+        val goalCopy = goal
+        val capped = candidates.take(24)
+        Thread({
+            try {
+                computeSkillScores(apiKey, goalCopy, capped)
+            } catch (_: Exception) {
+            } finally {
+                warming.set(false)
+            }
+        }, "DivePilot-EmbedWarm").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     /**
      * Computes semantic boost scores (0..16) for candidate rules against the active user goal.
      * Uses batchEmbedContents so re-ranking 20 rules costs only 2 API calls (1 query + 1 batch),

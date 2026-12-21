@@ -139,10 +139,10 @@ object DecisionProtocol {
 object GeminiDecisionClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(2, TimeUnit.SECONDS)
-        .readTimeout(3, TimeUnit.SECONDS)
-        .writeTimeout(2, TimeUnit.SECONDS)
-        .callTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .writeTimeout(1500, TimeUnit.MILLISECONDS)
+        .callTimeout(3000, TimeUnit.MILLISECONDS)
         .build()
 
     private val backoffUntilMs = AtomicLong(0L)
@@ -178,6 +178,8 @@ object GeminiDecisionClient {
                     val prob = parseWithOrgJsonFallback(raw, questionKey) ?: continue
                     return Triple(prob, model, System.currentTimeMillis() - t0)
                 }
+            } catch (_: java.io.InterruptedIOException) {
+                return null // Slow/offline network: fail fast instead of stalling on a second model timeout
             } catch (_: Exception) {
                 continue
             }
