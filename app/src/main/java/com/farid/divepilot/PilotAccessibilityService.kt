@@ -380,16 +380,60 @@ class PilotAccessibilityService : AccessibilityService() {
         return metrics.widthPixels.coerceAtLeast(1) to metrics.heightPixels.coerceAtLeast(1)
     }
 
-    fun screenElements(limit: Int = 90): List<ScreenElement> {
+    fun screenElements(limit: Int = 180): List<ScreenElement> {
         val (w, h) = realScreenSize()
-        val out = ArrayList<ScreenElement>()
+        val raw = ArrayList<ScreenElement>()
         val seen = HashSet<String>()
-        for (root in candidateRoots(h)) collect(root, out, seen, limit, w, h)
-        return out
+        for (root in candidateRoots(h)) collect(root, raw, seen, 260, w, h)
+        if (raw.isEmpty()) return emptyList()
+        // Disambiguate identical actionable labels (e.g. multiple "Play"/"Open"/"Follow" buttons)
+        // by preserving parent/sibling context already collected during tree walk, then rank
+        // interactive/focused/editable elements first so bottom Send buttons never get starved.
+        val labelCounts = raw.filter { it.label.isNotBlank() && (it.kind == "button" || it.kind == "input") }
+            .groupingBy { it.label.trim().lowercase() }
+            .eachCount()
+        val enriched = raw.map { el ->
+            val needCtx = el.context.isNotBlank() && (
+                el.label.isBlank() || (labelCounts[el.label.trim().lowercase()] ?: 0) > 1
+            )
+            if (needCtx) el else el.copy(context = "")
+        }
+        val ranked = enriched.sortedWith(
+            compareBy<ScreenElement> {
+                when {
+                    it.state.contains("focused") -> 0
+                    it.kind == "input" -> 1
+                    it.kind == "button" -> 2
+                    it.state.contains("scrollable") -> 3
+                    else -> 4
+                }
+            }.thenBy { it.cy }.thenBy { it.cx }
+        ).take(limit)
+        // Re-sort kept elements visually top-to-bottom, left-to-right and assign clean sequential IDs.
+        return ranked
+            .sortedWith(compareBy<ScreenElement> { it.top / 35 }.thenBy { it.left })
+            .mapIndexed { idx, el -> el.copy(id = "e${idx + 1}") }
     }
 
-    fun screenText(limit: Int = 90): String =
+    fun screenText(limit: Int = 180): String =
         screenElements(limit).joinToString("\n") { it.toPromptLine() }
+
+    /** Fast semantic snapshot used to detect UI settle, typing, focus, scroll, and toggle changes. */
+    fun screenSnapshot(limit: Int = 120): String {
+        val elems = screenElements(limit)
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focusedSig = if (focused != null && !focused.isPassword && !isSensitiveField(focused)) {
+            "${focused.viewIdResourceName.orEmpty().substringAfterLast('/')}:${focused.text?.toString().orEmpty().take(120)}"
+        } else ""
+        return buildString {
+            append(currentPackage).append('|').append(focusedSig).append('\n')
+            for (el in elems) {
+                append(el.kind).append('@').append(el.cx / 15).append(',').append(el.cy / 15)
+                    .append(':').append(el.label.take(40))
+                    .append(':').append(el.state).append('\n')
+            }
+        }
+    }
 
     private fun shortResId(raw: String?): String {
         val id = raw?.substringAfterLast('/')?.trim() ?: return ""
@@ -402,7 +446,8 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     private fun nodeState(node: AccessibilityNodeInfo): String {
-        val flags = ArrayList<String>(4)
+        val flags = ArrayList<String>(5)
+        if (node.isFocused || node.isAccessibilityFocused) flags.add("focused")
         if (node.isCheckable && node.isChecked) flags.add("checked")
         if (node.isSelected) flags.add("selected")
         if (!node.isEnabled) flags.add("disabled")
@@ -429,9 +474,10 @@ class PilotAccessibilityService : AccessibilityService() {
 
     private fun collect(
         node: AccessibilityNodeInfo, out: MutableList<ScreenElement>, seen: MutableSet<String>,
-        limit: Int, screenW: Int, screenH: Int
+        limit: Int, screenW: Int, screenH: Int, inheritedContext: String = ""
     ) {
         if (out.size >= limit) return
+        var nextContext = inheritedContext
         if (!node.isPassword) {
             val directLabel = listOfNotNull(
                 node.text?.toString()?.trim(),
@@ -454,6 +500,16 @@ class PilotAccessibilityService : AccessibilityService() {
                 bounds.width() > 0 && bounds.height() > 0 &&
                 bounds.right > 0 && bounds.bottom > 0 &&
                 bounds.left < screenW && bounds.top < screenH
+            val isRowLike = !hugeContainer && bounds.height() in (screenH / 25)..(screenH / 3) &&
+                bounds.width() >= screenW / 2 && node.childCount >= 2
+            if (visible && isRowLike && nextContext.isBlank()) {
+                val ctx = firstDescendantLabel(node, depth = 1).trim().take(36)
+                if (ctx.length >= 2) nextContext = ctx
+            } else if (visible && !clickable && !node.isEditable && directLabel.length in 2..36 &&
+                bounds.width() < screenW * 0.85 && nextContext.isBlank()
+            ) {
+                nextContext = directLabel
+            }
             if (visible && (label.isNotEmpty() || clickable || node.isEditable)) {
                 val left = (bounds.left * 1000 / screenW).coerceIn(0, 1000)
                 val top = (bounds.top * 1000 / screenH).coerceIn(0, 1000)
@@ -466,15 +522,19 @@ class PilotAccessibilityService : AccessibilityService() {
                     clickable -> "button"
                     else -> "text"
                 }
+                val ctx = if ((clickable || node.isEditable) &&
+                    nextContext.isNotBlank() &&
+                    !nextContext.equals(label, ignoreCase = true)
+                ) nextContext.take(36) else ""
                 val sig = "$kind|$cx|$cy|$label|$resId"
                 if (seen.add(sig)) {
                     val id = "e${out.size + 1}"
-                    out.add(ScreenElement(id, kind, label, cx, cy, left, top, right, bottom, resId, state))
+                    out.add(ScreenElement(id, kind, label, cx, cy, left, top, right, bottom, resId, state, ctx))
                 }
             }
         }
         for (i in 0 until node.childCount) {
-            node.getChild(i)?.let { collect(it, out, seen, limit, screenW, screenH) }
+            node.getChild(i)?.let { collect(it, out, seen, limit, screenW, screenH, nextContext) }
             if (out.size >= limit) return
         }
     }

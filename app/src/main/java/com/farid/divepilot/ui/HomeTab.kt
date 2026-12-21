@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Savings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
@@ -432,9 +433,18 @@ fun HomeTab(
                     testTag = "show_cursor_bar_switch"
                 )
                 ToggleRow(
+                    icon = Icons.Rounded.VisibilityOff,
+                    title = "অদৃশ্য ব্যাকগ্রাউন্ড মোড (Stealth)",
+                    subtitle = "চালু থাকলে স্ক্রিনে কার্সর, পিল বা মার্কার দেখাবে না — নোটিফিকেশনে ধাপ ও STOP থাকবে",
+                    checked = state.stealthExecution,
+                    onCheckedChange = actions.onStealthExecutionChange,
+                    testTag = "stealth_execution_switch"
+                )
+                ToggleRow(
                     icon = Icons.Rounded.GridView,
                     title = "Portal UI Overlay (Debug)",
-                    subtitle = "বন্ধ রাখলে e# বক্স ও হলুদ লেখা দেখাবে না — শুধু পরিষ্কার মাউস কার্সর দেখাবে",
+                    subtitle = if (state.stealthExecution) "Stealth চালু থাকায় স্ক্রিন ওভারলে লুকানো আছে"
+                    else "বন্ধ রাখলে e# বক্স ও হলুদ লেখা দেখাবে না",
                     checked = state.debugOverlay,
                     onCheckedChange = actions.onDebugOverlayChange,
                     testTag = "debug_overlay_switch"

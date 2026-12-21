@@ -28,10 +28,30 @@ object ActionReflector {
             if (key.length >= 2) key else null
         }.toSet()
 
+    private fun stateTokens(elements: List<ScreenElement>): Set<String> =
+        elements.mapNotNull { el ->
+            val s = el.state.trim().lowercase()
+            if (s.isNotEmpty()) {
+                val idKey = el.resId.ifBlank { el.label }.trim().lowercase().take(30)
+                "$idKey=$s"
+            } else null
+        }.toSet()
+
+    private fun layoutPositions(elements: List<ScreenElement>): Map<String, Pair<Int, Int>> {
+        val map = HashMap<String, Pair<Int, Int>>()
+        for (el in elements) {
+            val k = el.label.trim().lowercase()
+            if (k.length >= 3 && k !in map) {
+                map[k] = (el.cx / 35) to (el.cy / 35)
+            }
+        }
+        return map
+    }
+
     /**
      * Compare screen state before & after an action with zero extra LLM calls.
-     * Feeds a crisp self-reflection signal back into history so the model knows
-     * whether the previous tap actually progressed the task.
+     * Detects package switches, label deltas, focus/checked/selected toggles,
+     * typed input updates, and scroll position shifts.
      */
     fun reflect(
         action: AgentAction,
@@ -58,6 +78,14 @@ object ActionReflector {
         val total = maxOf(beforeSet.size, afterSet.size, 1)
         val changeRatio = (added + removed).toDouble() / total.toDouble()
 
+        val stateChanged = stateTokens(beforeElems) != stateTokens(afterElems)
+        val beforePos = layoutPositions(beforeElems)
+        val afterPos = layoutPositions(afterElems)
+        val shiftedCount = beforePos.count { (k, pos) ->
+            val next = afterPos[k]
+            next != null && (kotlin.math.abs(next.first - pos.first) + kotlin.math.abs(next.second - pos.second) >= 2)
+        }
+
         if (pkgChanged) {
             val shortPkg = afterPkg.substringAfterLast('.')
             return ScreenReflection(
@@ -68,10 +96,20 @@ object ActionReflector {
                 packageChanged = true
             )
         }
-        if (added + removed == 0) {
+        if (added + removed == 0 && !stateChanged && shiftedCount < 2) {
             return ScreenReflection(
                 verdict = ReflectionVerdict.NO_CHANGE,
                 note = "[Reflection] NO_CHANGE after ${action.action} (${action.targetId.ifBlank { "${action.x},${action.y}" }}). Do NOT repeat the exact same tap; try another control, scroll, or back.",
+                addedCount = 0,
+                removedCount = 0,
+                packageChanged = false
+            )
+        }
+        if (added + removed == 0 && (stateChanged || shiftedCount >= 2)) {
+            val detail = if (shiftedCount >= 2) "scrolled/shifted ($shiftedCount items)" else "state/focus/toggle updated"
+            return ScreenReflection(
+                verdict = ReflectionVerdict.SMALL_CHANGE,
+                note = "[Reflection] SMALL_CHANGE ($detail). Continue toward the next sub-goal.",
                 addedCount = 0,
                 removedCount = 0,
                 packageChanged = false
@@ -88,7 +126,7 @@ object ActionReflector {
         } else {
             ScreenReflection(
                 verdict = ReflectionVerdict.SMALL_CHANGE,
-                note = "[Reflection] SMALL_CHANGE (+$added/-$removed labels, possibly popup/keyboard/toggle).",
+                note = "[Reflection] SMALL_CHANGE (+$added/-$removed labels, possibly popup/keyboard/toggle/typed text).",
                 addedCount = added,
                 removedCount = removed,
                 packageChanged = false
@@ -271,9 +309,77 @@ enum class LoopVerdict {
 }
 
 /**
- * Distinguishes real stuck loops (same action repeated with NO screen change)
- * from legitimate repetitive tasks (e.g. tapping Next, checking off list items,
- * or acting on a scrolling feed where the next item moves into the same slot).
+ * Tracks failed (screenSig, action) pairs for the current task so the agent
+ * never wastes turns repeatedly tapping a dead button or blocked region on the same screen.
+ */
+class FailedActionBlacklist(private val maxPerScreen: Int = 12) {
+    private val map = LinkedHashMap<String, LinkedHashSet<String>>()
+    private val readable = LinkedHashMap<String, LinkedHashMap<String, String>>()
+
+    private fun actionKey(action: AgentAction): String = when {
+        action.action in setOf("tap", "long_press") -> {
+            val bx = if (action.x in 0..1000) action.x / 40 else -1
+            val by = if (action.y in 0..1000) action.y / 40 else -1
+            "${action.action}:@${bx},${by}"
+        }
+        action.action == "type" -> "type:${action.text.trim().lowercase().take(24)}"
+        else -> action.action
+    }
+
+    private fun targetKey(action: AgentAction): String =
+        if (action.targetId.isNotBlank() && action.action in setOf("tap", "long_press")) {
+            "${action.action}:id=${action.targetId.trim().lowercase()}"
+        } else actionKey(action)
+
+    fun recordFailure(screenSig: String, action: AgentAction, label: String = "") {
+        val sig = screenSig.ifBlank { "_global_" }
+        val keys = map.getOrPut(sig) { LinkedHashSet() }
+        val labels = readable.getOrPut(sig) { LinkedHashMap() }
+        val k1 = actionKey(action)
+        val k2 = targetKey(action)
+        keys.add(k1)
+        keys.add(k2)
+        val desc = buildString {
+            append(action.action)
+            if (action.targetId.isNotBlank()) append(" ").append(action.targetId)
+            if (action.x in 0..1000 && action.y in 0..1000) append(" (").append(action.x).append(',').append(action.y).append(')')
+            if (label.isNotBlank()) append(" \"").append(label.take(24)).append('"')
+        }
+        labels[k1] = desc
+        while (labels.size > maxPerScreen) {
+            val oldest = labels.entries.first().key
+            labels.remove(oldest)
+        }
+        while (keys.size > maxPerScreen * 2) {
+            val oldest = keys.first()
+            keys.remove(oldest)
+        }
+    }
+
+    fun isBlacklisted(screenSig: String, action: AgentAction): Boolean {
+        val sig = screenSig.ifBlank { "_global_" }
+        val keys = map[sig] ?: return false
+        return actionKey(action) in keys || targetKey(action) in keys
+    }
+
+    fun promptBlock(screenSig: String): String {
+        val sig = screenSig.ifBlank { "_global_" }
+        val labels = readable[sig]?.values ?: return ""
+        if (labels.isEmpty()) return ""
+        return "FAILED on this screen — DO NOT REPEAT:\n" +
+            labels.joinToString("\n") { "- $it" } + "\n"
+    }
+
+    fun clear() {
+        map.clear()
+        readable.clear()
+    }
+}
+
+/**
+ * Distinguishes real stuck loops (same action repeated with NO screen change,
+ * OR A->B->A->B oscillation including tap<->scroll bouncing) from legitimate
+ * repetitive tasks (e.g. checking off list items where the screen genuinely progresses).
  */
 class ActionLoopGuard(
     private val warnAfterStuck: Int = 2,
@@ -284,24 +390,64 @@ class ActionLoopGuard(
     private var lastScreenSig = ""
     private var stuckCount = 0
     private var blindSameScreenStreak = 0
+    private var noProgressOnScreenStreak = 0
+    private val recentTrace = ArrayDeque<String>()
 
-    val isStuck: Boolean get() = stuckCount >= warnAfterStuck
+    val isStuck: Boolean get() = stuckCount >= warnAfterStuck || oscillationDetected
+    var oscillationDetected: Boolean = false
+        private set
 
     fun evaluate(
         action: AgentAction,
         screenSig: String,
         lastStepNoChange: Boolean
     ): LoopVerdict {
-        if (action.action in setOf("wait", "scroll_down", "scroll_up")) {
-            stuckCount = 0
-            blindSameScreenStreak = 0
-            lastSignature = "${action.action}:${action.x},${action.y}:${action.text}"
-            lastScreenSig = screenSig
-            return LoopVerdict.OK
-        }
-        val sig = "${action.action}:${action.x},${action.y}:${action.text}"
+        val bx = if (action.x in 0..1000) action.x / 35 else action.x
+        val by = if (action.y in 0..1000) action.y / 35 else action.y
+        val sig = "${action.action}:${action.targetId.ifBlank { "$bx,$by" }}:${action.text.take(20)}"
+        val traceKey = "${screenSig.take(40)}|$sig"
         val sameAction = sig == lastSignature
         val sameScreen = screenSig.isNotBlank() && screenSig == lastScreenSig
+
+        // Track A->B->A->B oscillation (catches tap<->scroll<->tap<->scroll loops!).
+        recentTrace.addLast(traceKey)
+        while (recentTrace.size > 8) recentTrace.removeFirst()
+        oscillationDetected = recentTrace.size >= 4 && run {
+            val n = recentTrace.size
+            val d = recentTrace[n - 1]
+            val c = recentTrace[n - 2]
+            val b = recentTrace[n - 3]
+            val a = recentTrace[n - 4]
+            a == c && b == d && a != b
+        }
+
+        // Scroll/wait NEVER silently wipe stuckCount anymore when the screen isn't progressing.
+        if (action.action == "wait") {
+            if (lastStepNoChange) noProgressOnScreenStreak++
+            lastSignature = sig
+            lastScreenSig = screenSig
+            return if (oscillationDetected || noProgressOnScreenStreak >= stopAfterStuck + 1) {
+                LoopVerdict.STOP_STUCK
+            } else LoopVerdict.OK
+        }
+
+        if (sameScreen && lastStepNoChange) {
+            noProgressOnScreenStreak++
+        } else if (!lastStepNoChange) {
+            noProgressOnScreenStreak = 0
+        }
+
+        if (action.action in setOf("scroll_down", "scroll_up")) {
+            if (sameScreen && lastStepNoChange) stuckCount++
+            lastSignature = sig
+            lastScreenSig = screenSig
+            return when {
+                oscillationDetected -> LoopVerdict.STOP_STUCK
+                stuckCount >= stopAfterStuck -> LoopVerdict.STOP_STUCK
+                stuckCount == warnAfterStuck -> LoopVerdict.WARN_SWITCH_STRATEGY
+                else -> LoopVerdict.OK
+            }
+        }
 
         if (sameAction && lastStepNoChange) {
             stuckCount++
@@ -319,7 +465,9 @@ class ActionLoopGuard(
         lastScreenSig = screenSig
 
         return when {
+            oscillationDetected -> LoopVerdict.STOP_STUCK
             stuckCount >= stopAfterStuck -> LoopVerdict.STOP_STUCK
+            noProgressOnScreenStreak >= stopAfterStuck + 1 -> LoopVerdict.STOP_STUCK
             blindSameScreenStreak >= blindSameScreenCap -> LoopVerdict.STOP_STUCK
             stuckCount == warnAfterStuck -> LoopVerdict.WARN_SWITCH_STRATEGY
             else -> LoopVerdict.OK
@@ -330,6 +478,7 @@ class ActionLoopGuard(
         if (!noChange) {
             stuckCount = 0
             blindSameScreenStreak = 0
+            noProgressOnScreenStreak = 0
         }
     }
 
@@ -338,6 +487,51 @@ class ActionLoopGuard(
         lastScreenSig = ""
         stuckCount = 0
         blindSameScreenStreak = 0
+        noProgressOnScreenStreak = 0
+        oscillationDetected = false
+        recentTrace.clear()
+    }
+}
+
+data class VerifierResult(
+    val verified: Boolean,
+    val reason: String = "",
+    val nextHint: String = ""
+)
+
+object PlannerResponseParser {
+    fun parseSubgoals(raw: String): List<String> {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        val body = if (start >= 0 && end > start) raw.substring(start, end + 1) else raw
+        val arrStart = body.indexOf('[')
+        val arrEnd = body.lastIndexOf(']')
+        if (arrStart < 0 || arrEnd <= arrStart) return emptyList()
+        val arrText = body.substring(arrStart + 1, arrEnd)
+        val out = ArrayList<String>()
+        val re = Regex(""""((?:\\.|[^"\\])*)"""")
+        for (m in re.findAll(arrText)) {
+            val item = m.groupValues[1]
+                .replace("\\\"", "\"")
+                .replace("\\n", " ")
+                .trim()
+            if (item.length in 2..100) out.add(item)
+            if (out.size >= 7) break
+        }
+        return out
+    }
+
+    fun parseVerifier(raw: String): VerifierResult? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val json = raw.substring(start, end + 1)
+        val verified = ActionParser.boolField(json, "verified") ?: return null
+        val reason = ActionParser.stringField(json, "reason").orEmpty().trim()
+        val hint = ActionParser.stringField(json, "next_hint")
+            ?: ActionParser.stringField(json, "hint")
+            ?: ""
+        return VerifierResult(verified, reason, hint.trim())
     }
 }
 
@@ -454,10 +648,28 @@ object LiveRegrounder {
 }
 
 /**
- * Decides when the accessibility tree alone is rich enough vs when MediaProjection
- * is genuinely required (sparse/unlabeled UI, explicit need_screenshot, or 2+ stalled turns).
+ * Smart hybrid perception policy:
+ * - Fast Accessibility Tree only for clear native forms/settings/simple navigation
+ * - High-resolution Screenshot + Set-of-Marks on first step, content/visual apps
+ *   (browsers, chat, social, media, maps, shopping), sparse UI, NO_CHANGE, stuck,
+ *   or final done verification.
  */
 object TreePolicy {
+    private val contentAppPrefixes = listOf(
+        "com.android.chrome", "com.chrome.", "com.sec.android.app.sbrowser",
+        "org.mozilla.", "com.brave.browser", "com.microsoft.emmx", "com.opera.",
+        "com.google.android.youtube", "com.whatsapp", "com.facebook.",
+        "com.instagram.", "org.telegram.", "com.zhiliaoapp.musically",
+        "com.ss.android.ugc.trill", "com.twitter.", "com.google.android.apps.maps",
+        "com.spotify.", "com.netflix.", "com.google.android.apps.photos",
+        "com.daraz.", "com.bKash.", "com.konasl.nagad"
+    )
+
+    fun isContentDependentPackage(pkg: String): Boolean {
+        val low = pkg.trim().lowercase()
+        return low.isNotEmpty() && contentAppPrefixes.any { low.startsWith(it.lowercase()) }
+    }
+
     fun isRichTree(elements: List<ScreenElement>): Boolean {
         if (elements.size < 2) return false
         val labeledOrId = elements.count { it.label.isNotBlank() || it.resId.isNotBlank() }
@@ -472,10 +684,13 @@ object TreePolicy {
         richTree: Boolean,
         explicitRequested: Boolean,
         consecutiveNoChange: Int,
-        isStuck: Boolean
+        isStuck: Boolean,
+        firstStep: Boolean = false,
+        contentApp: Boolean = false,
+        verifyingDone: Boolean = false
     ): Boolean {
         if (!richTree) return true
-        if (explicitRequested) return true
+        if (explicitRequested || firstStep || contentApp || verifyingDone) return true
         return consecutiveNoChange >= 2 || isStuck
     }
 }

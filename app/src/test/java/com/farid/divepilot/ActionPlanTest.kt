@@ -2,6 +2,7 @@ package com.farid.divepilot
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -1027,6 +1028,137 @@ class GeminiKeyResolverTest {
         assertTrue(highBarY < 2150)
         assertTrue(highBarY >= margin)
         assertTrue(highBarY + stripH <= screenH - margin)
+    }
+
+    @Test fun failedActionBlacklistBlocksByIdAndQuantizedCoordsAndClears() {
+        val bl = FailedActionBlacklist()
+        val tap = AgentAction("tap", x = 510, y = 415, targetId = "e7")
+        val sameBucketTap = AgentAction("tap", x = 515, y = 410)
+        val sameIdMoved = AgentAction("tap", x = 120, y = 800, targetId = "e7")
+        val otherTap = AgentAction("tap", x = 800, y = 800, targetId = "e9")
+
+        assertFalse(bl.isBlacklisted("pkg:sig1", tap))
+        bl.recordFailure("pkg:sig1", tap, label = "Submit")
+
+        assertTrue(bl.isBlacklisted("pkg:sig1", sameBucketTap))
+        assertTrue(bl.isBlacklisted("pkg:sig1", sameIdMoved))
+        assertFalse(bl.isBlacklisted("pkg:sig1", otherTap))
+        assertFalse(bl.isBlacklisted("pkg:sig2", tap))
+
+        val prompt = bl.promptBlock("pkg:sig1")
+        assertTrue(prompt.contains("DO NOT REPEAT"))
+        assertTrue(prompt.contains("Submit"))
+
+        bl.clear()
+        assertFalse(bl.isBlacklisted("pkg:sig1", tap))
+        assertEquals("", bl.promptBlock("pkg:sig1"))
+    }
+
+    @Test fun loopGuardDetectsOscillationAndDoesNotResetOnScroll() {
+        val guard = ActionLoopGuard(warnAfterStuck = 2, stopAfterStuck = 4)
+        val tapA = AgentAction("tap", x = 500, y = 300, targetId = "e3")
+        val scrollB = AgentAction("scroll_down")
+
+        assertEquals(LoopVerdict.OK, guard.evaluate(tapA, "s1", lastStepNoChange = false))
+        assertEquals(LoopVerdict.OK, guard.evaluate(scrollB, "s1", lastStepNoChange = true))
+        assertEquals(LoopVerdict.OK, guard.evaluate(tapA, "s1", lastStepNoChange = true))
+        val fourth = guard.evaluate(scrollB, "s1", lastStepNoChange = true)
+        assertEquals(LoopVerdict.STOP_STUCK, fourth)
+        assertTrue(guard.oscillationDetected)
+
+        guard.reset()
+        assertFalse(guard.oscillationDetected)
+        assertEquals(LoopVerdict.OK, guard.evaluate(scrollB, "same", lastStepNoChange = true))
+        assertEquals(LoopVerdict.OK, guard.evaluate(scrollB, "same", lastStepNoChange = true))
+        assertEquals(LoopVerdict.WARN_SWITCH_STRATEGY, guard.evaluate(scrollB, "same", lastStepNoChange = true))
+        assertEquals(LoopVerdict.OK, guard.evaluate(scrollB, "same", lastStepNoChange = true))
+        assertEquals(LoopVerdict.STOP_STUCK, guard.evaluate(scrollB, "same", lastStepNoChange = true))
+    }
+
+    @Test fun actionReflectorDetectsStateAndScrollShifts() {
+        val beforeToggle = listOf(
+            ScreenElement("e1", "button", "Wi-Fi", 500, 300, 50, 260, 950, 340, state = "unchecked"),
+            ScreenElement("e2", "text", "Settings", 500, 100, 50, 60, 950, 140)
+        )
+        val afterToggle = listOf(
+            ScreenElement("e1", "button", "Wi-Fi", 500, 300, 50, 260, 950, 340, state = "checked"),
+            ScreenElement("e2", "text", "Settings", 500, 100, 50, 60, 950, 140)
+        )
+        val toggleRes = ActionReflector.reflect(
+            AgentAction("tap", targetId = "e1"), "com.android.settings", "com.android.settings",
+            beforeToggle, afterToggle, executedOk = true
+        )
+        assertEquals(ReflectionVerdict.SMALL_CHANGE, toggleRes.verdict)
+
+        val beforeScroll = listOf(
+            ScreenElement("e1", "text", "Alpha item", 500, 200, 50, 180, 950, 220),
+            ScreenElement("e2", "text", "Beta item", 500, 350, 50, 330, 950, 370)
+        )
+        val afterScroll = listOf(
+            ScreenElement("e1", "text", "Alpha item", 500, 500, 50, 480, 950, 520),
+            ScreenElement("e2", "text", "Beta item", 500, 650, 50, 630, 950, 670)
+        )
+        val scrollRes = ActionReflector.reflect(
+            AgentAction("scroll_down"), "com.example.list", "com.example.list",
+            beforeScroll, afterScroll, executedOk = true
+        )
+        assertEquals(ReflectionVerdict.SMALL_CHANGE, scrollRes.verdict)
+    }
+
+    @Test fun plannerResponseParserParsesSubgoalsAndVerifierResult() {
+        val subgoals = PlannerResponseParser.parseSubgoals(
+            """{"subgoals":["Open Chrome","Search weather in Dhaka","Read today forecast"]}"""
+        )
+        assertEquals(3, subgoals.size)
+        assertEquals("Open Chrome", subgoals[0])
+        assertEquals("Read today forecast", subgoals[2])
+
+        val rejected = PlannerResponseParser.parseVerifier(
+            """{"verified":false,"reason":"Search results not loaded yet","next_hint":"Tap the search submit key"}"""
+        )
+        assertNotNull(rejected)
+        assertFalse(rejected!!.verified)
+        assertEquals("Search results not loaded yet", rejected.reason)
+        assertEquals("Tap the search submit key", rejected.nextHint)
+
+        val accepted = PlannerResponseParser.parseVerifier("""{"verified":true,"reason":"Message sent"}""")
+        assertNotNull(accepted)
+        assertTrue(accepted!!.verified)
+    }
+
+    @Test fun tierLaneSelectorSeparatesPlannerAndWorkerAndGuardsVision() {
+        val textOnly = ModelLane("FreeAI", "https://www.freeai.com/api/v1", "nemotron-3.5-lightning-free", "k1", vision = false, priority = 20)
+        val fastVision = ModelLane("Gemini Lite", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite", "k2", vision = true, priority = 5)
+        val strongVision = ModelLane("Gemini 4", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-hydrogen", "k3", vision = true, priority = 5)
+        val all = listOf(textOnly, fastVision, strongVision)
+
+        val plannerOrder = TierLaneSelector.selectPlannerLanes(all, strictVision = true)
+        assertEquals("gemini-4-hydrogen", plannerOrder.first().model)
+        assertTrue(plannerOrder.none { !it.vision })
+
+        val workerOrder = TierLaneSelector.selectWorkerLanes(all, requireVision = true, strictVision = true)
+        assertEquals("gemini-3.5-flash-lite", workerOrder.first().model)
+        assertTrue(workerOrder.none { !it.vision })
+
+        val pinnedPlanner = TierLaneSelector.selectPlannerLanes(all, preferredModel = "gemini-3.5-flash-lite", strictVision = true)
+        assertEquals("gemini-3.5-flash-lite", pinnedPlanner.first().model)
+    }
+
+    @Test fun hybridTreePolicyAndObserveThoughtParsing() {
+        assertTrue(TreePolicy.isContentDependentPackage("com.android.chrome"))
+        assertTrue(TreePolicy.isContentDependentPackage("com.whatsapp"))
+        assertFalse(TreePolicy.isContentDependentPackage("com.android.settings"))
+
+        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false, firstStep = true))
+        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false, contentApp = true))
+        assertTrue(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false, verifyingDone = true))
+        assertFalse(TreePolicy.shouldCaptureScreenshot(richTree = true, explicitRequested = false, consecutiveNoChange = 0, isStuck = false))
+
+        val parsed = ActionParser.parse("""{"observe":"Chrome URL bar is visible","thought":"Focus bar first","action":"tap","id":"e4"}""")
+        assertNotNull(parsed)
+        assertEquals("Chrome URL bar is visible", parsed!!.observe)
+        assertEquals("Focus bar first", parsed.thought)
+        assertEquals("e4", parsed.targetId)
     }
 }
 

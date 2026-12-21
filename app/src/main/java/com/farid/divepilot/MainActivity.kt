@@ -325,6 +325,35 @@ class MainActivity : ComponentActivity() {
             updateState { it.copy(tokenSaverEnabled = checked) }
             toast(if (checked) "Token Saver চালু (~৫০–৭৫% সাশ্রয়)" else "Token Saver বন্ধ (ফুল prompt)")
         },
+        onStealthExecutionChange = { checked ->
+            settings.stealthExecution = checked
+            updateState { it.copy(stealthExecution = checked) }
+            if (checked) {
+                overlay.hideStatus()
+                overlay.hidePointer()
+                overlay.hideMarker()
+                overlay.hideDebugElements()
+            }
+            toast(
+                if (checked) "অদৃশ্য ব্যাকগ্রাউন্ড মোড চালু — নোটিফিকেশনে ধাপ দেখাবে"
+                else "অদৃশ্য মোড বন্ধ — স্ক্রিনে ভিজ্যুয়াল স্ট্যাটাস দেখাবে"
+            )
+        },
+        onStrictVisionRoutingChange = { checked ->
+            settings.strictVisionRouting = checked
+            updateState { it.copy(strictVisionRouting = checked) }
+            toast(if (checked) "Strict Vision গার্ড চালু" else "Strict Vision গার্ড বন্ধ")
+        },
+        onPlannerModelChange = { picked ->
+            settings.plannerModel = picked.trim()
+            updateState { it.copy(plannerModel = settings.plannerModel) }
+            toast(if (picked.isBlank()) "Planner মডেল: Auto (সেরা ভিশন)" else "Planner মডেল: ${picked.trim()}")
+        },
+        onWorkerModelChange = { picked ->
+            settings.workerModel = picked.trim()
+            updateState { it.copy(workerModel = settings.workerModel) }
+            toast(if (picked.isBlank()) "Worker মডেল: Auto (দ্রুত ভিশন)" else "Worker মডেল: ${picked.trim()}")
+        },
         onResetTokenStats = {
             TokenTracker.resetAll()
             refreshAllState()
@@ -587,6 +616,11 @@ class MainActivity : ComponentActivity() {
                 ocrFallbackEnabled = settings.ocrFallbackEnabled,
                 macrosEnabled = settings.macrosEnabled,
                 tokenSaverEnabled = settings.tokenSaverEnabled,
+                stealthExecution = settings.stealthExecution,
+                strictVisionRouting = settings.strictVisionRouting,
+                plannerModel = settings.plannerModel,
+                workerModel = settings.workerModel,
+                availableVisionModels = settings.availableVisionModels(),
                 tokenStats = TokenTracker.snapshot(),
                 groundingEnabled = settings.groundingEnabled,
                 groundingBaseUrl = settings.groundingBaseUrl,

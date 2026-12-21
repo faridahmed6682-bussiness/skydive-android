@@ -78,6 +78,8 @@ fun ModelsTab(
     modifier: Modifier = Modifier
 ) {
     var presetExpanded by remember { mutableStateOf(false) }
+    var plannerExpanded by remember { mutableStateOf(false) }
+    var workerExpanded by remember { mutableStateOf(false) }
     var keysExpanded by remember { mutableStateOf(false) }
     var omniExpanded by remember { mutableStateOf(false) }
     var groundingExpanded by remember { mutableStateOf(false) }
@@ -232,6 +234,155 @@ fun ModelsTab(
                                 .testTag("live_model_chip_$m")
                         )
                     }
+                }
+            }
+        }
+
+        // Dual-Model Planner & Worker Routing card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, CockpitBorder),
+            shape = RoundedCornerShape(20.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.Visibility,
+                            contentDescription = null,
+                            tint = PilotCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Planner ও Worker মডেল রাউটিং", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Text(
+                        if (state.strictVisionRouting) "Vision Only" else "Flexible",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.strictVisionRouting) PilotEmerald else PilotAmber
+                    )
+                }
+                Text(
+                    "প্ল্যানিং, লুপ থেকে বের হওয়া ও কাজ শেষ যাচাইয়ের জন্য শক্তিশালী ভিশন মডেল, আর সাধারণ দ্রুত ধাপের জন্য ফাস্ট ভিশন মডেল আলাদাভাবে বেছে নিন।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+
+                // Planner model dropdown
+                Text("Planner মডেল (প্ল্যান ও ভেরিফিকেশন)", style = MaterialTheme.typography.labelMedium, color = PilotMuted)
+                ExposedDropdownMenuBox(
+                    expanded = plannerExpanded,
+                    onExpandedChange = { plannerExpanded = !plannerExpanded }
+                ) {
+                    OutlinedTextField(
+                        value = state.plannerModel.ifBlank { "Auto — সেরা শক্তিশালী ভিশন" },
+                        onValueChange = {},
+                        readOnly = true,
+                        singleLine = true,
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = plannerExpanded) },
+                        colors = fieldColors,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                            .fillMaxWidth()
+                            .testTag("planner_model_dropdown")
+                    )
+                    ExposedDropdownMenu(
+                        expanded = plannerExpanded,
+                        onDismissRequest = { plannerExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Auto — সেরা শক্তিশালী ভিশন") },
+                            onClick = {
+                                plannerExpanded = false
+                                actions.onPlannerModelChange("")
+                            }
+                        )
+                        state.availableVisionModels.forEach { m ->
+                            DropdownMenuItem(
+                                text = { Text(m, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                onClick = {
+                                    plannerExpanded = false
+                                    actions.onPlannerModelChange(m)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Worker model dropdown
+                Text("Worker মডেল (দ্রুত প্রতিদিনের ধাপ)", style = MaterialTheme.typography.labelMedium, color = PilotMuted)
+                ExposedDropdownMenuBox(
+                    expanded = workerExpanded,
+                    onExpandedChange = { workerExpanded = !workerExpanded }
+                ) {
+                    OutlinedTextField(
+                        value = state.workerModel.ifBlank { "Auto — দ্রুত ভিশন মডেল" },
+                        onValueChange = {},
+                        readOnly = true,
+                        singleLine = true,
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = workerExpanded) },
+                        colors = fieldColors,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                            .fillMaxWidth()
+                            .testTag("worker_model_dropdown")
+                    )
+                    ExposedDropdownMenu(
+                        expanded = workerExpanded,
+                        onDismissRequest = { workerExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Auto — দ্রুত ভিশন মডেল") },
+                            onClick = {
+                                workerExpanded = false
+                                actions.onWorkerModelChange("")
+                            }
+                        )
+                        state.availableVisionModels.forEach { m ->
+                            DropdownMenuItem(
+                                text = { Text(m, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                onClick = {
+                                    workerExpanded = false
+                                    actions.onWorkerModelChange(m)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Strict Vision toggle
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { actions.onStrictVisionRoutingChange(!state.strictVisionRouting) }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Strict Vision গার্ড", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "স্ক্রিনশট থাকলে text-only মডেলে ছবি নষ্ট করে পাঠাবে না",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = state.strictVisionRouting,
+                        onCheckedChange = actions.onStrictVisionRoutingChange,
+                        modifier = Modifier.testTag("strict_vision_switch")
+                    )
                 }
             }
         }

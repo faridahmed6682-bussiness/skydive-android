@@ -111,7 +111,7 @@ data class CompressedElements(
  * - Emits compact single-line format: `e1 b 900,80 Search`
  */
 object ElementCompressor {
-    private val keyStates = setOf("selected", "checked", "disabled", "password", "focused")
+    private val keyStates = setOf("selected", "checked", "disabled", "password", "focused", "scrollable")
 
     private fun shortKind(el: ScreenElement): String = when {
         el.id.startsWith("v") -> "v"
@@ -122,6 +122,7 @@ object ElementCompressor {
     }
 
     private fun priority(el: ScreenElement): Int = when {
+        el.state.contains("focused") -> -1
         el.kind == "input" -> 0
         el.kind == "button" -> 1
         el.id.startsWith("v") -> 2
@@ -131,8 +132,8 @@ object ElementCompressor {
 
     fun compress(
         elements: List<ScreenElement>,
-        maxElements: Int = 55,
-        maxChars: Int = 3200
+        maxElements: Int = 75,
+        maxChars: Int = 4600
     ): CompressedElements {
         if (elements.isEmpty()) return CompressedElements("", 0, 0, 0, 0L)
         val rawChars = elements.sumOf { it.toPromptLine().length + 1 }
@@ -158,12 +159,18 @@ object ElementCompressor {
         val sb = StringBuilder()
         var kept = 0
         for (el in ordered) {
-            val label = el.label.trim().replace(Regex("\\s+"), " ").take(48)
+            val label = el.label.trim().replace(Regex("\\s+"), " ").take(56)
+            val isActionable = el.kind == "button" || el.kind == "input"
             val line = buildString {
                 append(el.id).append(' ').append(shortKind(el))
                 append(' ').append(el.cx).append(',').append(el.cy)
                 if (label.isNotBlank()) append(' ').append(label)
-                if (el.resId.isNotBlank() && el.resId != "ocr" && label.length < 3) {
+                if (el.context.isNotBlank()) {
+                    append(" {in:").append(el.context.trim().take(28)).append('}')
+                }
+                if (el.resId.isNotBlank() && el.resId != "ocr" && el.resId != "omniparser" &&
+                    (label.length < 3 || isActionable)
+                ) {
                     append(" #").append(el.resId.take(24))
                 }
                 if (el.state.isNotBlank()) {

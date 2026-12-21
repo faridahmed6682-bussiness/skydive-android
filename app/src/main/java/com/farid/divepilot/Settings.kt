@@ -139,6 +139,71 @@ object ProviderKeyRouter {
     }
 }
 
+/**
+ * Pure JVM-testable selector splitting available lanes into:
+ * - Planner Tier: strongest reasoning/vision models (planning, stuck recovery, done verification)
+ * - Worker Tier: fast vision models (routine tap/type/scroll steps)
+ * When [strictVision] is true, text-only lanes are never chosen for vision steps.
+ */
+object TierLaneSelector {
+    fun plannerStrengthRank(model: String): Int {
+        val m = model.lowercase()
+        return when {
+            "gemini-4" in m || "pro" in m || "120b" in m -> 0
+            "gemini-3.8" in m || "maverick" in m || "31b" in m || "super-vl" in m || "glm-4.6v" in m -> 1
+            "gemini-3.6" in m || "qwen3.8" in m || "26b" in m || "scout" in m || "autoglm" in m -> 2
+            "flash-lite" in m -> 3
+            else -> 4
+        }
+    }
+
+    fun workerSpeedRank(model: String): Int {
+        val m = model.lowercase()
+        return when {
+            "flash-lite" in m || "scout" in m || "26b" in m -> 0
+            "gemini-3.6" in m || "qwen3.8" in m || "glm-4.6v" in m || "flash" in m -> 1
+            "gemini-3.8" in m || "maverick" in m || "31b" in m -> 2
+            "gemini-4" in m || "120b" in m || "pro" in m -> 3
+            else -> 4
+        }
+    }
+
+    fun selectPlannerLanes(
+        allLanes: List<ModelLane>,
+        preferredModel: String = "",
+        strictVision: Boolean = true
+    ): List<ModelLane> {
+        val pool = if (strictVision) allLanes.filter { it.vision }.ifEmpty { allLanes } else allLanes
+        val pref = preferredModel.trim().lowercase()
+        return pool.sortedWith(
+            compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
+                .thenBy { if (it.vision) 0 else 1 }
+                .thenBy { if (it.priority >= 200) 1 else 0 }
+                .thenBy { plannerStrengthRank(it.model) }
+                .thenBy { it.priority }
+        )
+    }
+
+    fun selectWorkerLanes(
+        allLanes: List<ModelLane>,
+        preferredModel: String = "",
+        requireVision: Boolean = false,
+        strictVision: Boolean = true
+    ): List<ModelLane> {
+        val pool = if (requireVision && strictVision) {
+            allLanes.filter { it.vision }.ifEmpty { allLanes }
+        } else allLanes
+        val pref = preferredModel.trim().lowercase()
+        return pool.sortedWith(
+            compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
+                .thenBy { if (requireVision && !it.vision) 1 else 0 }
+                .thenBy { if (it.priority >= 200) 1 else 0 }
+                .thenBy { workerSpeedRank(it.model) }
+                .thenBy { it.priority }
+        )
+    }
+}
+
 /** One free provider lane family. vision=false lanes never receive screenshots. */
 data class FreeProvider(
     val id: String, val label: String, val baseUrl: String,
@@ -353,6 +418,18 @@ class Settings(context: Context) {
     var tokenSaverEnabled: Boolean
         get() = prefs.getBoolean("tokenSaverEnabled", true)
         set(v) = prefs.edit().putBoolean("tokenSaverEnabled", v).apply()
+    var stealthExecution: Boolean
+        get() = prefs.getBoolean("stealthExecution", true)
+        set(v) = prefs.edit().putBoolean("stealthExecution", v).apply()
+    var strictVisionRouting: Boolean
+        get() = prefs.getBoolean("strictVisionRouting", true)
+        set(v) = prefs.edit().putBoolean("strictVisionRouting", v).apply()
+    var plannerModel: String
+        get() = prefs.getString("plannerModel", "") ?: ""
+        set(v) = prefs.edit().putString("plannerModel", v.trim()).apply()
+    var workerModel: String
+        get() = prefs.getString("workerModel", "") ?: ""
+        set(v) = prefs.edit().putString("workerModel", v.trim()).apply()
     var groundingEnabled: Boolean
         get() = prefs.getBoolean("groundingEnabled", false)
         set(v) = prefs.edit().putBoolean("groundingEnabled", v).apply()
@@ -560,6 +637,12 @@ class Settings(context: Context) {
         }
         return out
     }
+
+    fun availableVisionModels(): List<String> =
+        lanes().filter { it.vision }.map { it.model }.distinct().ifEmpty {
+            FreeProviders.all.flatMap { it.visionModels }.distinct()
+        }
+
     private fun readEncrypted(pref: String): String {
         val blob = prefs.getString(pref, null) ?: return ""
         return try {

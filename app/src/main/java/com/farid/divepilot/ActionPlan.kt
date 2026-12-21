@@ -12,7 +12,9 @@ data class AgentAction(
     val sensitive: Boolean = false,
     val confidence: Double = 0.0,
     val targetId: String = "",
-    val subgoal: String = ""
+    val subgoal: String = "",
+    val observe: String = "",
+    val thought: String = ""
 )
 
 /** Grounded visible UI element with normalized 0..1000 bounds and short ID (e.g. e1). */
@@ -27,11 +29,13 @@ data class ScreenElement(
     val right: Int,
     val bottom: Int,
     val resId: String = "",
-    val state: String = ""
+    val state: String = "",
+    val context: String = ""
 ) {
     fun toPromptLine(): String = buildString {
         append('[').append(id).append(' ').append(kind).append(" @ ").append(cx).append(',').append(cy).append(']')
         if (label.isNotBlank()) append(' ').append(label)
+        if (context.isNotBlank()) append(" {in: ").append(context).append('}')
         if (resId.isNotBlank()) append(" #").append(resId)
         if (state.isNotBlank()) append(" (").append(state).append(')')
     }
@@ -72,7 +76,9 @@ object ActionParser {
                 ?: stringField(json, "target_id")
                 ?: stringField(json, "element_id")
                 ?: "").trim().lowercase(),
-            subgoal = (stringField(json, "subgoal") ?: "").trim()
+            subgoal = (stringField(json, "subgoal") ?: "").trim(),
+            observe = (stringField(json, "observe") ?: stringField(json, "observation") ?: "").trim(),
+            thought = (stringField(json, "thought") ?: stringField(json, "plan") ?: "").trim()
         )
     }
 

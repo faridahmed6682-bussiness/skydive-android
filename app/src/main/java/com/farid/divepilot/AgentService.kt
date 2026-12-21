@@ -89,6 +89,18 @@ class AgentService : Service() {
     }
 
     private fun startForegroundNotification(status: String) {
+        val notification = buildNotification(status, "Background-এ কাজ চলছে — STOP চাপলে থামবে")
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(
+                NOTIF_ID, notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
+    private fun buildNotification(titleStatus: String, bodyText: String): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "DivePilot কাজ", NotificationManager.IMPORTANCE_LOW)
@@ -99,12 +111,13 @@ class AgentService : Service() {
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification: Notification = notificationBuilder()
-            .setContentTitle("🪂 DivePilot — $status")
-            .setContentText("Background-এ কাজ/voice চলছে — STOP চাপলে থামবে")
+        return notificationBuilder()
+            .setContentTitle("DivePilot — $titleStatus".take(64))
+            .setContentText(bodyText.take(120))
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentIntent(openApp)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .addAction(
                 android.R.drawable.ic_media_pause, "🛑 STOP",
                 PendingIntent.getBroadcast(
@@ -114,14 +127,13 @@ class AgentService : Service() {
                 )
             )
             .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(
-                NOTIF_ID, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIF_ID, notification)
-        }
+    }
+
+    private fun updateNotificationInternal(titleStatus: String, bodyText: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, buildNotification(titleStatus, bodyText))
+        } catch (_: Exception) {}
     }
 
     private fun notificationBuilder(): Notification.Builder =
@@ -158,6 +170,13 @@ class AgentService : Service() {
             } catch (_: Exception) {
                 false
             }
+        }
+
+        fun updateProgress(step: Int, phase: String, goal: String) {
+            val svc = instance ?: return
+            val title = if (step > 0) "ধাপ $step • ${phase.ifBlank { "চলছে" }}" else phase.ifBlank { "কাজ চলছে" }
+            val body = goal.ifBlank { "Background-এ চলছে — STOP চাপলে থামবে" }
+            svc.updateNotificationInternal(title, body)
         }
 
         fun stop(context: Context) {

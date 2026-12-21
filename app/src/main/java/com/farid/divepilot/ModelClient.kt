@@ -384,20 +384,33 @@ object ModelClient {
         screenText: String, jpegBase64: String?,
         log: (String) -> Unit, isStopped: () -> Boolean,
         onTiming: (String, Long) -> Unit = { _, _ -> },
-        tokenSaver: Boolean = true
+        tokenSaver: Boolean = true,
+        requireVision: Boolean = false,
+        respectTierOrder: Boolean = false
     ): AgentAction {
         if (lanes.isEmpty()) throw ModelException("কোনো lane নেই — key বসান বা keyless lane চালু করুন")
         val now = System.currentTimeMillis()
+        val eligible = if (requireVision && jpegBase64 != null) {
+            lanes.filter { it.vision }.ifEmpty {
+                log("⚠️ Vision-সক্ষম কোনো lane নেই — text-only lane দিয়ে চেষ্টা করছি")
+                lanes
+            }
+        } else lanes
         // Clean lanes first, caution (train-on-prompts) last; within each tier,
         // verified-working keys & keys with remaining quota lead, evenly round-robined.
-        val ordered = lanes.sortedWith(
+        // When respectTierOrder=true (Planner/Worker split), keep exact caller-provided lane order
+        // within healthy vs cooling tiers so preferred strong/fast models aren't scrambled.
+        val orderMap = if (respectTierOrder) {
+            eligible.mapIndexed { idx, l -> laneId(l) to idx }.toMap()
+        } else emptyMap()
+        val ordered = eligible.sortedWith(
             compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
                 .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
-                .thenBy { it.priority }
-                .thenBy { FailoverPolicy.verifiedRank(laneId(it) in verifiedLanes) }
+                .thenBy { if (respectTierOrder) orderMap[laneId(it)] ?: Int.MAX_VALUE else it.priority }
+                .thenBy { if (respectTierOrder) 0 else FailoverPolicy.verifiedRank(laneId(it) in verifiedLanes) }
                 .thenBy { FailoverPolicy.quotaRank(keyQuotaMap[keyId(it)], now) }
                 .thenBy { keyLastUsedSeq[keyId(it)] ?: 0L }
-                .thenBy { laneScore(laneId(it)) }
+                .thenBy { if (respectTierOrder) 0.0 else laneScore(laneId(it)) }
         )
 
         var lastError: Exception? = null
@@ -505,8 +518,8 @@ object ModelClient {
         marks: List<ScreenElement> = emptyList(),
         maxDetail: Boolean = false
     ): String {
-        val maxW = if (maxDetail) 540 else 460
-        val quality = if (maxDetail) 55 else 44
+        val maxW = if (maxDetail) 960 else 720
+        val quality = if (maxDetail) 78 else 72
         val scaled = if (bitmap.width > maxW) {
             val h = (bitmap.height.toFloat() * maxW / bitmap.width).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(bitmap, maxW, h, true)
@@ -519,32 +532,33 @@ object ModelClient {
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
-    /** Draw numbered Set-of-Marks boxes matching ScreenElement IDs (e1 -> badge "1"). */
+    /** Draw sharp numbered Set-of-Marks boxes matching ScreenElement IDs (e1 -> badge "1"). */
     private fun drawSetOfMarks(src: Bitmap, elements: List<ScreenElement>): Bitmap {
         val canvasBmp = src.copy(Bitmap.Config.ARGB_8888, true) ?: return src
         val canvas = Canvas(canvasBmp)
         val w = canvasBmp.width.toFloat()
         val h = canvasBmp.height.toFloat()
+        val scale = (w / 540f).coerceIn(1f, 2f)
         val interactive = elements.filter {
             it.kind == "button" || it.kind == "input" || it.id.startsWith("v") || it.id.startsWith("o")
-        }.take(45).ifEmpty { elements.take(30) }
+        }.take(70).ifEmpty { elements.take(40) }
         val btnStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CC22D3EE"); style = Paint.Style.STROKE; strokeWidth = 2f
+            color = Color.parseColor("#D922D3EE"); style = Paint.Style.STROKE; strokeWidth = 2f * scale
         }
         val inpStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CCF59E0B"); style = Paint.Style.STROKE; strokeWidth = 2f
+            color = Color.parseColor("#D9F59E0B"); style = Paint.Style.STROKE; strokeWidth = 2.2f * scale
         }
         val visualStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CC34D399"); style = Paint.Style.STROKE; strokeWidth = 2f
+            color = Color.parseColor("#D934D399"); style = Paint.Style.STROKE; strokeWidth = 2f * scale
         }
         val ocrStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CCA78BFA"); style = Paint.Style.STROKE; strokeWidth = 2f
+            color = Color.parseColor("#D9A78BFA"); style = Paint.Style.STROKE; strokeWidth = 2f * scale
         }
         val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#DC0B1220"); style = Paint.Style.FILL
+            color = Color.parseColor("#E6070D18"); style = Paint.Style.FILL
         }
         val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE; textSize = 18f; isFakeBoldText = true
+            color = Color.WHITE; textSize = 15f * scale; isFakeBoldText = true
         }
         for (el in interactive) {
             val l = el.left * w / 1000f
@@ -563,40 +577,48 @@ object ModelClient {
             canvas.drawRect(l, t, r, b, paint)
             val num = if (isVisual || isOcr) el.id else el.id.removePrefix("e")
             val tw = badgeText.measureText(num)
-            val bw = tw + 10f
-            val bh = 22f
+            val padX = 4.5f * scale
+            val bw = tw + padX * 2
+            val bh = 18.5f * scale
             val bx = l.coerceIn(0f, (w - bw).coerceAtLeast(0f))
             val by = t.coerceIn(0f, (h - bh).coerceAtLeast(0f))
-            canvas.drawRoundRect(RectF(bx, by, bx + bw, by + bh), 5f, 5f, badgeBg)
-            canvas.drawText(num, bx + 5f, by + 16f, badgeText)
+            canvas.drawRoundRect(RectF(bx, by, bx + bw, by + bh), 4f * scale, 4f * scale, badgeBg)
+            canvas.drawText(num, bx + padX, by + bh - 4.5f * scale, badgeText)
         }
         return canvasBmp
     }
 
     private fun systemPrompt(compact: Boolean): String = if (compact) """
 DivePilot Android agent. Reply ONE JSON only (no prose/fence):
-{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
-Elements: "id kind x,y label" (b=button,i=input,t=text,v=visual,o=ocr). Prefer "id" over x,y. Screenshot boxes: cyan/amber=e#, green=v#, violet=o#.
-Rules: NO step limit — finish every sub-step autonomously yourself without asking user for routine choices/Send/Play/Search. Pick best match if multiple. type only into focused field. If [Chat Context] present, reply matching previous & incoming messages in exact language (Bangla or English) and tone, then tap Send. [Reflection] NO_CHANGE=>try other element/scroll/back. Never enter password/OTP/PIN; takeover ONLY for login/OTP/CAPTCHA/payment. sensitive=true ONLY for pay/money/delete/uninstall/password/OTP. done only when visibly complete; keep reason brief Bengali only for done/ask/takeover/tap. need_screenshot only in text-only mode if visual info needed.
-""".trimIndent() else """
-You are DivePilot, a fully autonomous Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:
-{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","subgoal":"optional active sub-goal","sensitive":false,"confidence":0.9}
+{"observe":"what is visible & if last step worked","thought":"why this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
+Elements: "id kind x,y label {in:context} #resId (state)" (b=button,i=input,t=text,v=visual,o=ocr). ALWAYS prefer exact "id" over x,y. Screenshot boxes: cyan/amber=e#, green=v#, violet=o#.
 Rules:
-- Screen elements look like [e1 button @ x,y] Label #resourceId (state). Visual fallback elements (OmniParser) look like [v1 button @ x,y] label. On-device OCR fallback elements look like [o1 text @ x,y] text #ocr. PREFER returning "id":"e1", "id":"v1", or "id":"o1"; fallback to x,y only for unmarked targets.
+- First verify last action via observe; NEVER repeat anything listed under FAILED on this screen!
+- Use {in:context} to pick the RIGHT duplicate button (e.g. correct video/chat/row).
+- NO step limit — finish every sub-step autonomously. Pick best match if multiple. type only into focused field.
+- If [Chat Context] present, match conversation language (Bangla or English) & tone, then tap Send.
+- Never enter password/OTP/PIN; takeover ONLY for login/OTP/CAPTCHA/payment. sensitive=true ONLY for pay/money/delete/uninstall/password/OTP.
+- done ONLY when every goal requirement is visibly complete. need_screenshot only in text-only mode.
+""".trimIndent() else """
+You are DivePilot, a highly accurate autonomous Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:
+{"observe":"briefly describe the current screen and whether the previous action succeeded","thought":"brief step reasoning for picking this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","subgoal":"optional active sub-goal","sensitive":false,"confidence":0.9}
+Rules:
+- Screen elements look like [e1 button @ x,y] Label {in: card context} #resourceId (state). Visual fallback elements (OmniParser) look like [v1 button @ x,y] label. On-device OCR fallback elements look like [o1 text @ x,y] text #ocr. ALWAYS prefer returning "id":"e1", "id":"v1", or "id":"o1"; fallback to x,y only for unmarked targets.
 - When a screenshot is attached, cyan/amber numbered boxes match e# IDs (badge "3" = "e3"), green boxes match v# visual IDs, and violet boxes match o# OCR text IDs.
-- FULL AUTONOMY & NO STEP LIMIT: Keep going step by step until the ENTIRE goal is visibly complete. Never quit early, never offload routine taps/typing/sending/searching/selecting to the user, and if multiple matching items exist, choose the best/first relevant one yourself.
-- Pay attention to [Reflection] notes in history — if NO_CHANGE happened, try a DIFFERENT control, scroll, or back instead of repeating the same tap.
+- Use "observe" and "thought" to verify the previous step worked and confirm you picked the exact right button/card (use {in: context} to tell duplicate labels apart).
+- NEVER repeat any action listed under "FAILED on this screen — DO NOT REPEAT". Pick a different control, scroll, or back.
+- FULL AUTONOMY & NO STEP LIMIT: Keep going step by step until the ENTIRE goal is visibly complete. Never quit early, never offload routine taps/typing/sending/searching/selecting to the user.
+- Pay attention to [Reflection] notes in history — if NO_CHANGE happened, change strategy immediately.
 - When chatting/replying or when [Chat Context] is shown, carefully read previous messages and the other person's latest/running messages, type your reply in NATURAL BANGLA or NATURAL ENGLISH matching the conversation's language and formality (আপনি/তুমি/তুই/casual/formal), and then tap Send / press enter yourself.
 - type: first tap the field in an earlier step; when focused, use type with text. Include id or x,y of the field if listed.
 - swipe: x,y start, x2,y2 end. scroll_down/scroll_up need no coordinates.
-- done: goal achieved; reason says what was achieved in Bengali.
-- ask: ONLY when genuinely ambiguous and impossible to infer safely (never for routine confirmations like Send/Search/Play/Open/Reply); reason is the question in Bengali.
+- done: ONLY when the entire goal is visibly achieved; reason says what was achieved in Bengali.
+- ask: ONLY when genuinely ambiguous and impossible to infer safely; reason is the question in Bengali.
 - takeover: ONLY for password, PIN, OTP, 2FA, CAPTCHA, or money payment confirmation; reason tells the user in Bengali what to finish before tapping Resume.
 - need_screenshot: only when no screenshot was attached and Screen elements are insufficient.
 - sensitive=true ONLY for pay/money, deleting/uninstalling, or password/OTP/PIN (not routine send/like/post).
 - Never type passwords, PINs, or OTPs yourself; use takeover.
 - enter: submit/search from keyboard (IME action). Use after type when needed; sensitive sends still gate.
-- Never say done unless the goal is visibly achieved.
 """.trimIndent()
 
     /** Blocking call; run on a background thread. */
@@ -612,15 +634,15 @@ Rules:
             append("Goal: ").append(goal).append('\n')
             if (history.isNotEmpty()) {
                 append(if (tokenSaver) "Done:\n" else "Steps already done:\n")
-                val limit = if (tokenSaver) 7 else 12
+                val limit = if (tokenSaver) 10 else 16
                 history.takeLast(limit).forEach { append("- ").append(it).append('\n') }
             }
             if (screenText.isNotBlank()) {
                 append(if (tokenSaver) "UI:\n" else "Screen elements (accessibility, exact centres):\n")
-                append(screenText.take(if (tokenSaver) 3400 else 6000)).append('\n')
+                append(screenText.take(if (tokenSaver) 4600 else 8000)).append('\n')
             }
             if (jpegBase64 != null) {
-                append(if (tokenSaver) "Image attached. JSON only." else "Screenshot attached. Reply with the single JSON action now.")
+                append(if (tokenSaver) "Image attached. Verify previous step then output ONE JSON." else "Screenshot attached. Output the Verify-Think-Act JSON action now.")
             } else {
                 append(if (tokenSaver) "Text-only. Use UI or need_screenshot. JSON only." else "Fast text-only mode (no screenshot). Use Screen elements above, or reply need_screenshot if visual info is required. Reply with the single JSON action now.")
             }
@@ -642,9 +664,9 @@ Rules:
             put("model", model)
             put("temperature", 0)
             put("max_tokens", when {
-                jpegBase64 == null && tokenSaver -> 160
-                tokenSaver -> 220
-                else -> 340
+                jpegBase64 == null && tokenSaver -> 280
+                tokenSaver -> 380
+                else -> 512
             })
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
@@ -835,5 +857,153 @@ Rules:
             }
         }
         return ChatContextAnalyzer.offlineFallbackReplies(digest)
+    }
+
+    private fun extractContent(root: JSONObject): String {
+        val choices = root.optJSONArray("choices") ?: return ""
+        if (choices.length() == 0) return ""
+        val msg = choices.getJSONObject(0).optJSONObject("message") ?: return ""
+        return when (val c = msg.opt("content")) {
+            is String -> c
+            is JSONArray -> buildString {
+                for (i in 0 until c.length()) {
+                    append(c.optJSONObject(i)?.optString("text", "").orEmpty())
+                }
+            }
+            else -> ""
+        }
+    }
+
+    private fun callPlannerText(
+        plannerLanes: List<ModelLane>,
+        systemText: String,
+        userText: String,
+        jpegBase64: String? = null,
+        maxTokens: Int = 280,
+        isStopped: () -> Boolean = { false }
+    ): Pair<String, String>? {
+        val now = System.currentTimeMillis()
+        val pool = if (jpegBase64 != null) plannerLanes.filter { it.vision }.ifEmpty { plannerLanes } else plannerLanes
+        val ordered = pool.sortedWith(
+            compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
+                .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
+        )
+        val userContent: Any = if (jpegBase64 != null) {
+            JSONArray().apply {
+                put(JSONObject().apply { put("type", "text"); put("text", userText) })
+                put(JSONObject().apply {
+                    put("type", "image_url")
+                    put("image_url", JSONObject().apply { put("url", "data:image/jpeg;base64,$jpegBase64") })
+                })
+            }
+        } else userText
+
+        var attempts = 0
+        for (lane in ordered) {
+            if (isStopped() || attempts >= 5) break
+            attempts++
+            keyLastUsedSeq[keyId(lane)] = roundRobinSeq.incrementAndGet()
+            val t0 = System.currentTimeMillis()
+            try {
+                val contentObj = if (lane.vision) userContent else userText
+                val payload = JSONObject().apply {
+                    put("model", lane.model)
+                    put("temperature", 0)
+                    put("max_tokens", maxTokens)
+                    put("messages", JSONArray().apply {
+                        put(JSONObject().apply { put("role", "system"); put("content", systemText) })
+                        put(JSONObject().apply { put("role", "user"); put("content", contentObj) })
+                    })
+                }
+                val reqBuilder = Request.Builder()
+                    .url(FailoverPolicy.chatCompletionsUrl(lane.baseUrl))
+                    .post(payload.toString().toRequestBody(jsonMediaType))
+                    .header("X-Title", "DivePilot")
+                FailoverPolicy.requestHeaders(lane.apiKey, lane.pairingId)
+                    .forEach { (k, v) -> reqBuilder.header(k, v) }
+                val client = if (lane.pairingId.isNotBlank()) testHttpClient else httpClient
+                val call = client.newCall(reqBuilder.build())
+                activeCall = call
+                try {
+                    call.execute().use { resp ->
+                        val raw = resp.body?.string() ?: ""
+                        recordQuota(lane, resp.headers)
+                        if (resp.code !in 200..299) {
+                            val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
+                                ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
+                            recordFailure(lane, resp.code, retryMs)
+                            return@use
+                        }
+                        val root = JSONObject(raw)
+                        val content = extractContent(root)
+                        if (content.isNotBlank()) {
+                            val usage = root.optJSONObject("usage")
+                            val estImg = if (lane.vision && jpegBase64 != null) 258L else 0L
+                            val pt = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0L }
+                                ?: (TokenTracker.estimateTokens(systemText + userText) + estImg)
+                            val ct = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0L }
+                                ?: TokenTracker.estimateTokens(content)
+                            TokenTracker.recordCall(pt, ct)
+                            clearFailureOnSuccess(lane)
+                            recordLatency(laneId(lane), System.currentTimeMillis() - t0)
+                            return content to lane.label
+                        }
+                    }
+                } finally {
+                    if (activeCall === call) activeCall = null
+                }
+            } catch (_: Exception) {
+                if (isStopped()) return null
+                recordFailure(lane, 0)
+            }
+        }
+        return null
+    }
+
+    /** Planner Tier: break a complex goal into 2..6 concise executable sub-goals. */
+    fun planTask(
+        plannerLanes: List<ModelLane>,
+        goal: String,
+        currentPkg: String,
+        isStopped: () -> Boolean = { false }
+    ): List<String> {
+        if (plannerLanes.isEmpty()) return emptyList()
+        val sys = """
+            You are an Android task planner. Break the user goal into 2 to 6 short, concrete step-by-step sub-goals in order.
+            Reply ONLY with JSON: {"subgoals":["step 1","step 2",...]}. No prose or fences.
+        """.trimIndent()
+        val user = "Current app: $currentPkg\nGoal: $goal"
+        val (reply, _) = callPlannerText(plannerLanes, sys, user, maxTokens = 220, isStopped = isStopped) ?: return emptyList()
+        return PlannerResponseParser.parseSubgoals(reply)
+    }
+
+    /** Planner Tier: verify visibly whether the entire user goal is genuinely complete before accepting done. */
+    fun verifyGoalCompletion(
+        plannerLanes: List<ModelLane>,
+        goal: String,
+        planBlock: String,
+        screenText: String,
+        jpegBase64: String?,
+        recentHistory: List<String>,
+        isStopped: () -> Boolean = { false }
+    ): VerifierResult? {
+        if (plannerLanes.isEmpty()) return null
+        val sys = """
+            You are a strict Android task verifier. Check the screenshot & UI elements to decide if the ENTIRE user goal is visibly complete.
+            Do NOT trust claims alone — look for real proof on screen (e.g. search results loaded, video playing, message sent in thread, setting toggled).
+            Reply ONLY with ONE JSON object: {"verified":true,"reason":"short Bengali note","next_hint":"if false, exact next action to finish"}.
+        """.trimIndent()
+        val user = buildString {
+            append("Goal: ").append(goal).append('\n')
+            if (planBlock.isNotBlank()) append(planBlock)
+            if (recentHistory.isNotEmpty()) {
+                append("Recent steps:\n")
+                recentHistory.takeLast(6).forEach { append("- ").append(it).append('\n') }
+            }
+            if (screenText.isNotBlank()) append("UI:\n").append(screenText.take(4500))
+        }
+        val (reply, _) = callPlannerText(plannerLanes, sys, user, jpegBase64 = jpegBase64, maxTokens = 220, isStopped = isStopped)
+            ?: return null
+        return PlannerResponseParser.parseVerifier(reply)
     }
 }
