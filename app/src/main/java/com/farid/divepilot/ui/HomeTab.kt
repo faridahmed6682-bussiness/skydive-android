@@ -32,7 +32,6 @@ import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -422,14 +421,6 @@ fun HomeTab(
                     checked = state.showBubble,
                     onCheckedChange = actions.onShowBubbleChange,
                     testTag = "show_bubble_switch"
-                )
-                ToggleRow(
-                    icon = Icons.Rounded.Keyboard,
-                    title = "Floating Cursor + AI চ্যাট Bar",
-                    subtitle = "IME না বদলেও অন্য অ্যাপে ✨ AI রিপ্লাই ও ← → ⌫ ⏎ ভাসমান বার দেখাবে",
-                    checked = state.showCursorBar,
-                    onCheckedChange = actions.onShowCursorBarChange,
-                    testTag = "show_cursor_bar_switch"
                 )
                 ToggleRow(
                     icon = Icons.Rounded.GridView,

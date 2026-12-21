@@ -329,9 +329,6 @@ class Settings(context: Context) {
     var showBubble: Boolean
         get() = prefs.getBoolean("showBubble", false)
         set(v) = prefs.edit().putBoolean("showBubble", v).apply()
-    var showCursorBar: Boolean
-        get() = prefs.getBoolean("showCursorBar", false)
-        set(v) = prefs.edit().putBoolean("showCursorBar", v).apply()
     var approveEveryTap: Boolean
         get() = prefs.getBoolean("approveEveryTap", false)
         set(v) = prefs.edit().putBoolean("approveEveryTap", v).apply()
