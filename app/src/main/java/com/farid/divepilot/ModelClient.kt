@@ -899,6 +899,9 @@ Rules:
         val ordered = lanes.sortedWith(
             compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
                 .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
+                .thenBy { if (it.priority >= 200) 1 else 0 }
+                .thenBy { if (TierLaneSelector.isGeminiDirect(it.baseUrl)) 0 else 1 }
+                .thenBy { TierLaneSelector.plannerStrengthRank(it.model) }
                 .thenBy { it.priority }
                 .thenBy { FailoverPolicy.verifiedRank(laneId(it) in verifiedLanes) }
                 .thenBy { FailoverPolicy.quotaRank(keyQuotaMap[keyId(it)], now) }

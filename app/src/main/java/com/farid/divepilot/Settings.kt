@@ -146,14 +146,28 @@ object ProviderKeyRouter {
  * When [strictVision] is true, text-only lanes are never chosen for vision steps.
  */
 object TierLaneSelector {
+    fun isGeminiDirect(baseUrl: String): Boolean =
+        baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+
     fun plannerStrengthRank(model: String): Int {
         val m = model.lowercase()
         return when {
-            "helium" in m || "gemini-4" in m || "pro" in m || "120b" in m -> 0
-            "gemini-3.8" in m || "gemini-3-flash" in m || "robotics-er" in m || "maverick" in m || "31b" in m || "super-vl" in m || "glm-4.6v" in m -> 1
-            "gemini-3.6" in m || "qwen3.8" in m || "26b" in m || "scout" in m || "autoglm" in m -> 2
-            "flash-lite" in m -> 3
-            else -> 4
+            "helium" in m -> 0
+            "gemini-4" in m -> 1
+            "pro" in m || "120b" in m -> 2
+            "gemini-3.8" in m -> 3
+            "gemini-3-flash" in m -> 4
+            "gemini-3.6" in m -> 5
+            "robotics-er" in m -> 6
+            "maverick" in m || "super-vl" in m || "glm-4.6v" in m -> 7
+            "gemini-3.5-flash-lite" in m -> 8
+            "gemini-3.1-flash-lite" in m -> 9
+            "gemini-2.5-flash-lite" in m -> 10
+            "gemma-4-31b" in m || "31b" in m -> 11
+            "gemma-4-26b" in m || "26b" in m -> 12
+            "qwen3.8" in m || "scout" in m || "autoglm" in m -> 13
+            "flash-lite" in m -> 14
+            else -> 15
         }
     }
 
@@ -179,6 +193,7 @@ object TierLaneSelector {
             compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
                 .thenBy { if (it.vision) 0 else 1 }
                 .thenBy { if (it.priority >= 200) 1 else 0 }
+                .thenBy { if (isGeminiDirect(it.baseUrl)) 0 else 1 }
                 .thenBy { plannerStrengthRank(it.model) }
                 .thenBy { it.priority }
         )
@@ -186,12 +201,12 @@ object TierLaneSelector {
 
     /**
      * Google AI Studio free-tier Gemma 4 26B/31B offer 14.4K RPD each but only 16K TPM.
-     * Prefer 250K TPM Flash-Lite models when screenshots or large context payloads are attached.
+     * Kept as metadata helper; routing places strongest Gemini models first and weaker models after.
      */
     fun isLowTpmModel(model: String, baseUrl: String = ""): Boolean {
         val m = model.lowercase()
-        val isGeminiDirect = baseUrl.isBlank() || baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
-        return isGeminiDirect && "gemma-4" in m
+        val geminiDirect = baseUrl.isBlank() || isGeminiDirect(baseUrl)
+        return geminiDirect && "gemma-4" in m
     }
 
     /** True for ultra-fast Groq Cloud LPU lanes (~0.3–0.8s on compact Accessibility Tree prompts). */
@@ -210,25 +225,12 @@ object TierLaneSelector {
             allLanes.filter { it.vision }.ifEmpty { allLanes }
         } else allLanes
         val pref = preferredModel.trim().lowercase()
-        val heavyPayload = hasImage || estimatedChars > 10_000
         return pool.sortedWith(
             compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
                 .thenBy { if (requireVision && !it.vision) 1 else 0 }
                 .thenBy { if (it.priority >= 200) 1 else 0 }
-                .thenBy {
-                    val lowTpm = isLowTpmModel(it.model, it.baseUrl)
-                    val fastGroq = isFastGroqLane(it.baseUrl)
-                    if (heavyPayload) {
-                        if (lowTpm) 1 else 0
-                    } else {
-                        when {
-                            fastGroq -> 0
-                            lowTpm -> 1
-                            else -> 2
-                        }
-                    }
-                }
-                .thenBy { workerSpeedRank(it.model) }
+                .thenBy { if (isGeminiDirect(it.baseUrl)) 0 else 1 }
+                .thenBy { plannerStrengthRank(it.model) }
                 .thenBy { it.priority }
         )
     }
@@ -251,21 +253,21 @@ data class FreeProvider(
 object FreeProviders {
     val all = listOf(
         FreeProvider("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", listOf(
-            "Gemini 3.5 Flash-Lite" to "gemini-3.5-flash-lite",
-            "Gemini 3.8 Flash" to "gemini-3.8-flash",
-            "Gemini 4 Hydrogen" to "gemini-4-hydrogen",
             "Gemini Helium" to "gemini-helium",
-            "Gemini 3.6 Flash" to "gemini-3.6-flash",
-            "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite",
-            "Gemma 4 26B A4B (14.4K/day)" to "gemma-4-26b-a4b-it",
-            "Gemma 4 31B (14.4K/day)" to "gemma-4-31b-it",
+            "Gemini 4 Hydrogen" to "gemini-4-hydrogen",
+            "Gemini 3.8 Flash" to "gemini-3.8-flash",
             "Gemini 3 Flash" to "gemini-3-flash-preview",
+            "Gemini 3.6 Flash" to "gemini-3.6-flash",
+            "Gemini Robotics ER 2" to "gemini-robotics-er-2-preview",
+            "Gemini 3.5 Flash-Lite" to "gemini-3.5-flash-lite",
+            "Gemini 3.1 Flash-Lite" to "gemini-3.1-flash-lite",
             "Gemini 2.5 Flash-Lite" to "gemini-2.5-flash-lite",
-            "Gemini Robotics ER 2" to "gemini-robotics-er-2-preview"), 5, vision = true, visionModels = setOf(
-                "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen",
-                "gemini-helium", "gemini-3.6-flash", "gemini-3.1-flash-lite",
-                "gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-3-flash-preview",
-                "gemini-2.5-flash-lite", "gemini-robotics-er-2-preview"
+            "Gemma 4 31B (14.4K/day)" to "gemma-4-31b-it",
+            "Gemma 4 26B A4B (14.4K/day)" to "gemma-4-26b-a4b-it"), 5, vision = true, visionModels = setOf(
+                "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash",
+                "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-robotics-er-2-preview",
+                "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite",
+                "gemma-4-31b-it", "gemma-4-26b-a4b-it"
             )),
         FreeProvider("zai", "Z.ai GLM", "https://api.z.ai/api/paas/v4", listOf(
             "Z.ai GLM-4.7 Flash" to "glm-4.7-flash",

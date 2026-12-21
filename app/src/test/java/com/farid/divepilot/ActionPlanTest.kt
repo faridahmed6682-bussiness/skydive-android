@@ -904,13 +904,19 @@ class GeminiKeyResolverTest {
             assertTrue("$m missing from FreeProviders", geminiProvider.models.any { it.second == m })
             assertTrue("$m missing from visionModels", m in geminiProvider.visionModels)
         }
-        assertEquals(0, TierLaneSelector.plannerStrengthRank("gemini-helium"))
-        assertEquals(1, TierLaneSelector.plannerStrengthRank("gemini-robotics-er-2-preview"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-helium") < TierLaneSelector.plannerStrengthRank("gemini-4-hydrogen"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-4-hydrogen") < TierLaneSelector.plannerStrengthRank("gemini-3.8-flash"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-3.8-flash") < TierLaneSelector.plannerStrengthRank("gemini-3-flash-preview"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-3-flash-preview") < TierLaneSelector.plannerStrengthRank("gemini-3.6-flash"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-3.6-flash") < TierLaneSelector.plannerStrengthRank("gemini-robotics-er-2-preview"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-robotics-er-2-preview") < TierLaneSelector.plannerStrengthRank("gemini-3.5-flash-lite"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-3.5-flash-lite") < TierLaneSelector.plannerStrengthRank("gemini-3.1-flash-lite"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-3.1-flash-lite") < TierLaneSelector.plannerStrengthRank("gemini-2.5-flash-lite"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemini-2.5-flash-lite") < TierLaneSelector.plannerStrengthRank("gemma-4-31b-it"))
+        assertTrue(TierLaneSelector.plannerStrengthRank("gemma-4-31b-it") < TierLaneSelector.plannerStrengthRank("gemma-4-26b-a4b-it"))
         assertEquals(3, TierLaneSelector.workerSpeedRank("gemini-robotics-er-2-preview"))
-        assertEquals(1, TierLaneSelector.plannerStrengthRank("gemini-3-flash-preview"))
         assertEquals(1, TierLaneSelector.workerSpeedRank("gemini-3-flash-preview"))
         assertEquals(0, TierLaneSelector.workerSpeedRank("gemma-4-26b-a4b-it"))
-        assertEquals(1, TierLaneSelector.plannerStrengthRank("gemma-4-31b-it"))
         assertEquals("gemini-3.5-flash-lite", Presets.all.first().model)
 
         val groqModels = Presets.all.filter { it.baseUrl.contains("api.groq.com") }.map { it.model }
@@ -1164,7 +1170,8 @@ class GeminiKeyResolverTest {
         assertTrue(plannerOrder.none { !it.vision })
 
         val workerOrder = TierLaneSelector.selectWorkerLanes(all, requireVision = true, strictVision = true)
-        assertEquals("gemini-3.5-flash-lite", workerOrder.first().model)
+        assertEquals("gemini-4-hydrogen", workerOrder.first().model)
+        assertEquals("gemini-3.5-flash-lite", workerOrder[1].model)
         assertTrue(workerOrder.none { !it.vision })
 
         val pinnedPlanner = TierLaneSelector.selectPlannerLanes(all, preferredModel = "gemini-3.5-flash-lite", strictVision = true)
@@ -1793,34 +1800,33 @@ class AccuracyUpgradesTest {
 }
 
 class FreeTierRoutingAndServicesTest {
-    @Test fun payloadAwareWorkerRoutingSeparatesGemmaAndFlashLite() {
+    @Test fun strongestGeminiModelsAlwaysComeFirstForAllTasks() {
         val gemBase = "https://generativelanguage.googleapis.com/v1beta/openai"
         val groqBase = "https://api.groq.com/openai/v1"
+        val helium = ModelLane("Gemini Helium", gemBase, "gemini-helium", "k1", vision = true, priority = 5)
+        val hydrogen = ModelLane("Gemini 4 Hydrogen", gemBase, "gemini-4-hydrogen", "k1", vision = true, priority = 5)
+        val flash38 = ModelLane("Gemini 3.8 Flash", gemBase, "gemini-3.8-flash", "k1", vision = true, priority = 5)
         val flashLite = ModelLane("Gemini 3.5 Lite", gemBase, "gemini-3.5-flash-lite", "k1", vision = true, priority = 5)
+        val gemma31b = ModelLane("Gemma 4 31B", gemBase, "gemma-4-31b-it", "k1", vision = true, priority = 5)
         val gemma26b = ModelLane("Gemma 4 26B", gemBase, "gemma-4-26b-a4b-it", "k1", vision = true, priority = 5)
         val groqScout = ModelLane("Groq Scout", groqBase, "meta-llama/llama-4-scout-17b-16e-instruct", "g1", vision = true, priority = 15)
-        val groqQwen = ModelLane("Groq Qwen", groqBase, "qwen/qwen3.8-27b", "g1", vision = true, priority = 15)
-        val allNoGroq = listOf(flashLite, gemma26b)
-        val allWithGroq = listOf(flashLite, gemma26b, groqQwen, groqScout)
-
-        // Compact text-only step with Groq -> Groq Scout -> Groq Qwen -> Gemma 4 26B -> Flash-Lite
-        val groqCompact = TierLaneSelector.selectWorkerLanes(allWithGroq, requireVision = false, hasImage = false, estimatedChars = 800)
-        assertEquals(
-            listOf("meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3.8-27b", "gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"),
-            groqCompact.map { it.model }
+        val groqMaverick = ModelLane("Groq Maverick", groqBase, "meta-llama/llama-4-maverick-17b-128e-instruct", "g1", vision = true, priority = 15)
+        val all = listOf(groqScout, gemma26b, flashLite, gemma31b, groqMaverick, flash38, hydrogen, helium)
+        val expected = listOf(
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemma-4-31b-it",
+            "gemma-4-26b-a4b-it",
+            "meta-llama/llama-4-maverick-17b-128e-instruct",
+            "meta-llama/llama-4-scout-17b-16e-instruct"
         )
 
-        // Compact text-only step without Groq -> prefer 14.4K RPD Gemma 4 26B
-        val compactOrder = TierLaneSelector.selectWorkerLanes(allNoGroq, requireVision = false, hasImage = false, estimatedChars = 800)
-        assertEquals("gemma-4-26b-a4b-it", compactOrder.first().model)
-
-        // Screenshot step -> prefer 250K TPM Flash-Lite even when Groq is available
-        val imageOrder = TierLaneSelector.selectWorkerLanes(allWithGroq, requireVision = true, hasImage = true, estimatedChars = 800)
-        assertEquals("gemini-3.5-flash-lite", imageOrder.first().model)
-
-        // Heavy text context (>10K chars) -> prefer 250K TPM Flash-Lite
-        val heavyTextOrder = TierLaneSelector.selectWorkerLanes(allWithGroq, requireVision = false, hasImage = false, estimatedChars = 14_000)
-        assertEquals("gemini-3.5-flash-lite", heavyTextOrder.first().model)
+        assertEquals(expected, TierLaneSelector.selectPlannerLanes(all, strictVision = true).map { it.model })
+        assertEquals(expected, TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 800).map { it.model })
+        assertEquals(expected, TierLaneSelector.selectWorkerLanes(all, requireVision = true, hasImage = true, estimatedChars = 800).map { it.model })
+        assertEquals(expected, TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 14_000).map { it.model })
     }
 
     @Test fun decisionProtocolBuildsPayloadsAndParsesNoulProbability() {
