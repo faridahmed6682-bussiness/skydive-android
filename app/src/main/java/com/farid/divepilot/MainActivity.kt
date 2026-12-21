@@ -218,6 +218,7 @@ class MainActivity : ComponentActivity() {
         }
 
         handleIncomingIntent(intent)
+        autoScanActiveKeys(force = false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -501,6 +502,9 @@ class MainActivity : ComponentActivity() {
                 }
                 toast(msg)
                 refreshAllState()
+                if (mainKey.isNotBlank() || geminiKey.isNotBlank() || groqKey.isNotBlank() || openRouterKey.isNotBlank()) {
+                    autoScanActiveKeys(force = true)
+                }
             } catch (e: Exception) {
                 toast("Key সেভ হয়নি: ${e.message}")
             }
@@ -518,6 +522,7 @@ class MainActivity : ComponentActivity() {
                         liveFailedOnce = false
                         val liveHint = if (counts.containsKey("gemini")) " (Gemini Live-ও চালু!)" else ""
                         appendLog("✅ Import: " + counts.entries.joinToString { "${it.key} ${it.value}টা" } + liveHint)
+                        autoScanActiveKeys(force = true)
                     }
                     refreshAllState()
                 } catch (e: Exception) {
@@ -863,6 +868,27 @@ class MainActivity : ComponentActivity() {
                 refreshAllState()
             }
         }.start()
+    }
+
+    private fun autoScanActiveKeys(force: Boolean = false) {
+        val lanes = settings.lanes()
+        if (lanes.none { it.apiKey.isNotBlank() && it.pairingId.isBlank() }) return
+        ModelClient.scanActiveKeysAsync(lanes, force = force) { summary ->
+            val extra = buildList {
+                if (summary.invalid > 0) add("${summary.invalid}টি নিষ্ক্রিয় বাদ")
+                if (summary.rateLimited > 0) add("${summary.rateLimited}টি লিমিটে")
+            }.joinToString(", ")
+            val msg = if (extra.isNotBlank()) {
+                "🔍 অটো কী স্ক্যান: ${summary.active}/${summary.total} সচল কী প্রস্তুত ($extra)"
+            } else {
+                "🔍 অটো কী স্ক্যান: ${summary.active}/${summary.total} সচল কী প্রস্তুত"
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                appendLog(msg)
+                refreshAllState()
+            }
+        }
     }
 
     private fun appendLog(line: String) {

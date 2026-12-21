@@ -40,6 +40,14 @@ data class QuotaInfo(
     val updatedAtMs: Long = 0L
 )
 
+data class KeyScanSummary(
+    val total: Int,
+    val active: Int,
+    val invalid: Int,
+    val rateLimited: Int,
+    val skipped: Int
+)
+
 /** Parses real OpenAI-compatible rate-limit headers (Groq, OpenRouter, Gemini 429 Retry-After). */
 object RateLimitParser {
     private val goDurationRe = Regex("""(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?""")
@@ -186,6 +194,19 @@ object FailoverPolicy {
         else "$clean/chat/completions"
     }
 
+    /** Zero-token auth/models URL for fast startup API key health probing without spending RPD quota. */
+    fun keyProbeUrl(baseUrl: String): String {
+        val clean = baseUrl.trim().trimEnd('/')
+            .removeSuffix("/chat/completions")
+            .removeSuffix("/models")
+            .trimEnd('/')
+        return when {
+            clean.contains("openrouter.ai", ignoreCase = true) -> "https://openrouter.ai/api/v1/auth/key"
+            clean.endsWith("/openai", ignoreCase = true) -> "$clean/models"
+            else -> "$clean/models"
+        }
+    }
+
     /** Auth headers for direct provider keys and Website Builder server pairing. */
     fun requestHeaders(apiKey: String, pairingId: String): List<Pair<String, String>> = buildList {
         if (apiKey.isNotBlank()) add("Authorization" to "Bearer $apiKey")
@@ -225,6 +246,13 @@ object ModelClient {
         .callTimeout(75, TimeUnit.SECONDS)
         .build()
 
+    private val probeHttpClient = httpClient.newBuilder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .build()
+
     @Volatile private var activeCall: Call? = null
     private val cooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val keyCooldownUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -234,7 +262,10 @@ object ModelClient {
     private val roundRobinSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private val laneLatencyMs = java.util.concurrent.ConcurrentHashMap<String, Double>()
     private val verifiedLanes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val verifiedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val keyQuotaMap = java.util.concurrent.ConcurrentHashMap<String, QuotaInfo>()
+    private val keyScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var lastKeyScanMs = 0L
 
     fun resetCooldowns() {
         cooldownUntil.clear()
@@ -242,7 +273,9 @@ object ModelClient {
         keySoftCooldownUntil.clear()
         modelCooldownUntil.clear()
         verifiedLanes.clear()
+        verifiedKeys.clear()
         keyQuotaMap.clear()
+        lastKeyScanMs = 0L
     }
 
     private fun recordLatency(id: String, ms: Long) {
@@ -300,7 +333,7 @@ object ModelClient {
                 baseUrl = lane.baseUrl,
                 latencyMs = measured,
                 cooldownSec = coolRem,
-                verified = id in verifiedLanes && coolRem == 0L,
+                verified = (id in verifiedLanes || (lane.apiKey.isNotBlank() && kid in verifiedKeys)) && coolRem == 0L,
                 quotaNote = RateLimitParser.formatCompact(q)
             )
         }.sortedWith(
@@ -345,6 +378,7 @@ object ModelClient {
         verifiedLanes.remove(lid)
         when {
             FailoverPolicy.isKeyAuthError(httpCode) -> {
+                verifiedKeys.remove(kid)
                 keyCooldownUntil[kid] = now + FailoverPolicy.cooldownMs(httpCode)
             }
             FailoverPolicy.isModelMissingError(httpCode) -> {
@@ -371,6 +405,110 @@ object ModelClient {
         keySoftCooldownUntil.remove(kid)
         modelCooldownUntil.remove(mid)
         verifiedLanes.add(lid)
+        if (lane.apiKey.isNotBlank()) verifiedKeys.add(kid)
+    }
+
+    /**
+     * Zero-token startup scanner: probes unique keyed API credentials in parallel using
+     * each provider's /models (or OpenRouter /auth/key) endpoint so dead keys are cooled down
+     * and active keys are prioritized before the user starts a task.
+     */
+    fun scanActiveKeysAsync(
+        lanes: List<ModelLane>,
+        force: Boolean = false,
+        onComplete: (KeyScanSummary) -> Unit = {}
+    ) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastKeyScanMs) < 10 * 60_000L) return
+        val keyed = lanes.filter {
+            it.apiKey.isNotBlank() && it.pairingId.isBlank() && it.baseUrl.startsWith("http", ignoreCase = true)
+        }
+        val sample = FailoverPolicy.selectTestSample(keyed, maxKeys = 40)
+        if (sample.isEmpty()) return
+        if (!keyScanInFlight.compareAndSet(false, true)) return
+        val t = Thread({
+            val active = java.util.concurrent.atomic.AtomicInteger(0)
+            val invalid = java.util.concurrent.atomic.AtomicInteger(0)
+            val rateLimited = java.util.concurrent.atomic.AtomicInteger(0)
+            val skipped = java.util.concurrent.atomic.AtomicInteger(0)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(6, sample.size))
+            try {
+                val futures = sample.map { lane ->
+                    pool.submit {
+                        when (probeKeyZeroToken(lane)) {
+                            1 -> active.incrementAndGet()
+                            -1 -> invalid.incrementAndGet()
+                            -2 -> rateLimited.incrementAndGet()
+                            else -> skipped.incrementAndGet()
+                        }
+                    }
+                }
+                for (f in futures) {
+                    try { f.get(7, TimeUnit.SECONDS) } catch (_: Exception) { skipped.incrementAndGet() }
+                }
+                lastKeyScanMs = System.currentTimeMillis()
+                onComplete(
+                    KeyScanSummary(
+                        total = sample.size,
+                        active = active.get(),
+                        invalid = invalid.get(),
+                        rateLimited = rateLimited.get(),
+                        skipped = skipped.get()
+                    )
+                )
+            } finally {
+                pool.shutdownNow()
+                keyScanInFlight.set(false)
+            }
+        }, "divepilot-key-scan")
+        t.isDaemon = true
+        t.start()
+    }
+
+    /** Returns: 1 = active, -1 = invalid (401/403), -2 = rate-limited (429), 0 = skipped/network error. */
+    private fun probeKeyZeroToken(lane: ModelLane): Int {
+        val url = FailoverPolicy.keyProbeUrl(lane.baseUrl)
+        val reqBuilder = Request.Builder().url(url).get()
+        FailoverPolicy.requestHeaders(lane.apiKey, lane.pairingId).forEach { (k, v) ->
+            reqBuilder.header(k, v)
+        }
+        val kid = keyId(lane)
+        val t0 = System.currentTimeMillis()
+        return try {
+            probeHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val elapsed = System.currentTimeMillis() - t0
+                val code = resp.code
+                val body = resp.body?.string().orEmpty()
+                recordQuota(lane, resp.headers)
+                when {
+                    code in 200..299 -> {
+                        val trimmed = body.trimStart()
+                        val looksJson = trimmed.startsWith("{") || trimmed.startsWith("[")
+                        if (!looksJson) return 0
+                        verifiedKeys.add(kid)
+                        keyCooldownUntil.remove(kid)
+                        keySoftCooldownUntil.remove(kid)
+                        recordLatency(laneId(lane), elapsed)
+                        1
+                    }
+                    FailoverPolicy.isKeyAuthError(code) -> {
+                        verifiedKeys.remove(kid)
+                        keyCooldownUntil[kid] = System.currentTimeMillis() + FailoverPolicy.cooldownMs(code)
+                        -1
+                    }
+                    FailoverPolicy.isRateLimitError(code) -> {
+                        val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
+                            ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
+                        keySoftCooldownUntil[kid] = System.currentTimeMillis() +
+                            (retryMs?.coerceIn(5_000L, 10 * 60_000L) ?: FailoverPolicy.softKeyCooldownMs(code))
+                        -2
+                    }
+                    else -> 0
+                }
+            }
+        } catch (_: Exception) {
+            0
+        }
     }
 
     /**
@@ -415,14 +553,22 @@ object ModelClient {
                 lanes
             }
         } else lanes
-        val orderMap = if (respectTierOrder) {
-            eligible.mapIndexed { idx, l -> laneId(l) to idx }.toMap()
+        val modelOrderMap = if (respectTierOrder) {
+            val map = HashMap<String, Int>()
+            eligible.forEachIndexed { idx, l ->
+                map.putIfAbsent("${l.baseUrl}|${l.model}", idx)
+            }
+            map
         } else emptyMap()
         val ordered = eligible.sortedWith(
             compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
                 .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
-                .thenBy { if (respectTierOrder) orderMap[laneId(it)] ?: Int.MAX_VALUE else it.priority }
-                .thenBy { if (respectTierOrder) 0 else FailoverPolicy.verifiedRank(laneId(it) in verifiedLanes) }
+                .thenBy { if (respectTierOrder) modelOrderMap["${it.baseUrl}|${it.model}"] ?: Int.MAX_VALUE else it.priority }
+                .thenBy {
+                    val kid = keyId(it)
+                    val verified = laneId(it) in verifiedLanes || (it.apiKey.isNotBlank() && kid in verifiedKeys)
+                    FailoverPolicy.verifiedRank(verified)
+                }
                 .thenBy { FailoverPolicy.quotaRank(keyQuotaMap[keyId(it)], now) }
                 .thenBy { keyLastUsedSeq[keyId(it)] ?: 0L }
                 .thenBy { if (respectTierOrder) 0.0 else laneScore(laneId(it)) }

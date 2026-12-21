@@ -213,6 +213,33 @@ object TierLaneSelector {
     fun isFastGroqLane(baseUrl: String): Boolean =
         baseUrl.contains("api.groq.com", ignoreCase = true)
 
+    /**
+     * Best speed + accuracy balance for compact Accessibility Tree-only clicks:
+     * Gemini 3.5 Flash-Lite leads (~0.5–1.0s, 250K TPM, accurate ID selection),
+     * followed by Flash/stronger Gemini, then Gemma 4 and Groq fallbacks.
+     */
+    fun fastAccurateWorkerRank(model: String): Int {
+        val m = model.lowercase()
+        return when {
+            "gemini-3.5-flash-lite" in m -> 0
+            "gemini-3.8" in m -> 1
+            "gemini-3.6" in m -> 2
+            "gemini-3-flash" in m -> 3
+            "gemini-3.1-flash-lite" in m -> 4
+            "gemini-4" in m -> 5
+            "helium" in m -> 6
+            "robotics-er" in m -> 7
+            "gemini-2.5-flash-lite" in m -> 8
+            "gemma-4-31b" in m -> 9
+            "gemma-4-26b" in m -> 10
+            "qwen3.8" in m -> 11
+            "scout" in m -> 12
+            "maverick" in m -> 13
+            "flash-lite" in m -> 14
+            else -> 15
+        }
+    }
+
     fun selectWorkerLanes(
         allLanes: List<ModelLane>,
         preferredModel: String = "",
@@ -225,12 +252,13 @@ object TierLaneSelector {
             allLanes.filter { it.vision }.ifEmpty { allLanes }
         } else allLanes
         val pref = preferredModel.trim().lowercase()
+        val heavyPayload = hasImage || estimatedChars > 10_000
         return pool.sortedWith(
             compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
                 .thenBy { if (requireVision && !it.vision) 1 else 0 }
                 .thenBy { if (it.priority >= 200) 1 else 0 }
                 .thenBy { if (isGeminiDirect(it.baseUrl)) 0 else 1 }
-                .thenBy { plannerStrengthRank(it.model) }
+                .thenBy { if (heavyPayload) plannerStrengthRank(it.model) else fastAccurateWorkerRank(it.model) }
                 .thenBy { it.priority }
         )
     }
@@ -522,7 +550,7 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("liveVisionEnabled", true)
         set(v) = prefs.edit().putBoolean("liveVisionEnabled", v).apply()
     var groundingEnabled: Boolean
-        get() = prefs.getBoolean("groundingEnabled", false)
+        get() = prefs.getBoolean("groundingEnabled", true)
         set(v) = prefs.edit().putBoolean("groundingEnabled", v).apply()
     var groundingBaseUrl: String
         get() = prefs.getString("groundingBaseUrl", "") ?: ""

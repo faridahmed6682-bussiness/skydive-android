@@ -1800,7 +1800,7 @@ class AccuracyUpgradesTest {
 }
 
 class FreeTierRoutingAndServicesTest {
-    @Test fun strongestGeminiModelsAlwaysComeFirstForAllTasks() {
+    @Test fun hybridFastAndAccurateRoutingBalancesSpeedAndStrength() {
         val gemBase = "https://generativelanguage.googleapis.com/v1beta/openai"
         val groqBase = "https://api.groq.com/openai/v1"
         val helium = ModelLane("Gemini Helium", gemBase, "gemini-helium", "k1", vision = true, priority = 5)
@@ -1812,7 +1812,7 @@ class FreeTierRoutingAndServicesTest {
         val groqScout = ModelLane("Groq Scout", groqBase, "meta-llama/llama-4-scout-17b-16e-instruct", "g1", vision = true, priority = 15)
         val groqMaverick = ModelLane("Groq Maverick", groqBase, "meta-llama/llama-4-maverick-17b-128e-instruct", "g1", vision = true, priority = 15)
         val all = listOf(groqScout, gemma26b, flashLite, gemma31b, groqMaverick, flash38, hydrogen, helium)
-        val expected = listOf(
+        val strongestFirst = listOf(
             "gemini-helium",
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
@@ -1822,11 +1822,43 @@ class FreeTierRoutingAndServicesTest {
             "meta-llama/llama-4-maverick-17b-128e-instruct",
             "meta-llama/llama-4-scout-17b-16e-instruct"
         )
+        val fastAccurateTreeOrder = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-helium",
+            "gemma-4-31b-it",
+            "gemma-4-26b-a4b-it",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "meta-llama/llama-4-maverick-17b-128e-instruct"
+        )
 
-        assertEquals(expected, TierLaneSelector.selectPlannerLanes(all, strictVision = true).map { it.model })
-        assertEquals(expected, TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 800).map { it.model })
-        assertEquals(expected, TierLaneSelector.selectWorkerLanes(all, requireVision = true, hasImage = true, estimatedChars = 800).map { it.model })
-        assertEquals(expected, TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 14_000).map { it.model })
+        // Planner, screenshot, and heavy context -> strongest Gemini strictly first
+        assertEquals(strongestFirst, TierLaneSelector.selectPlannerLanes(all, strictVision = true).map { it.model })
+        assertEquals(strongestFirst, TierLaneSelector.selectWorkerLanes(all, requireVision = true, hasImage = true, estimatedChars = 800).map { it.model })
+        assertEquals(strongestFirst, TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 14_000).map { it.model })
+
+        // Compact Tree-only routine click -> fastest accurate Gemini (3.5 Flash-Lite) first
+        assertEquals(fastAccurateTreeOrder, TierLaneSelector.selectWorkerLanes(all, requireVision = false, hasImage = false, estimatedChars = 800).map { it.model })
+    }
+
+    @Test fun keyProbeUrlBuildsZeroTokenEndpoints() {
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            FailoverPolicy.keyProbeUrl("https://generativelanguage.googleapis.com/v1beta/openai")
+        )
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            FailoverPolicy.keyProbeUrl("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+        )
+        assertEquals(
+            "https://openrouter.ai/api/v1/auth/key",
+            FailoverPolicy.keyProbeUrl("https://openrouter.ai/api/v1")
+        )
+        assertEquals(
+            "https://api.groq.com/openai/v1/models",
+            FailoverPolicy.keyProbeUrl("https://api.groq.com/openai/v1")
+        )
     }
 
     @Test fun decisionProtocolBuildsPayloadsAndParsesNoulProbability() {

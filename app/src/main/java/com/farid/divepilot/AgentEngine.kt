@@ -293,7 +293,7 @@ class AgentEngine(
                 if (wantScreenshot && capture == null && screenElems.isNotEmpty()) {
                     log("ℹ️ Screen capture বন্ধ — Accessibility Tree দিয়েই চেষ্টা করছি")
                 }
-                val usedPlannerThisStep = forcePlannerNext || loopGuard.isStuck || consecutiveNoChange >= 2
+                val usedPlannerThisStep = forcePlannerNext || loopGuard.isStuck || consecutiveNoChange >= 1
                 forceScreenshot = false
                 forcePlannerNext = false
 
