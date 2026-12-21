@@ -163,6 +163,29 @@ class PilotAccessibilityService : AccessibilityService() {
         return false
     }
 
+    /** Tap the visible Send button in chat apps, or fall back to IME enter/search (non-blocking). */
+    fun clickSendOrEnter(imeFallback: () -> Boolean = { false }) {
+        val btn = SendButtonMatcher.findSendButton(screenElements())
+        if (btn != null) {
+            val (w, h) = realScreenSize()
+            val tx = btn.cx * w / 1000
+            val ty = btn.cy * h / 1000
+            val touchFirst = TapStrategy.preferTouchGesture(currentPackage, isInsideWebViewAt(tx, ty))
+            if (!touchFirst && clickAt(tx, ty)) return
+            val runTap = {
+                tap(tx.toFloat(), ty.toFloat(), longPress = false) { ok ->
+                    if (!ok && (!touchFirst || !clickAt(tx, ty))) {
+                        if (!enter()) imeFallback()
+                    }
+                }
+            }
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) runTap()
+            else android.os.Handler(android.os.Looper.getMainLooper()).post(runTap)
+            return
+        }
+        if (!enter()) imeFallback()
+    }
+
     /** Move text cursor left/right on the focused editable node (never touches password fields). */
     fun moveCursor(delta: Int): Boolean {
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false

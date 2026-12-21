@@ -132,6 +132,8 @@ class DivePilotImeService : InputMethodService() {
 
     private val phoneticBuffer = StringBuilder()
     private var aiReplies: List<String> = emptyList()
+    private var selectedAiIdx = 0
+    private var insertedAiReply = ""
     private var aiLoading = false
     private var aiStatusHint = ""
 
@@ -158,6 +160,8 @@ class DivePilotImeService : InputMethodService() {
         instance = this
         clearComposingOnly()
         aiReplies = emptyList()
+        selectedAiIdx = 0
+        insertedAiReply = ""
         aiLoading = false
         aiStatusHint = ""
         val opts = info?.imeOptions ?: 0
@@ -315,21 +319,41 @@ class DivePilotImeService : InputMethodService() {
         }
 
         if (aiReplies.isNotEmpty()) {
-            aiReplies.forEach { reply ->
-                strip.addView(stripChip(reply, "#112238", "#E2E8F0", maxWidthDp = 240) {
-                    commitTextDirect(reply)
-                    aiReplies = emptyList()
+            aiReplies.forEachIndexed { idx, reply ->
+                val isSelected = insertedAiReply == reply && idx == selectedAiIdx
+                val label = if (isSelected) "✓ $reply" else reply
+                val bg = if (isSelected) "#0F4C5C" else "#112238"
+                val fg = if (isSelected) "#ECFEFF" else "#E2E8F0"
+                strip.addView(stripChip(label, bg, fg, maxWidthDp = 240) {
+                    if (insertedAiReply != reply) {
+                        val ic = currentInputConnection
+                        if (ic != null && insertedAiReply.isNotEmpty()) {
+                            val before = ic.getTextBeforeCursor(insertedAiReply.length, 0)?.toString()
+                            if (before == insertedAiReply) {
+                                ic.deleteSurroundingText(insertedAiReply.length, 0)
+                            }
+                        }
+                        commitTextDirect(reply)
+                        insertedAiReply = reply
+                    }
+                    selectedAiIdx = idx
                     rebuildSuggestionStrip()
                 })
             }
             strip.addView(stripChip("📤 পাঠান", "#0D9488", "#042F2E") {
-                val top = aiReplies.firstOrNull()
-                if (!top.isNullOrBlank()) {
-                    commitTextDirect(top)
-                    aiReplies = emptyList()
-                    rebuildSuggestionStrip()
+                val chosen = aiReplies.getOrNull(selectedAiIdx) ?: aiReplies.firstOrNull()
+                if (!chosen.isNullOrBlank() && insertedAiReply != chosen) {
+                    commitTextDirect(chosen)
                 }
-                performEnterOrSearch()
+                aiReplies = emptyList()
+                selectedAiIdx = 0
+                insertedAiReply = ""
+                rebuildSuggestionStrip()
+                mainHandler.postDelayed({
+                    val a11y = PilotAccessibilityService.instance
+                    if (a11y != null) a11y.clickSendOrEnter { performEnterOrSearch() }
+                    else performEnterOrSearch()
+                }, 60L)
             })
             strip.addView(stripChip("🔄", "#1E293B", "#94A3B8") {
                 fetchContextReplies()
@@ -670,6 +694,8 @@ class DivePilotImeService : InputMethodService() {
         val seq = replySeq.incrementAndGet()
         aiLoading = true
         aiStatusHint = ""
+        selectedAiIdx = 0
+        insertedAiReply = ""
         updateModeBadge()
         rebuildSuggestionStrip()
 
@@ -684,6 +710,8 @@ class DivePilotImeService : InputMethodService() {
                 if (replySeq.get() != seq || rootLayout == null) return@post
                 aiLoading = false
                 aiReplies = replies
+                selectedAiIdx = 0
+                insertedAiReply = ""
                 updateModeBadge()
                 rebuildSuggestionStrip()
             }

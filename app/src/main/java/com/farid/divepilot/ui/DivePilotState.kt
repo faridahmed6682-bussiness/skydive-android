@@ -42,7 +42,7 @@ data class DivePilotUiState(
     val liveStatusLabel: String = "fallback recognizer/TTS",
     val running: Boolean = false,
     val activeStep: Int = 0,
-    val activeMaxSteps: Int = 25,
+    val activeMaxSteps: Int = 0,
     val activePhase: String = "",
     val activeGoal: String = "",
 

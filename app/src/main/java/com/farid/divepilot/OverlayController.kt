@@ -42,6 +42,8 @@ class OverlayController(private val context: Context) {
     private var takeoverCard: LinearLayout? = null
     private var debugOverlayView: DebugElementsView? = null
     private var cursorBar: LinearLayout? = null
+    private var cursorBarParams: WindowManager.LayoutParams? = null
+    private var floatingReplyStrip: android.widget.HorizontalScrollView? = null
 
     var onBubbleTap: (() -> Unit)? = null
     var onStop: (() -> Unit)? = null
@@ -49,6 +51,8 @@ class OverlayController(private val context: Context) {
     var onCursorRight: (() -> Unit)? = null
     var onCursorBackspace: (() -> Unit)? = null
     var onCursorEnter: (() -> Unit)? = null
+    var onCursorAiReply: (() -> Unit)? = null
+    var onCursorAiChipSelected: ((reply: String, autoSend: Boolean, alreadyInserted: Boolean) -> Unit)? = null
     var onCursorBarClose: (() -> Unit)? = null
 
     fun canDraw(): Boolean = AndroidSettings.canDrawOverlays(context)
@@ -165,6 +169,7 @@ class OverlayController(private val context: Context) {
             debugOverlayView?.visibility = View.INVISIBLE
             bubble?.visibility = View.INVISIBLE
             cursorBar?.visibility = View.INVISIBLE
+            floatingReplyStrip?.visibility = View.INVISIBLE
             pointer?.visibility = View.INVISIBLE
             return
         }
@@ -174,6 +179,7 @@ class OverlayController(private val context: Context) {
             debugOverlayView?.visibility = View.INVISIBLE
             bubble?.visibility = View.INVISIBLE
             cursorBar?.visibility = View.INVISIBLE
+            floatingReplyStrip?.visibility = View.INVISIBLE
             pointer?.visibility = View.INVISIBLE
             latch.countDown()
         }
@@ -186,6 +192,7 @@ class OverlayController(private val context: Context) {
         main.post {
             bubble?.visibility = View.VISIBLE
             cursorBar?.visibility = View.VISIBLE
+            floatingReplyStrip?.visibility = View.VISIBLE
             debugOverlayView?.visibility = View.VISIBLE
             statusPill?.visibility = View.VISIBLE
             pointer?.visibility = View.VISIBLE
@@ -875,6 +882,7 @@ class OverlayController(private val context: Context) {
                 }
             }
             bar.addView(dragHandle)
+            bar.addView(padBtn("✨", "#2DD4BF", "চ্যাট দেখে AI রিপ্লাই") { onCursorAiReply?.invoke() })
             bar.addView(padBtn("←", "#E2E8F0", "কার্সর বামে", repeatable = true) { onCursorLeft?.invoke() })
             bar.addView(padBtn("→", "#E2E8F0", "কার্সর ডানে", repeatable = true) { onCursorRight?.invoke() })
             bar.addView(padBtn("⌫", "#FB7185", "মুছুন", repeatable = true) { onCursorBackspace?.invoke() })
@@ -884,19 +892,142 @@ class OverlayController(private val context: Context) {
                 hideCursorBarNow()
                 onCursorBarClose?.invoke()
             })
-            try { wm.addView(bar, p); cursorBar = bar } catch (_: Exception) {}
+            try {
+                wm.addView(bar, p)
+                cursorBar = bar
+                cursorBarParams = p
+            } catch (_: Exception) {}
         }
     }
 
+    /** Show contextual Bangla/English AI reply chips right above the Floating Bar without stealing focus. */
+    fun showFloatingReplies(
+        replies: List<String>,
+        loading: Boolean = false,
+        statusNote: String = ""
+    ) {
+        main.post {
+            hideFloatingRepliesNow()
+            if (!canDraw()) return@post
+            val scroll = android.widget.HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                elevation = dp(10).toFloat()
+            }
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(22).toFloat()
+                    setColor(Color.parseColor("#F20B1628"))
+                    setStroke(dp(1), Color.parseColor("#662DD4BF"))
+                }
+            }
+            fun chip(
+                label: String,
+                bgHex: String,
+                fgHex: String,
+                onClick: () -> Unit
+            ): TextView = TextView(context).apply {
+                text = label
+                setTextColor(Color.parseColor(fgHex))
+                textSize = 12.5f
+                setSingleLine(true)
+                maxWidth = dp(230)
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER_VERTICAL
+                minHeight = dp(48)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor(bgHex))
+                    setStroke(dp(1), Color.parseColor("#243A59"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(48)
+                ).apply { marginStart = dp(3); marginEnd = dp(3) }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onClick()
+                }
+            }
+
+            if (loading) {
+                row.addView(chip("⏳ চ্যাট পড়ে রিপ্লাই তৈরি হচ্ছে…", "#0F1A2E", "#38BDF8") {})
+            } else if (statusNote.isNotBlank()) {
+                row.addView(chip(statusNote, "#1E293B", "#FBBF24") { hideFloatingRepliesNow() })
+            } else {
+                var selectedIdx = 0
+                var insertedText = ""
+                val chipViews = ArrayList<TextView>(replies.size)
+                replies.forEachIndexed { idx, reply ->
+                    lateinit var tv: TextView
+                    tv = chip(reply, "#112238", "#E2E8F0") {
+                        val wasInserted = insertedText == reply
+                        if (!wasInserted) {
+                            onCursorAiChipSelected?.invoke(reply, false, false)
+                            insertedText = reply
+                        }
+                        selectedIdx = idx
+                        chipViews.forEachIndexed { i, v ->
+                            val active = i == idx
+                            v.text = if (active) "✓ ${replies[i]}" else replies[i]
+                            v.setTextColor(Color.parseColor(if (active) "#ECFEFF" else "#E2E8F0"))
+                            (v.background as? GradientDrawable)?.setColor(
+                                Color.parseColor(if (active) "#0F4C5C" else "#112238")
+                            )
+                        }
+                    }
+                    chipViews.add(tv)
+                    row.addView(tv)
+                }
+                if (replies.isNotEmpty()) {
+                    row.addView(chip("📤 পাঠান", "#0D9488", "#042F2E") {
+                        val chosen = replies.getOrNull(selectedIdx) ?: replies.first()
+                        onCursorAiChipSelected?.invoke(chosen, true, insertedText == chosen)
+                    })
+                }
+                row.addView(chip("×", "#1E293B", "#94A3B8") { hideFloatingRepliesNow() })
+            }
+
+            scroll.addView(row)
+            val barBottomY = cursorBarParams?.y ?: dp(96)
+            val barHeight = cursorBar?.height?.takeIf { it > 0 } ?: dp(56)
+            val maxW = (context.resources.displayMetrics.widthPixels - dp(20)).coerceAtLeast(dp(220))
+            val rp = params(maxW, WindowManager.LayoutParams.WRAP_CONTENT, focusable = false).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = barBottomY + barHeight + dp(8)
+            }
+            try {
+                wm.addView(scroll, rp)
+                floatingReplyStrip = scroll
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun hideFloatingRepliesNow() {
+        floatingReplyStrip?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        floatingReplyStrip = null
+    }
+
+    fun hideFloatingReplies() = main.post { hideFloatingRepliesNow() }
+
     private fun hideCursorBarNow() {
+        hideFloatingRepliesNow()
         cursorBar?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         cursorBar = null
+        cursorBarParams = null
     }
 
     fun hideCursorBar() = main.post { hideCursorBarNow() }
 
     fun setCursorBarVisible(visible: Boolean) {
-        main.post { cursorBar?.visibility = if (visible) View.VISIBLE else View.INVISIBLE }
+        main.post {
+            val vis = if (visible) View.VISIBLE else View.INVISIBLE
+            cursorBar?.visibility = vis
+            floatingReplyStrip?.visibility = vis
+        }
     }
 
     private class DebugElementsView(context: Context) : View(context) {

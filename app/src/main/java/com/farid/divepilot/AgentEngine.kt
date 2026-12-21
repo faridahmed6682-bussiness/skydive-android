@@ -55,7 +55,7 @@ class AgentEngine(
         ModelClient.cancelActive()
         overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval(); overlay.hideTakeover(); overlay.hideDebugElements()
         overlay.showStatus("🛑 থামানো হয়েছে", showStop = false)
-        onStepUpdate(0, settings.maxSteps, "থামানো হয়েছে", "idle")
+        onStepUpdate(0, 0, "থামানো হয়েছে", "idle")
         log("🛑 STOP — কাজ থামানো হয়েছে")
         speak("থামিয়ে দিলাম")
         main.postDelayed({ overlay.hideStatus() }, 1600)
@@ -180,19 +180,18 @@ class AgentEngine(
                 }
             }
             overlay.showStatus("🪂 ভাবছি…", showStop = true)
-            val maxSteps = settings.maxSteps
             var plan = HierarchicalPlanner.decompose(goal)
             if (plan.isMultiStep) {
                 log("🧭 Plan (${plan.subgoals.size} ধাপ): ${plan.subgoals.joinToString(" → ")}")
             }
-            onStepUpdate(resumeStep, maxSteps, goal, plan.activeSubgoal?.take(28) ?: "ভাবছি…")
-            val endStep = resumeStep - 1 + maxSteps
+            onStepUpdate(resumeStep, 0, goal, plan.activeSubgoal?.take(28) ?: "ভাবছি…")
             val loopGuard = ActionLoopGuard()
             var forceScreenshot = false
             var lastNoChange = false
             var consecutiveNoChange = 0
             var noCaptureNeedShotCount = 0
-            for (step in resumeStep..endStep) {
+            var step = resumeStep
+            while (!stopRequested) {
                 currentStep = step
                 if (stopRequested) return
                 val a11y = PilotAccessibilityService.instance
@@ -234,8 +233,8 @@ class AgentEngine(
                     w = size.first; h = size.second
                     if (settings.debugOverlay) overlay.showDebugElements(combinedElems)
                     val phaseLabel = plan.activeSubgoal?.let { "⚡ ${it.take(24)}" } ?: "দ্রুত দেখছি…"
-                    overlay.showStatus("ধাপ $step/$endStep", showStop = true)
-                    onStepUpdate(step, endStep, goal, phaseLabel)
+                    overlay.showStatus("ধাপ $step", showStop = true)
+                    onStepUpdate(step, 0, goal, phaseLabel)
                 } else {
                     if (capture == null) {
                         fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
@@ -291,8 +290,8 @@ class AgentEngine(
                     }
                     if (settings.debugOverlay && !blackFrame) overlay.showDebugElements(combinedElems)
                     val phaseLabel = plan.activeSubgoal?.let { "🪂 ${it.take(24)}" } ?: "স্ক্রিন দেখছি…"
-                    overlay.showStatus("ধাপ $step/$endStep", showStop = true)
-                    onStepUpdate(step, endStep, goal, phaseLabel)
+                    overlay.showStatus("ধাপ $step", showStop = true)
+                    onStepUpdate(step, 0, goal, phaseLabel)
                 }
                 val tokenSaver = settings.tokenSaverEnabled
                 val uiPayload = if (tokenSaver) {
@@ -375,7 +374,7 @@ class AgentEngine(
                     }
                 }
                 if (action.subgoal.isNotBlank()) {
-                    onStepUpdate(step, endStep, goal, action.subgoal.take(30))
+                    onStepUpdate(step, 0, goal, action.subgoal.take(30))
                 }
                 if (action.action == "need_screenshot") {
                     if (b64 == null) {
@@ -383,19 +382,22 @@ class AgentEngine(
                             noCaptureNeedShotCount = 0
                             forceScreenshot = true
                             log("🖼️ Visual info লাগবে — SoM screenshot নিয়ে আবার দেখছি$timingTag")
+                            step++
                             continue
                         } else {
                             noCaptureNeedShotCount++
-                            if (noCaptureNeedShotCount >= 2) {
+                            if (noCaptureNeedShotCount >= 3) {
                                 fail("স্ক্রিনশট ছাড়া এই স্ক্রিন বোঝা যাচ্ছে না — app থেকে 'Screen চালু' করে আবার দিন")
                                 return
                             }
-                            history.add("Screen capture is OFF (no screenshot available). Choose the best action from the UI tree elements, scroll, back, or return ask if impossible.")
+                            history.add("Screen capture is OFF (no screenshot available). Choose the best action from the UI tree elements, scroll, back, or try another control.")
                             log("⚠️ Screen capture বন্ধ — Tree থেকেই বিকল্প চেষ্টা করছি")
+                            step++
                             continue
                         }
                     } else {
                         history.add("screenshot was already attached; pick the best visible action")
+                        step++
                         continue
                     }
                 }
@@ -408,7 +410,11 @@ class AgentEngine(
                         log("🔁 একই tap-এ স্ক্রিন বদলায়নি — বিকল্প বাটন/স্ক্রল চেষ্টা করবে")
                     }
                     LoopVerdict.STOP_STUCK -> {
-                        fail("একই ধাপে স্ক্রিন বদলাচ্ছে না — থামলাম, নিজে দেখুন"); return
+                        loopGuard.reset()
+                        forceScreenshot = CaptureService.instance != null
+                        history.add("CRITICAL LOOP RECOVERY: previous approach stalled several times. " +
+                            "Do NOT repeat that tap. Completely change strategy NOW — scroll down/up, press back, dismiss popups, or pick another control.")
+                        log("🔄 আটকে যাচ্ছিল — নতুন উপায়ে চালিয়ে যাচ্ছি")
                     }
                     LoopVerdict.OK -> {}
                 }
@@ -419,6 +425,7 @@ class AgentEngine(
                 ) {
                     history.add("invalid coordinates for ${action.action}; use screen element centre")
                     log("⚠️ Model ভুল জায়গা দিয়েছে — আবার দেখছি")
+                    step++
                     continue
                 }
                 when (action.action) {
@@ -449,7 +456,7 @@ class AgentEngine(
                     }
                     "takeover" -> {
                         log("🖐️ Human Takeover: ${action.reason.ifBlank { "এই ধাপটি নিজে করুন" }}")
-                        onStepUpdate(step, endStep, goal, "Human Takeover অপেক্ষা করছে…")
+                        onStepUpdate(step, 0, goal, "Human Takeover অপেক্ষা করছে…")
                         overlay.showStatus("🖐️ নিজে সম্পন্ন করুন…", showStop = true)
                         speak("এই ধাপটা আপনি নিজে করে চালিয়ে যাও চাপুন")
                         val resumed = awaitTakeover(action.reason)
@@ -466,12 +473,14 @@ class AgentEngine(
                         history.add("human takeover completed by user — re-observe the updated screen")
                         forceScreenshot = true
                         lastNoChange = false
+                        step++
                         continue
                     }
                     "wait" -> {
                         overlay.showStatus("⏳ অপেক্ষা…", showStop = true)
                         history.add("wait: ${action.reason}")
-                        Thread.sleep(900)
+                        Thread.sleep(1100)
+                        step++
                         continue
                     }
                 }
@@ -637,8 +646,8 @@ class AgentEngine(
                     log("⚠️ ধাপটা কাজ করেনি, আবার দেখছি…")
                     Thread.sleep(120)
                 }
+                step++
             }
-            fail("ধাপের limit শেষ — কাজ অসম্পূর্ণ থাকতে পারে")
         } finally {
             if (outcome == "done" || outcome == "stopped") {
                 try { checkpoints.clear() } catch (_: Exception) {}
@@ -653,7 +662,7 @@ class AgentEngine(
             overlay.hidePointer()
             overlay.hideTakeover()
             overlay.hideDebugElements()
-            onStepUpdate(0, settings.maxSteps, "", "idle")
+            onStepUpdate(0, 0, "", "idle")
             try { onFinished() } catch (_: Exception) {}
         }
     }

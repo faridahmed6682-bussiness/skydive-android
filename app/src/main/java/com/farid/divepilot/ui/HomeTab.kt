@@ -188,7 +188,11 @@ fun HomeTab(
                             color = PilotCyan
                         )
                         Text(
-                            text = "ধাপ ${state.activeStep}/${state.activeMaxSteps.coerceAtLeast(1)}",
+                            text = if (state.activeMaxSteps > 0) {
+                                "ধাপ ${state.activeStep}/${state.activeMaxSteps}"
+                            } else {
+                                "ধাপ ${state.activeStep} • চলমান"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = PilotMuted
                         )
@@ -201,17 +205,28 @@ fun HomeTab(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    LinearProgressIndicator(
-                        progress = {
-                            (state.activeStep.toFloat() / state.activeMaxSteps.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                        color = PilotCyan,
-                        trackColor = CockpitBorder
-                    )
+                    if (state.activeMaxSteps > 0) {
+                        LinearProgressIndicator(
+                            progress = {
+                                (state.activeStep.toFloat() / state.activeMaxSteps).coerceIn(0f, 1f)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = PilotCyan,
+                            trackColor = CockpitBorder
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = PilotCyan,
+                            trackColor = CockpitBorder
+                        )
+                    }
                     Button(
                         onClick = actions.onStopAll,
                         colors = ButtonDefaults.buttonColors(
@@ -410,8 +425,8 @@ fun HomeTab(
                 )
                 ToggleRow(
                     icon = Icons.Rounded.Keyboard,
-                    title = "Floating Mini Cursor Bar",
-                    subtitle = "IME না বদলেও স্ক্রিনে ← → ⌫ ⏎ ও Mic প্যাড দেখাবে",
+                    title = "Floating Cursor + AI চ্যাট Bar",
+                    subtitle = "IME না বদলেও অন্য অ্যাপে ✨ AI রিপ্লাই ও ← → ⌫ ⏎ ভাসমান বার দেখাবে",
                     checked = state.showCursorBar,
                     onCheckedChange = actions.onShowCursorBarChange,
                     testTag = "show_cursor_bar_switch"

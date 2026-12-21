@@ -304,3 +304,46 @@ object ChatContextAnalyzer {
         }
     }
 }
+
+/**
+ * Pure JVM-testable helper to locate the active chat composer's Send button
+ * (used by "📤 পাঠান" one-tap send when IME_ACTION_ENTER only inserts a newline).
+ */
+object SendButtonMatcher {
+    private val exactSendLabels = setOf(
+        "send", "send message", "পাঠান", "সেন্ড", "মেসেজ পাঠান", "submit", "reply", "উত্তর দিন"
+    )
+    private val sendWords = listOf("send", "পাঠান", "সেন্ড")
+    private val blockedWords = listOf(
+        "voice", "audio", "mic", "record", "ভয়েস", "অডিও",
+        "attach", "camera", "gallery", "emoji", "sticker", "gif",
+        "money", "pay", "payment", "transfer", "টাকা", "পেমেন্ট",
+        "delete", "remove", "মুছে"
+    )
+
+    fun findSendButton(elements: List<ScreenElement>): ScreenElement? {
+        return elements
+            .asSequence()
+            .filter { el ->
+                el.kind == "button" &&
+                    el.cy in 350..975 &&
+                    !"disabled".let { it in el.state.lowercase() }
+            }
+            .mapNotNull { el ->
+                val labelLow = el.label.trim().lowercase()
+                val resLow = el.resId.trim().lowercase()
+                val combined = "$labelLow $resLow"
+                if (blockedWords.any { it in combined }) return@mapNotNull null
+
+                val score = when {
+                    labelLow in exactSendLabels -> 100
+                    sendWords.any { Regex("(?<![a-z])$it(?![a-z])").containsMatchIn(labelLow) || (it.any { c -> c.code > 127 } && it in labelLow) } -> 80
+                    "send" in resLow -> 70
+                    else -> 0
+                }
+                if (score <= 0) null else (el to (score * 1000 + el.cx))
+            }
+            .maxByOrNull { it.second }
+            ?.first
+    }
+}

@@ -33,8 +33,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -278,6 +284,26 @@ fun SetupTab(
                                 .testTag("setup_ime_picker_btn")
                         ) { Text("কীবোর্ড বাছুন") }
                     }
+                }
+                if (state.imeEnabled) {
+                    var testDraft by remember { mutableStateOf("") }
+                    OutlinedTextField(
+                        value = testDraft,
+                        onValueChange = { testDraft = it },
+                        label = { Text("এখানেই কীবোর্ড টেস্ট করুন (বাংলা / EN)") },
+                        placeholder = { Text("ট্যাপ করে DivePilot Keyboard দিয়ে লিখুন…") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = PilotCyan,
+                            unfocusedBorderColor = CockpitBorder,
+                            focusedContainerColor = CockpitSurfaceHigh,
+                            unfocusedContainerColor = CockpitSurfaceHigh
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("setup_ime_test_input")
+                    )
                 }
             }
         }

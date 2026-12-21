@@ -86,7 +86,7 @@ class MainActivity : ComponentActivity() {
                     it.copy(
                         running = engine.isRunning(),
                         activeStep = step,
-                        activeMaxSteps = maxSteps.coerceAtLeast(1),
+                        activeMaxSteps = maxSteps.coerceAtLeast(0),
                         activeGoal = detail,
                         activePhase = phase
                     )
@@ -125,6 +125,33 @@ class MainActivity : ComponentActivity() {
             val ok = PilotAccessibilityService.instance?.enter() == true ||
                 DivePilotImeService.instance?.performEnterOrSearch() == true
             if (!ok) showCursorUnsupportedHint()
+        }
+        overlay.onCursorAiReply = {
+            fetchFloatingBarReplies()
+        }
+        overlay.onCursorAiChipSelected = { reply, autoSend, alreadyInserted ->
+            if (autoSend) overlay.hideFloatingReplies()
+            val a11y = PilotAccessibilityService.instance
+            if (a11y?.focusedIsPassword() == true) {
+                overlay.hideFloatingReplies()
+                toast("🔒 পাসওয়ার্ড ফিল্ডে লেখা যাবে না")
+            } else {
+                val ok = if (alreadyInserted) true
+                else DivePilotImeService.instance?.commitAgentText(reply) == true ||
+                    a11y?.typeText(reply) == true
+                if (!ok) {
+                    toast("আগে মেসেজ লেখার বক্সে ট্যাপ করুন")
+                } else if (autoSend && !SafetyGate.needsApproval(AgentAction("type", text = reply), reply)) {
+                    window.decorView.postDelayed({
+                        val svc = PilotAccessibilityService.instance
+                        if (svc != null) {
+                            svc.clickSendOrEnter { DivePilotImeService.instance?.performEnterOrSearch() == true }
+                        } else {
+                            DivePilotImeService.instance?.performEnterOrSearch()
+                        }
+                    }, 90L)
+                }
+            }
         }
         overlay.onCursorBarClose = {
             settings.showCursorBar = false
@@ -262,6 +289,8 @@ class MainActivity : ComponentActivity() {
         overlay.onCursorRight = null
         overlay.onCursorBackspace = null
         overlay.onCursorEnter = null
+        overlay.onCursorAiReply = null
+        overlay.onCursorAiChipSelected = null
         overlay.onCursorBarClose = null
 
         val sessionActive = engine.isRunning() || liveActive || live?.isActive() == true || trainingActive
@@ -949,11 +978,35 @@ class MainActivity : ComponentActivity() {
         if (now - lastCursorHintMs < 4000L) return
         lastCursorHintMs = now
         val msg = if (DivePilotImeService.instance == null) {
-            "এই টেক্সট বক্সে কার্সর কাজ করতে Setup থেকে Agent Keyboard বাছুন"
+            "এই টেক্সট বক্সে কার্সর কাজ করতে Setup থেকে DivePilot Keyboard বাছুন"
         } else {
             "কোনো টেক্সট বক্স ফোকাস করা নেই"
         }
         toast(msg)
+    }
+
+    private fun fetchFloatingBarReplies() {
+        val a11y = PilotAccessibilityService.instance
+        if (a11y == null) {
+            overlay.showFloatingReplies(emptyList(), statusNote = "⚠️ আগে Accessibility চালু করুন")
+            return
+        }
+        if (a11y.focusedIsPassword()) {
+            overlay.showFloatingReplies(emptyList(), statusNote = "🔒 পাসওয়ার্ড ফিল্ড — AI রিপ্লাই বন্ধ")
+            return
+        }
+        overlay.showFloatingReplies(emptyList(), loading = true)
+        Thread {
+            val elems = try { a11y.screenElements() } catch (_: Exception) { emptyList() }
+            val digest = ChatContextAnalyzer.extractThread(elems)
+            val replies = try {
+                ModelClient.generateChatReplies(settings.lanes(), digest)
+            } catch (_: Exception) {
+                ChatContextAnalyzer.offlineFallbackReplies(digest)
+            }
+            if (isDestroyed || isFinishing) return@Thread
+            overlay.showFloatingReplies(replies)
+        }.apply { name = "divepilot-bar-reply"; start() }
     }
 
     private fun startListening() {

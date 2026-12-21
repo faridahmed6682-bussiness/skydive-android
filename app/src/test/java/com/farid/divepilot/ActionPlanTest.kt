@@ -410,6 +410,22 @@ class AgentIntelligenceTest {
         assertEquals(LoopVerdict.OK, guard.evaluate(tapSame, "stuck_sig", lastStepNoChange = true))
         guard.onStepResult(noChange = true)
         assertEquals(LoopVerdict.STOP_STUCK, guard.evaluate(tapSame, "stuck_sig", lastStepNoChange = true))
+
+        // Resetting must clear stuck streak cleanly for unlimited autonomous recovery.
+        guard.reset()
+        assertFalse(guard.isStuck)
+        assertEquals(LoopVerdict.OK, guard.evaluate(tapSame, "new_sig", lastStepNoChange = false))
+    }
+
+    @Test fun sendButtonMatcherPrefersComposerSendAndIgnoresVoiceOrMoney() {
+        val voice = ScreenElement("e1", "button", "Voice message", 920, 910, 860, 870, 980, 950, resId = "voice_note_btn")
+        val pay = ScreenElement("e2", "button", "Send money", 880, 910, 820, 870, 940, 950, resId = "send_money_btn")
+        val send = ScreenElement("e3", "button", "পাঠান", 930, 920, 870, 880, 990, 960, resId = "send")
+        assertEquals("e3", SendButtonMatcher.findSendButton(listOf(voice, pay, send))?.id)
+
+        val enSend = ScreenElement("e4", "button", "Send", 925, 900, 870, 860, 980, 940)
+        assertEquals("e4", SendButtonMatcher.findSendButton(listOf(voice, enSend))?.id)
+        assertNull(SendButtonMatcher.findSendButton(listOf(voice, pay)))
     }
 
     @Test fun windowFilterExcludesOwnOverlayAndThinSystemBars() {

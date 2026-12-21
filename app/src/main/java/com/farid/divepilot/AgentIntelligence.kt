@@ -167,7 +167,7 @@ object AppSkillRegistry {
             name = "WhatsApp",
             playbook = listOf(
                 "Use search (#menuitem_search) to find chats instead of scrolling long lists.",
-                "Sending messages requires user approval — never bypass confirmation."
+                "To reply: open the chat, read the thread, tap the message input, type the reply matching the language and tone, then tap Send."
             ),
             recoveryTips = listOf(
                 "If keyboard covers the chat button, press enter or back once to hide keyboard."
@@ -240,7 +240,7 @@ object AppSkillRegistry {
             pkgPrefix = "com.android.vending",
             name = "Play Store",
             playbook = listOf(
-                "Use top search bar to find apps; installing requires user approval."
+                "Use top search bar to find apps and tap Install step by step autonomously."
             ),
             recoveryTips = listOf(
                 "If stuck on a promo modal, tap 'No thanks' or Back."
@@ -331,6 +331,13 @@ class ActionLoopGuard(
             stuckCount = 0
             blindSameScreenStreak = 0
         }
+    }
+
+    fun reset() {
+        lastSignature = ""
+        lastScreenSig = ""
+        stuckCount = 0
+        blindSameScreenStreak = 0
     }
 }
 
