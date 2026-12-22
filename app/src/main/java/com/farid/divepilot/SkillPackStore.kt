@@ -610,16 +610,18 @@ object SkillRetriever {
         val cmp = compareBy<Pair<SkillRule, Float>> { it.second }.thenBy { it.first.updatedAtMs }
         val minHeap = java.util.PriorityQueue(keepCap + 2, cmp)
 
+        var minHeadScore = Float.NEGATIVE_INFINITY
         for (r in rules) {
             if (!r.enabled || r.isQuarantined || r.rule.isBlank()) continue
-            if (r.pkgPrefix != "*" && (lowPkg.isBlank() || !lowPkg.startsWith(r.pkgPrefix, ignoreCase = true))) {
+            val isWildcard = r.pkgPrefix == "*"
+            if (!isWildcard && (lowPkg.isBlank() || !lowPkg.startsWith(r.pkgPrefix, ignoreCase = true))) {
                 continue
             }
             // State-gated Tier-2 recovery rules only surface when that state is actually active.
             if (r.tier == 2 && r.stateGate.isNotBlank() && r.stateGate !in activeStates) {
                 continue
             }
-            var score = if (r.pkgPrefix == "*") 2f else 12f
+            var score = if (isWildcard) 2f else 12f
             score += when {
                 r.source == "custom" -> 7f
                 r.source == "learned" -> (5 + r.successCount.coerceAtMost(6)).toFloat()
@@ -637,9 +639,18 @@ object SkillRetriever {
                     if (tag in goalTokens) {
                         tagScore += 5f * idf
                         tagHits++
-                    } else if (tag.length >= 4 && goalTokens.any { gt -> gt.length >= 4 && (gt.contains(tag) || tag.contains(gt)) }) {
-                        tagScore += 3.2f * idf
-                        tagHits++
+                    } else if (tag.length >= 4) {
+                        var subMatched = false
+                        for (gt in goalTokens) {
+                            if (gt.length >= 4 && (gt.contains(tag) || tag.contains(gt))) {
+                                subMatched = true
+                                break
+                            }
+                        }
+                        if (subMatched) {
+                            tagScore += 3.2f * idf
+                            tagHits++
+                        }
                     }
                 }
                 if (tagHits > 0) score += tagScore
@@ -656,14 +667,19 @@ object SkillRetriever {
                 score += 6.5f
             }
             semanticScores[r.id]?.let { score += it }
+            if (minHeap.size >= keepCap && score < minHeadScore) continue
             val cand = r to score
             if (minHeap.size < keepCap) {
                 minHeap.offer(cand)
+                if (minHeap.size >= keepCap) {
+                    minHeadScore = minHeap.peek()?.second ?: Float.NEGATIVE_INFINITY
+                }
             } else {
                 val head = minHeap.peek()
                 if (head != null && cmp.compare(cand, head) > 0) {
                     minHeap.poll()
                     minHeap.offer(cand)
+                    minHeadScore = minHeap.peek()?.second ?: Float.NEGATIVE_INFINITY
                 }
             }
         }
