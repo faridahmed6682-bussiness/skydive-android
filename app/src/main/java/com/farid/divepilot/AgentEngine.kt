@@ -30,6 +30,12 @@ class AgentEngine(
     @Volatile private var stopRequested = true
     private var worker: Thread? = null
     private val pendingSteering = ConcurrentLinkedQueue<String>()
+    private class PrefetchedPrep(
+        val skillBlock: String,
+        val workerBatch: List<AgentAction>? = null,
+        val laneLabel: String = ""
+    )
+    private val prefetcher = SpeculativePrefetcher<PrefetchedPrep>()
 
     fun isRunning(): Boolean = running.get()
 
@@ -38,6 +44,7 @@ class AgentEngine(
         val clean = instruction.trim()
         if (clean.isBlank() || !running.get() || stopRequested) return false
         pendingSteering.add(clean)
+        prefetcher.cancel()
         log("🎙️ লাইভ নির্দেশ গ্রহণ: $clean")
         return true
     }
@@ -76,6 +83,7 @@ class AgentEngine(
         stopRequested = true
         outcome = if (clearCheckpoint) "stopped" else "paused"
         if (clearCheckpoint) checkpoints.clear()
+        prefetcher.cancel()
         ModelClient.cancelActive()
         overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval(); overlay.hideTakeover(); overlay.hideDebugElements()
         uiStatus("🛑 থামানো হয়েছে", showStop = false)
@@ -97,7 +105,9 @@ class AgentEngine(
         var currentStep = resumeStep
         val runStartMs = System.currentTimeMillis()
         val actionCacheFile = java.io.File(context.filesDir, "divepilot-action-cache.json")
+        val autoTier0File = java.io.File(context.filesDir, "divepilot-auto-tier0.json")
         SkydiveActionCache.loadOnce(actionCacheFile)
+        AutoTier0Store.loadOnce(autoTier0File)
         val prewarmLanes = settings.lanes()
         if (prewarmLanes.isNotEmpty()) {
             ModelClient.prewarmEndpoints(prewarmLanes.map { it.baseUrl })
@@ -300,6 +310,7 @@ class AgentEngine(
             var redundantNeedShotCount = 0
             var verifyRejectCount = 0
             var lastVerifySig = ""
+            var handedOffScreen: HandedOffScreen? = null
             var step = resumeStep
             while (!stopRequested) {
                 currentStep = step
@@ -309,7 +320,9 @@ class AgentEngine(
                     fail("Accessibility চালু নেই — Settings থেকে DivePilot চালু করুন"); return
                 }
                 if (!stealth()) overlay.hideMarker()
-                Thread.sleep(if (step == resumeStep) 40 else 15)
+                if (handedOffScreen == null) {
+                    Thread.sleep(if (step == resumeStep) 40 else 15)
+                }
                 if (stopRequested) return
 
                 // Apply any mid-task Live voice steering immediately before capturing/planning next step.
@@ -319,6 +332,8 @@ class AgentEngine(
                     steers.add(s)
                 }
                 if (steers.isNotEmpty()) {
+                    prefetcher.cancel()
+                    handedOffScreen = null
                     steers.forEach { st ->
                         history.add("USER VOICE STEERING (HIGHEST PRIORITY): $st")
                         log("🧭 Steering প্রয়োগ হচ্ছে: $st")
@@ -329,10 +344,19 @@ class AgentEngine(
                 }
 
                 val beforePkg = PilotAccessibilityService.currentPackage
-                val (kbOpenThisStep, kbTopThisStep) = a11y.keyboardBoundsNorm()
-                val screenElems = a11y.screenElements()
+                val liveSeqNow = a11y.currentUiSeq()
+                val reusedFrame = handedOffScreen?.takeIf {
+                    it.isReusable(beforePkg, liveSeqNow, steers.isNotEmpty())
+                }
+                handedOffScreen = null
+                val (kbOpenThisStep, kbTopThisStep) = if (reusedFrame != null) {
+                    reusedFrame.kbOpen to reusedFrame.kbTop
+                } else {
+                    a11y.keyboardBoundsNorm()
+                }
+                val screenElems = reusedFrame?.elements ?: a11y.screenElements()
                 val richTree = TreePolicy.isRichTree(screenElems)
-                val screenSig = TrainingContext.signature(screenElems)
+                val screenSig = reusedFrame?.screenSig ?: TrainingContext.signature(screenElems)
                 val contentApp = TreePolicy.isContentDependentPackage(beforePkg)
                 val wantScreenshot = TreePolicy.shouldCaptureScreenshot(
                     richTree = richTree,
@@ -389,7 +413,12 @@ class AgentEngine(
                         activeTier0SkillId = rule.id
                         activeTier0Rule = rule
                         act
-                    }
+                    } ?: AutoTier0Store.lookup(
+                        pkg = beforePkg,
+                        goal = fastCacheGoal,
+                        liveElements = screenElems,
+                        recentHistory = history
+                    )
                     resolved?.takeUnless { cand ->
                         blacklist.isBlacklisted(screenSig, cand)
                     }
@@ -398,9 +427,11 @@ class AgentEngine(
                 val rawBatch: List<AgentAction>
                 var uiPayload = ""
                 val plannerTier: String
+                var parallelSkillBlock: String? = null
                 if (fastCandidate != null) {
                     val isCacheHit = fastCandidate.reason.startsWith("⚡ ActionCache")
                     val isSkillHit = fastCandidate.reason.startsWith("⚡ SkillExec")
+                    val isAutoTier0Hit = fastCandidate.reason.startsWith("⚡ AutoTier0")
                     if (!isSkillHit) {
                         activeTier0SkillId = null
                         activeTier0Rule = null
@@ -418,12 +449,14 @@ class AgentEngine(
                         isCacheHit -> "ActionCache (0 LLM)"
                         isSkillHit && rawBatch.size > 1 -> "SkillExec Batch (0 LLM)"
                         isSkillHit -> "SkillExec Tier-0 (0 LLM)"
+                        isAutoTier0Hit -> "AutoTier0 (0 LLM)"
                         else -> "Skydive FastPath (0 LLM)"
                     }
                     usedMs = (System.currentTimeMillis() - fastStartMs).coerceAtLeast(1L)
                     plannerTier = when {
                         isCacheHit -> "ActionCache"
                         isSkillHit -> "SkillExec"
+                        isAutoTier0Hit -> "AutoTier0"
                         else -> "Skydive"
                     }
                     TokenTracker.recordZeroLlmHit(850L)
@@ -433,6 +466,7 @@ class AgentEngine(
                         when {
                             isCacheHit -> "⚡ ActionCache ক্লিক"
                             isSkillHit -> "⚡ স্কিল ফাস্ট ক্লিক"
+                            isAutoTier0Hit -> "⚡ অটো-টিয়ার ০ ক্লিক"
                             else -> "⚡ Skydive দ্রুত ক্লিক"
                         }
                     )
@@ -441,6 +475,7 @@ class AgentEngine(
                         val size = a11y.realScreenSize()
                         w = size.first; h = size.second
                         if (!stealth() && settings.debugOverlay) overlay.showDebugElements(combinedElems)
+                        if (!stealth()) overlay.startPointerThinking()
                         val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
                         val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "⚡ ${it.take(22)}" } ?: "দ্রুত দেখছি…")
                         uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
@@ -449,6 +484,36 @@ class AgentEngine(
                         if (capture == null) {
                             fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
                         }
+                        // Overlap skill pack lookup & embedding retrieval with screenshot capture/JPEG encoding.
+                        val visionSkillGoal = plan.activeSubgoal ?: goal
+                        val visionSkillStates = buildSet {
+                            if (kbOpenThisStep) add("keyboard_open")
+                            if (lastNoChange) add("no_change")
+                            if (loopGuard.isStuck) add("stuck")
+                        }
+                        val visionSkillLatch = java.util.concurrent.CountDownLatch(1)
+                        val visionSkillRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+                        Thread({
+                            try {
+                                skillPackStore.ensurePackForApp(beforePkg, visionSkillGoal) { }
+                                visionSkillRef.set(
+                                    AppSkillRegistry.promptFor(
+                                        beforePkg,
+                                        isStuck = loopGuard.isStuck || lastNoChange,
+                                        goal = goal
+                                    ) + skillPackStore.promptBlockWithEmbeddings(
+                                        beforePkg,
+                                        visionSkillGoal,
+                                        settings.geminiKey(),
+                                        liveElements = screenElems,
+                                        activeStates = visionSkillStates
+                                    )
+                                )
+                            } catch (_: Exception) {
+                            } finally {
+                                visionSkillLatch.countDown()
+                            }
+                        }, "divepilot-vision-skills").apply { isDaemon = true; start() }
                         // In stealth mode no chrome/pointer/status pill exists, avoiding capture flicker & delay.
                         val needHideChrome = !stealth() || settings.showBubble
                         if (needHideChrome) overlay.prepareForCapture()
@@ -502,6 +567,10 @@ class AgentEngine(
                             return
                         }
                         if (!stealth() && settings.debugOverlay && !blackFrame) overlay.showDebugElements(combinedElems)
+                        if (!stealth()) overlay.startPointerThinking()
+                        if (visionSkillLatch.await(400L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                            parallelSkillBlock = visionSkillRef.get()
+                        }
                         val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
                         val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "🪂 ${it.take(22)}" } ?: "স্ক্রিন দেখছি…")
                         uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
@@ -527,18 +596,37 @@ class AgentEngine(
                         if (lastNoChange) add("no_change")
                         if (loopGuard.isStuck) add("stuck")
                     }
-                    skillPackStore.ensurePackForApp(beforePkg, activeGoalForSkills) { msg -> log(msg) }
-                    val skillBlock = AppSkillRegistry.promptFor(
-                        beforePkg,
-                        isStuck = loopGuard.isStuck || lastNoChange,
-                        goal = goal
-                    ) + skillPackStore.promptBlockWithEmbeddings(
-                        beforePkg,
-                        activeGoalForSkills,
-                        settings.geminiKey(),
-                        liveElements = screenElems,
-                        activeStates = activeStates
-                    )
+                    val prefetchedHit = if (!usedPlannerThisStep && b64 == null) {
+                        prefetcher.takeMatching(
+                            livePkg = beforePkg,
+                            liveSig = screenSig,
+                            liveSeq = liveSeqNow,
+                            steeringPending = pendingSteering.isNotEmpty(),
+                            waitMs = 1500L
+                        )
+                    } else {
+                        prefetcher.cancel()
+                        null
+                    }
+                    val prefetchedPrep = prefetchedHit?.first
+                    val skillBlock = when {
+                        prefetchedPrep != null && prefetchedPrep.skillBlock.isNotEmpty() -> prefetchedPrep.skillBlock
+                        !parallelSkillBlock.isNullOrEmpty() -> parallelSkillBlock
+                        else -> {
+                            skillPackStore.ensurePackForApp(beforePkg, activeGoalForSkills) { msg -> log(msg) }
+                            AppSkillRegistry.promptFor(
+                                beforePkg,
+                                isStuck = loopGuard.isStuck || lastNoChange,
+                                goal = goal
+                            ) + skillPackStore.promptBlockWithEmbeddings(
+                                beforePkg,
+                                activeGoalForSkills,
+                                settings.geminiKey(),
+                                liveElements = screenElems,
+                                activeStates = activeStates
+                            )
+                        }
+                    }
                     val chatBlock = if (ChatContextAnalyzer.isChatGoal(goal, beforePkg, screenElems)) {
                         ChatContextAnalyzer.toPromptBlock(ChatContextAnalyzer.extractThread(screenElems))
                     } else ""
@@ -557,35 +645,43 @@ class AgentEngine(
                             estimatedChars = stepEstimatedChars
                         )
                     }
-                    plannerTier = if (usedPlannerThisStep) "Planner" else "Worker"
-                    rawBatch = try {
-                        ModelClient.nextActionBatchWithFailover(
-                            stepLanes, goal, promptHistory,
-                            "Pkg: $beforePkg\n" +
-                                plan.promptBlock() +
-                                taskCounter.promptBlock() +
-                                (if (kbOpenThisStep) "Keyboard: OPEN covering bottom y>=$kbTopThisStep..1000. If your target is obscured beneath the keyboard, press enter or back to close keyboard.\n" else "") +
-                                skillBlock +
-                                blacklistBlock +
-                                chatBlock +
-                                (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
-                                learnedText(
-                                    goalQuery = plan.activeSubgoal ?: goal,
-                                    liveElems = screenElems,
-                                    screenSig = screenSig,
-                                    compact = tokenSaver
-                                ) + uiPayload, b64,
-                            log = { log(it) }, isStopped = { stopRequested },
-                            onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms },
-                            tokenSaver = tokenSaver,
-                            requireVision = b64 != null && settings.strictVisionRouting,
-                            respectTierOrder = true,
-                            allowChunking = settings.actionChunkingEnabled
-                        )
-                    } catch (e: ModelException) {
-                        fail("❌ ${e.message}"); return
-                    } catch (e: Exception) {
-                        fail("❌ Network/model error: ${e.message}"); return
+                    val specBatch = prefetchedPrep?.workerBatch
+                    if (specBatch != null && specBatch.isNotEmpty() && !usedPlannerThisStep && b64 == null) {
+                        plannerTier = "Prefetch"
+                        usedLane = "${prefetchedPrep.laneLabel} [speculative]"
+                        usedMs = prefetchedHit.second
+                        rawBatch = specBatch
+                    } else {
+                        plannerTier = if (usedPlannerThisStep) "Planner" else "Worker"
+                        rawBatch = try {
+                            ModelClient.nextActionBatchWithFailover(
+                                stepLanes, goal, promptHistory,
+                                "Pkg: $beforePkg\n" +
+                                    plan.promptBlock() +
+                                    taskCounter.promptBlock() +
+                                    (if (kbOpenThisStep) "Keyboard: OPEN covering bottom y>=$kbTopThisStep..1000. If your target is obscured beneath the keyboard, press enter or back to close keyboard.\n" else "") +
+                                    skillBlock +
+                                    blacklistBlock +
+                                    chatBlock +
+                                    (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
+                                    learnedText(
+                                        goalQuery = plan.activeSubgoal ?: goal,
+                                        liveElems = screenElems,
+                                        screenSig = screenSig,
+                                        compact = tokenSaver
+                                    ) + uiPayload, b64,
+                                log = { log(it) }, isStopped = { stopRequested },
+                                onTiming = { laneLabel, ms -> usedLane = laneLabel; usedMs = ms },
+                                tokenSaver = tokenSaver,
+                                requireVision = b64 != null && settings.strictVisionRouting,
+                                respectTierOrder = true,
+                                allowChunking = settings.actionChunkingEnabled
+                            )
+                        } catch (e: ModelException) {
+                            fail("❌ ${e.message}"); return
+                        } catch (e: Exception) {
+                            fail("❌ Network/model error: ${e.message}"); return
+                        }
                     }
                 }
                 if (stopRequested) return
@@ -991,18 +1087,19 @@ class AgentEngine(
                         log("🛡️ Decision Guard (${decision.model}): ঝুঁকিপূর্ণ ধাপ শনাক্ত (${(decision.probability * 100).toInt()}%) — অনুমতি চাইছি")
                     }
                 }
-                if (!stealth() && execAction.x in 0..1000 && execAction.y in 0..1000 &&
+                val isPointerTarget = !stealth() && execAction.x in 0..1000 && execAction.y in 0..1000 &&
                     execAction.action in setOf("tap", "long_press", "type")
-                ) {
+                val isFastTier = plannerTier in setOf("Skydive", "ActionCache", "SkillExec", "AutoTier0")
+                val targetPx = if (isPointerTarget) ClickPrecisionGuard.normToPx(execAction.x, w) else -1
+                val targetPy = if (isPointerTarget) ClickPrecisionGuard.normToPx(execAction.y, h) else -1
+                val glideStartSeq = a11y.currentUiSeq()
+                val glideStartAt = System.currentTimeMillis()
+                val glideMs = if (isPointerTarget) {
                     val label = if (needsGate || settings.debugOverlay) execAction.reason.take(40) else ""
-                    val glideMs = overlay.animatePointer(
-                        ClickPrecisionGuard.normToPx(execAction.x, w),
-                        ClickPrecisionGuard.normToPx(execAction.y, h),
-                        label
-                    )
-                    if (glideMs > 0L && plannerTier !in setOf("Skydive", "ActionCache", "SkillExec")) {
-                        Thread.sleep((glideMs + 6L).coerceAtMost(85L))
-                    }
+                    overlay.animatePointer(targetPx, targetPy, label, fastPath = isFastTier && !needsGate)
+                } else {
+                    if (!stealth()) overlay.stopPointerThinking()
+                    0L
                 }
                 if (needsGate) {
                     val approved = awaitApproval(execAction, targetText)
@@ -1020,14 +1117,24 @@ class AgentEngine(
                     }
                 }
                 if (stopRequested) return
-                if (!stealth() && execAction.action in setOf("tap", "long_press", "type") &&
-                    execAction.x in 0..1000 && execAction.y in 0..1000
-                ) {
-                    overlay.pointerClick(
-                        ClickPrecisionGuard.normToPx(execAction.x, w),
-                        ClickPrecisionGuard.normToPx(execAction.y, h)
+                // Overlap real screenSnapshot capture with the crisp pointer glide to avoid added latency.
+                val beforeSnap = a11y.screenSnapshot()
+                if (isPointerTarget && !needsGate) {
+                    val waitLeft = PointerMotion.remainingWaitMs(
+                        glideMs = glideMs,
+                        elapsedOverlapMs = System.currentTimeMillis() - glideStartAt,
+                        fastPath = isFastTier
                     )
-                    Thread.sleep(25)
+                    if (waitLeft > 0L) Thread.sleep(waitLeft)
+                    if (PointerMotion.shouldAbortBeforeClick(glideStartSeq, a11y.currentUiSeq(), stopRequested)) {
+                        if (stopRequested) return
+                        overlay.hideMarker()
+                        log("↺ ক্লিকের আগেই স্ক্রিন বদলেছে — আবার যাচাই করছি")
+                        continue
+                    }
+                }
+                if (isPointerTarget) {
+                    overlay.pointerClick(targetPx, targetPy)
                 }
                 if (!stealth() && (execAction.action == "swipe" || execAction.action.startsWith("scroll"))) {
                     val sx = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.x, w) else w / 2
@@ -1036,12 +1143,11 @@ class AgentEngine(
                     val ex = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.x2, w) else w / 2
                     val ey = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.y2, h)
                         else if (execAction.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
-                    val startGlideMs = overlay.animatePointer(sx, sy)
-                    if (startGlideMs > 0L) Thread.sleep((startGlideMs + 10L).coerceAtMost(280L))
-                    val sweepMs = overlay.animatePointer(ex, ey)
-                    if (sweepMs > 0L) Thread.sleep((sweepMs + 10L).coerceAtMost(280L))
+                    val startGlideMs = overlay.animatePointer(sx, sy, fastPath = true)
+                    if (startGlideMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(startGlideMs, 0L, fastPath = true))
+                    val sweepMs = overlay.animatePointer(ex, ey, fastPath = true)
+                    if (sweepMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(sweepMs, 0L, fastPath = true))
                 }
-                val beforeSnap = a11y.screenSnapshot()
                 val res = execute(execAction, a11y, w, h, targetElemPre)
                 val ok = res.ok
                 if (!stealth()) overlay.hideMarker()
@@ -1052,14 +1158,19 @@ class AgentEngine(
                     else -> 720L
                 }
                 var tapFinalChanged = false
+                var settleOutcome = SettleOutcome(false, null)
                 if (ok && execAction.action in setOf("tap", "long_press")) {
-                    var finalChanged = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs)
+                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = isFastTier, beforePkg = beforePkg)
+                    var finalChanged = settleOutcome.changed
                     if (!finalChanged && beforeSnap.isNotBlank()) {
                         if (!res.viaNodeClick) {
                             val clicked = a11y.clickAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
-                            if (clicked) finalChanged = waitForScreenSettle(a11y, beforeSnap, 480L)
+                            if (clicked) {
+                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 480L, fastMode = true, beforePkg = beforePkg)
+                                finalChanged = settleOutcome.changed
+                            }
                         } else if (!needsGate && !SafetyGate.needsApproval(execAction, goal, targetText)) {
                             val tapped = awaitGesture { done ->
                                 a11y.tap(
@@ -1071,7 +1182,10 @@ class AgentEngine(
                             }
                             log(if (tapped) "🔁 Node click-এ বদলায়নি — touch gesture দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
-                            if (tapped) finalChanged = waitForScreenSettle(a11y, beforeSnap, 480L)
+                            if (tapped) {
+                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 480L, fastMode = true, beforePkg = beforePkg)
+                                finalChanged = settleOutcome.changed
+                            }
                         } else {
                             log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
                         }
@@ -1080,11 +1194,13 @@ class AgentEngine(
                             val ancestorClicked = a11y.clickAncestorAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             if (ancestorClicked) {
                                 log("🔁 ক্লিকেবল প্যারেন্ট কন্টেইনার দিয়ে আবার চেষ্টা")
-                                finalChanged = waitForScreenSettle(a11y, beforeSnap, 420L)
+                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 420L, fastMode = true, beforePkg = beforePkg)
+                                finalChanged = settleOutcome.changed
                             }
                         }
                         if (!finalChanged && execAction.action == "tap" && !stopRequested && !needsGate) {
-                            val retryElems = a11y.screenElements().ifEmpty { combinedElems }
+                            val retryElems = settleOutcome.frame?.elements?.ifEmpty { null }
+                                ?: a11y.screenElements().ifEmpty { combinedElems }
                             val ownerEl = SmartBoundRetryPlanner.resolveElementForAction(execAction, retryElems)
                                 ?: targetElemPre
                             val candidates = SmartBoundRetryPlanner.generateCandidates(
@@ -1114,7 +1230,8 @@ class AgentEngine(
                                     )
                                 }
                                 if (retried) {
-                                    finalChanged = waitForScreenSettle(a11y, beforeSnap, 700L)
+                                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, 700L, fastMode = true, beforePkg = beforePkg)
+                                    finalChanged = settleOutcome.changed
                                     if (finalChanged) {
                                         execAction = execAction.copy(x = cand.x, y = cand.y)
                                         break
@@ -1125,14 +1242,26 @@ class AgentEngine(
                     }
                     tapFinalChanged = finalChanged
                 } else if (ok && execAction.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
-                    waitForScreenSettle(a11y, beforeSnap, settleBudgetMs)
+                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = execAction.action == "back", beforePkg = beforePkg)
                 } else if (ok && execAction.action == "type") {
-                    waitForScreenSettle(a11y, beforeSnap, settleBudgetMs)
+                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = true, beforePkg = beforePkg)
                 }
-                // Mobile-Agent-E style zero-LLM self-reflection on before vs after screen delta.
-                val afterPkg = PilotAccessibilityService.currentPackage
-                val afterElems = a11y.screenElements()
+                // Single-pass reuse: avoid re-scanning the Accessibility tree when uiSeq didn't move after settle.
+                val liveSeqAfterSettle = a11y.currentUiSeq()
+                val settledFrame = settleOutcome.frame?.takeIf { it.seq == liveSeqAfterSettle && it.pkg == PilotAccessibilityService.currentPackage }
+                val afterPkg = settledFrame?.pkg ?: PilotAccessibilityService.currentPackage
+                val afterSeq = settledFrame?.seq ?: liveSeqAfterSettle
+                val (afterKbOpen, afterKbTop) = a11y.keyboardBoundsNorm()
+                val afterElems = settledFrame?.elements ?: a11y.screenElements()
                 val afterScreenSig = TrainingContext.signature(afterElems)
+                handedOffScreen = HandedOffScreen(
+                    pkg = afterPkg,
+                    elements = afterElems,
+                    screenSig = afterScreenSig,
+                    uiSeq = afterSeq,
+                    kbOpen = afterKbOpen,
+                    kbTop = afterKbTop
+                )
                 val reflection = ActionReflector.reflect(execAction, beforePkg, afterPkg, screenElems, afterElems, ok)
                 lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
                 loopGuard.onStepResult(lastNoChange)
@@ -1140,6 +1269,110 @@ class AgentEngine(
                         (reflection.verdict == ReflectionVerdict.PROGRESSED && execAction.action in setOf("tap", "enter")))
                 ) {
                     plan = plan.advance()
+                }
+                if (queuedFollowUps.isNotEmpty()) {
+                    handedOffScreen = null
+                }
+                // Safe pipelined speculative pre-planning: prepare skills + optional text-only Worker plan
+                // while step N finishes logging/checkpointing. Never executes any action blindly; guarded by exact screen match.
+                val nextPlanSnap = plan
+                val nextHistorySnap = ArrayList<String>(history.size + 2).apply {
+                    addAll(history)
+                    add("${execAction.action} ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
+                    add(reflection.note)
+                }
+                val nextCanPrefetch = !stopRequested && SpeculativePrefetchPolicy.canPrefetch(
+                    actionOk = ok,
+                    actionChanged = !lastNoChange,
+                    stepSensitive = needsGate || execAction.sensitive,
+                    hasFollowUps = queuedFollowUps.isNotEmpty(),
+                    steeringPending = pendingSteering.isNotEmpty(),
+                    isStuck = loopGuard.isStuck,
+                    trackingCount = taskCounter.isTracking,
+                    richTree = TreePolicy.isRichTree(afterElems),
+                    contentApp = TreePolicy.isContentDependentPackage(afterPkg),
+                    afterPkg = afterPkg,
+                    afterElements = afterElems
+                )
+                if (nextCanPrefetch) {
+                    val prefGoalForSkills = nextPlanSnap.activeSubgoal ?: goal
+                    val prefStates = if (afterKbOpen) setOf("keyboard_open") else emptySet()
+                    val prefTokenSaver = settings.tokenSaverEnabled
+                    val prefLanes = TierLaneSelector.selectWorkerLanes(
+                        settings.lanes(), settings.workerModel,
+                        requireVision = false,
+                        strictVision = settings.strictVisionRouting,
+                        hasImage = false,
+                        estimatedChars = afterElems.size * 48
+                    )
+                    val prefLikelyZeroLlm = SkydiveFastPath.tryMatch(
+                        goal = goal,
+                        activeSubgoal = nextPlanSnap.activeSubgoal,
+                        elements = afterElems,
+                        recentHistory = nextHistorySnap,
+                        lastNoChange = false
+                    ) != null || SkydiveActionCache.lookup(
+                        pkg = afterPkg,
+                        screenSig = afterScreenSig,
+                        goal = nextPlanSnap.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal,
+                        elements = afterElems,
+                        recentHistory = nextHistorySnap
+                    ) != null || skillPackStore.tryMatchExecutableSkill(
+                        pkg = afterPkg,
+                        goal = nextPlanSnap.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal,
+                        liveElements = afterElems,
+                        recentHistory = nextHistorySnap
+                    ) != null || AutoTier0Store.lookup(
+                        pkg = afterPkg,
+                        goal = nextPlanSnap.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal,
+                        liveElements = afterElems,
+                        recentHistory = nextHistorySnap
+                    ) != null
+                    prefetcher.start(afterPkg, afterScreenSig, afterSeq) { isCancelled ->
+                        if (isCancelled() || stopRequested) return@start null
+                        skillPackStore.ensurePackForApp(afterPkg, prefGoalForSkills) { }
+                        if (isCancelled() || stopRequested) return@start null
+                        val prefSkillBlock = AppSkillRegistry.promptFor(
+                            afterPkg, isStuck = false, goal = goal
+                        ) + skillPackStore.promptBlockWithEmbeddings(
+                            afterPkg, prefGoalForSkills, settings.geminiKey(),
+                            liveElements = afterElems, activeStates = prefStates
+                        )
+                        if (isCancelled() || stopRequested || prefLikelyZeroLlm || prefLanes.isEmpty()) {
+                            return@start PrefetchedPrep(skillBlock = prefSkillBlock)
+                        }
+                        val prefUi = if (prefTokenSaver) {
+                            ElementCompressor.compress(afterElems).text
+                        } else {
+                            afterElems.joinToString("\n") { it.toPromptLine() }
+                        }
+                        val prefHist = if (prefTokenSaver) HistoryPruner.prune(nextHistorySnap, maxRecent = 10).first else nextHistorySnap
+                        var prefLane = ""
+                        val specBatch = try {
+                            ModelClient.nextActionBatchWithFailover(
+                                prefLanes.take(1), goal, prefHist,
+                                "Pkg: $afterPkg\n" +
+                                    nextPlanSnap.promptBlock() +
+                                    (if (afterKbOpen) "Keyboard: OPEN covering bottom y>=$afterKbTop..1000.\n" else "") +
+                                    prefSkillBlock +
+                                    learnedText(prefGoalForSkills, afterElems, afterScreenSig, prefTokenSaver) +
+                                    prefUi,
+                                null,
+                                log = { },
+                                isStopped = { stopRequested || isCancelled() },
+                                onTiming = { l, _ -> prefLane = l },
+                                tokenSaver = prefTokenSaver,
+                                requireVision = false,
+                                respectTierOrder = true,
+                                allowChunking = settings.actionChunkingEnabled
+                            )
+                        } catch (_: Exception) {
+                            null
+                        }
+                        PrefetchedPrep(skillBlock = prefSkillBlock, workerBatch = specBatch, laneLabel = prefLane)
+                    }
+                } else {
+                    prefetcher.cancel()
                 }
                 val matchedEl = combinedElems.firstOrNull {
                     action.targetId.isNotBlank() &&
@@ -1177,6 +1410,16 @@ class AgentEngine(
                             y = execAction.y,
                             sensitive = stepGatedOrSensitive
                         )
+                        val promoted = AutoTier0Store.recordSuccess(
+                            pkg = beforePkg,
+                            goal = activeGoalKey,
+                            resId = matchedEl?.resId.orEmpty(),
+                            label = resolvedLabel,
+                            sensitive = stepGatedOrSensitive
+                        )
+                        if (promoted && plannerTier != "AutoTier0") {
+                            log("⚡ AutoTier0 প্রোমোট হয়েছে: ${resolvedLabel.take(24)} (পরেরবার 0 LLM)")
+                        }
                         pendingSpots.recordCandidate(
                             PendingLearnedSpot(
                                 pkg = beforePkg,
@@ -1189,6 +1432,7 @@ class AgentEngine(
                         )
                     } else {
                         SkydiveActionCache.invalidate(beforePkg, screenSig, activeGoalKey)
+                        AutoTier0Store.recordFailure(beforePkg, activeGoalKey)
                         trainingStore.recordOutcome(
                             pkg = beforePkg,
                             label = resolvedLabel,
@@ -1332,25 +1576,40 @@ class AgentEngine(
                         currentStep = step
                         TokenTracker.recordZeroLlmHit(900L)
                         log("⚡ Batch (${bIdx + 2}/$totalInBatch): ${describe(regroundedNext)} [0 extra LLM]")
-                        if (!stealth() && regroundedNext.x in 0..1000 && regroundedNext.y in 0..1000 &&
+                        val bPointerTarget = !stealth() && regroundedNext.x in 0..1000 && regroundedNext.y in 0..1000 &&
                             regroundedNext.action in setOf("tap", "long_press", "type")
-                        ) {
-                            val glideMs = overlay.animatePointer(regroundedNext.x * w / 1000, regroundedNext.y * h / 1000)
-                            if (glideMs > 0L) Thread.sleep((glideMs + 10L).coerceAtMost(310L))
-                            overlay.pointerClick(regroundedNext.x * w / 1000, regroundedNext.y * h / 1000)
-                            Thread.sleep(35)
-                        }
+                        val bGlideStartSeq = a11y.currentUiSeq()
+                        val bGlideStartAt = System.currentTimeMillis()
+                        val bTargetPx = if (bPointerTarget) regroundedNext.x * w / 1000 else -1
+                        val bTargetPy = if (bPointerTarget) regroundedNext.y * h / 1000 else -1
+                        val bGlideMs = if (bPointerTarget) overlay.animatePointer(bTargetPx, bTargetPy, fastPath = true) else 0L
                         val bBeforeScreenSig = TrainingContext.signature(prevElemsForBatch)
                         val snapBefore = a11y.screenSnapshot()
+                        if (bPointerTarget) {
+                            val waitLeft = PointerMotion.remainingWaitMs(bGlideMs, System.currentTimeMillis() - bGlideStartAt, fastPath = true)
+                            if (waitLeft > 0L) Thread.sleep(waitLeft)
+                            if (PointerMotion.shouldAbortBeforeClick(bGlideStartSeq, a11y.currentUiSeq(), stopRequested)) {
+                                log("↺ Batch গ্লাইডের মধ্যে স্ক্রিন বদলেছে — আবার দেখছি")
+                                break
+                            }
+                            overlay.pointerClick(bTargetPx, bTargetPy)
+                        }
                         val bRes = execute(regroundedNext, a11y, w, h)
                         val bWaitMs = when (regroundedNext.action) {
                             "enter" -> 2200L
                             "type" -> 700L
                             else -> 1200L
                         }
-                        val bChanged = if (bRes.ok) waitForScreenSettle(a11y, snapBefore, bWaitMs) else false
-                        val bAfterPkg = PilotAccessibilityService.currentPackage
-                        val bAfterElems = a11y.screenElements()
+                        val bSettle = if (bRes.ok) {
+                            waitForScreenSettle(a11y, snapBefore, bWaitMs, fastMode = regroundedNext.action != "enter", beforePkg = prevPkgForBatch)
+                        } else {
+                            SettleOutcome(false, null)
+                        }
+                        val bChanged = bSettle.changed
+                        val bLiveSeq = a11y.currentUiSeq()
+                        val bFrame = bSettle.frame?.takeIf { it.seq == bLiveSeq && it.pkg == PilotAccessibilityService.currentPackage }
+                        val bAfterPkg = bFrame?.pkg ?: PilotAccessibilityService.currentPackage
+                        val bAfterElems = bFrame?.elements ?: a11y.screenElements()
                         val bAfterScreenSig = TrainingContext.signature(bAfterElems)
                         val bReflect = ActionReflector.reflect(
                             regroundedNext, prevPkgForBatch, bAfterPkg, prevElemsForBatch, bAfterElems, bRes.ok
@@ -1457,7 +1716,9 @@ class AgentEngine(
                 step++
             }
         } finally {
+            prefetcher.cancel()
             try { SkydiveActionCache.saveIfDirty(actionCacheFile) } catch (_: Exception) {}
+            try { AutoTier0Store.saveIfDirty(autoTier0File) } catch (_: Exception) {}
             try { skillPackStore.flushHealthIfDirty() } catch (_: Exception) {}
             if (outcome == "done" || outcome == "stopped") {
                 try { checkpoints.clear() } catch (_: Exception) {}
@@ -1481,41 +1742,64 @@ class AgentEngine(
      * Event-driven UI-settle wait: sleeps on Accessibility event signals instead of
      * polling snapshots blindly, returning immediately (~50-120ms) once a native screen settles.
      */
-    private fun waitForScreenSettle(a11y: PilotAccessibilityService, beforeSnap: String, maxWaitMs: Long): Boolean {
+    private data class SettleOutcome(
+        val changed: Boolean,
+        val frame: PilotAccessibilityService.ScreenFrame?
+    )
+
+    private fun waitForScreenSettle(
+        a11y: PilotAccessibilityService,
+        beforeSnap: String,
+        maxWaitMs: Long,
+        fastMode: Boolean = false,
+        beforePkg: String = ""
+    ): SettleOutcome {
         val deadline = System.currentTimeMillis() + maxWaitMs
         var sawChange = false
         var lastSnap = beforeSnap
+        var lastFrame: PilotAccessibilityService.ScreenFrame? = null
         var stableCount = 0
         var lastSeq = a11y.currentUiSeq()
+        val confirmSliceMs = if (fastMode) 48L else 65L
         while (!stopRequested) {
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0L) break
-            // Wake instantly on the next Accessibility UI change event (or check every 120ms max).
-            val waitSlice = if (sawChange) remaining.coerceAtMost(95L) else remaining.coerceAtMost(140L)
+            // Wake instantly on Accessibility UI events; use tighter confirm slice after change for snappier steps.
+            val waitSlice = if (sawChange) remaining.coerceAtMost(confirmSliceMs) else remaining.coerceAtMost(120L)
             val gotEvent = a11y.awaitUiEvent(lastSeq, waitSlice)
-            lastSeq = a11y.currentUiSeq()
-            val now = a11y.screenSnapshot()
-            if (now != beforeSnap) {
+            val frame = a11y.screenFrame()
+            lastSeq = frame.seq
+            lastFrame = frame
+            val pkgSwitched = beforePkg.isNotBlank() && frame.pkg.isNotBlank() && frame.pkg != beforePkg
+            if (frame.snapshot != beforeSnap) {
                 sawChange = true
-                if (now == lastSnap) {
+                if (pkgSwitched && frame.elements.isNotEmpty() && frame.snapshot == lastSnap) {
+                    return SettleOutcome(true, frame)
+                }
+                if (frame.snapshot == lastSnap) {
                     stableCount++
-                    if (stableCount >= 1) return true
+                    if (stableCount >= 1) return SettleOutcome(true, frame)
                 } else {
                     stableCount = 0
-                    lastSnap = now
+                    lastSnap = frame.snapshot
                 }
             } else if (!gotEvent && System.currentTimeMillis() >= deadline) {
                 break
             }
         }
-        return sawChange
+        return SettleOutcome(sawChange, lastFrame)
     }
 
-    private fun waitForScreenChange(a11y: PilotAccessibilityService, before: String, maxWaitMs: Long): Boolean {
+    /** Event-driven change detector for macro replay (replaces fixed 45ms polling + screenText scans). */
+    private fun waitForScreenChange(a11y: PilotAccessibilityService, beforeSnap: String, maxWaitMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + maxWaitMs
-        while (!stopRequested && System.currentTimeMillis() < deadline) {
-            Thread.sleep(45)
-            if (a11y.screenText() != before) return true
+        var lastSeq = a11y.currentUiSeq()
+        while (!stopRequested) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) break
+            a11y.awaitUiEvent(lastSeq, remaining.coerceAtMost(90L))
+            lastSeq = a11y.currentUiSeq()
+            if (a11y.screenSnapshot() != beforeSnap) return true
         }
         return false
     }
@@ -1580,16 +1864,25 @@ class AgentEngine(
                     return false
                 }
             }
-            if (!stealth() && action.x in 0..1000 && action.y in 0..1000 &&
+            val mPointerTarget = !stealth() && action.x in 0..1000 && action.y in 0..1000 &&
                 action.action in setOf("tap", "long_press", "type")
-            ) {
+            val mTargetPx = if (mPointerTarget) action.x * w / 1000 else -1
+            val mTargetPy = if (mPointerTarget) action.y * h / 1000 else -1
+            val mGlideStartAt = System.currentTimeMillis()
+            val mGlideMs = if (mPointerTarget) {
                 val label = if (settings.debugOverlay) step.targetLabel.take(30) else ""
-                val glideMs = overlay.animatePointer(action.x * w / 1000, action.y * h / 1000, label)
-                if (glideMs > 0L) Thread.sleep((glideMs + 10L).coerceAtMost(240L))
-                overlay.pointerClick(action.x * w / 1000, action.y * h / 1000)
-                Thread.sleep(30)
+                overlay.animatePointer(mTargetPx, mTargetPy, label, fastPath = true)
+            } else 0L
+            val beforeSnap = a11y.screenSnapshot()
+            if (mPointerTarget) {
+                val waitLeft = PointerMotion.remainingWaitMs(mGlideMs, System.currentTimeMillis() - mGlideStartAt, fastPath = true)
+                if (waitLeft > 0L) Thread.sleep(waitLeft)
+                if (stopRequested) {
+                    macroStore.recordReplayOutcome(macro.id, false, System.currentTimeMillis() - t0)
+                    return false
+                }
+                overlay.pointerClick(mTargetPx, mTargetPy)
             }
-            val before = a11y.screenText()
             notifyStep(idx + 1, macro.steps.size, goal, "⚡ ${step.targetLabel.ifBlank { step.action }}")
             val res = execute(action, a11y, w, h)
             if (!stealth()) overlay.hideMarker()
@@ -1598,8 +1891,7 @@ class AgentEngine(
                 macroStore.recordReplayOutcome(macro.id, false, System.currentTimeMillis() - t0)
                 return false
             }
-            waitForScreenChange(a11y, before, 750L)
-            Thread.sleep(50)
+            waitForScreenChange(a11y, beforeSnap, 700L)
         }
         val elapsed = System.currentTimeMillis() - t0
         macroStore.recordReplayOutcome(macro.id, true, elapsed)

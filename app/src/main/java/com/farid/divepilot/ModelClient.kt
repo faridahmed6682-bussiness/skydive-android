@@ -102,6 +102,15 @@ object FailoverPolicy {
     const val MAX_CONSECUTIVE_PER_PROVIDER = 3
     const val HEDGE_DELAY_MS = 750L
 
+    /**
+     * Adapts parallel hedge delay from primary lane's EWMA latency so healthy fast lanes avoid
+     * duplicate calls while slower lanes trigger backup faster (380..680ms instead of fixed 750ms).
+     */
+    fun dynamicHedgeDelayMs(primaryLatencyMs: Double?): Long {
+        if (primaryLatencyMs == null || primaryLatencyMs <= 0.0) return 580L
+        return kotlin.math.round(primaryLatencyMs * 1.15).toLong().coerceIn(380L, 680L)
+    }
+
     /** Cooldown after a lane failure; 0 = do not retry other lanes for this error. */
     fun cooldownMs(httpCode: Int): Long = when (httpCode) {
         429 -> 10 * 60_000L
@@ -276,7 +285,7 @@ object ModelClient {
         val now = System.currentTimeMillis()
         val due = origins.filter { origin ->
             val prev = prewarmedAtMs[origin] ?: 0L
-            now - prev > 120_000L
+            now - prev > 60_000L
         }
         if (due.isEmpty()) return
         due.forEach { prewarmedAtMs[it] = now }
@@ -772,7 +781,8 @@ object ModelClient {
                 "divepilot-hedge-1"
             ).apply { isDaemon = true; start() }
 
-            val hedgeDeadline = System.currentTimeMillis() + FailoverPolicy.HEDGE_DELAY_MS
+            val hedgeDelayMs = FailoverPolicy.dynamicHedgeDelayMs(laneLatencyMs[laneId(lane1)])
+            val hedgeDeadline = System.currentTimeMillis() + hedgeDelayMs
             while (!isStopped()) {
                 val rem = hedgeDeadline - System.currentTimeMillis()
                 if (rem <= 0L) break
@@ -792,10 +802,10 @@ object ModelClient {
                 throw ModelException("থামানো হয়েছে")
             }
 
-            // Launch lane2 in parallel if lane1 failed early or took > 750ms.
+            // Launch lane2 in parallel if lane1 failed early or exceeded its dynamic hedge window.
             val lane1StillRunning = phase1Latch.count > 0L
             if (lane1StillRunning) {
-                log("⚡ প্যারালাল হেজ রেস (${FailoverPolicy.HEDGE_DELAY_MS}ms+): ${lane1.label} এর সাথে ${lane2.label} চালু")
+                log("⚡ প্যারালাল হেজ রেস (${hedgeDelayMs}ms+): ${lane1.label} এর সাথে ${lane2.label} চালু")
             }
             val t2 = Thread(
                 { runWorker(lane2, lane2Call, lane2Canceled, lane1Call, lane1Canceled, isPrimary = false) },

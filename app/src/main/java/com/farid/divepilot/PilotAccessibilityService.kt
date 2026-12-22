@@ -659,22 +659,38 @@ class PilotAccessibilityService : AccessibilityService() {
     fun screenText(limit: Int = 180): String =
         screenElements(limit).joinToString("\n") { it.toPromptLine() }
 
-    /** Fast semantic snapshot used to detect UI settle, typing, focus, scroll, and toggle changes. */
-    fun screenSnapshot(limit: Int = 120): String {
+    /** Single-pass frame combining elements, semantic snapshot, uiSeq, and pkg from one tree scan. */
+    data class ScreenFrame(
+        val elements: List<ScreenElement>,
+        val snapshot: String,
+        val seq: Long,
+        val pkg: String
+    )
+
+    fun screenFrame(limit: Int = 180, snapshotLimit: Int = 120): ScreenFrame {
+        val seq = currentUiSeq()
+        val pkg = currentPackage
         val elems = screenElements(limit)
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val focusedSig = if (focused != null && !focused.isPassword && !isSensitiveField(focused)) {
             "${focused.viewIdResourceName.orEmpty().substringAfterLast('/')}:${focused.text?.toString().orEmpty().take(120)}"
         } else ""
-        return buildString {
-            append(currentPackage).append('|').append(focusedSig).append('\n')
-            for (el in elems) {
+        val snap = buildString {
+            append(pkg).append('|').append(focusedSig).append('\n')
+            val cap = minOf(elems.size, snapshotLimit)
+            for (i in 0 until cap) {
+                val el = elems[i]
                 append(el.kind).append('@').append(el.cx / 15).append(',').append(el.cy / 15)
                     .append(':').append(el.label.take(40))
                     .append(':').append(el.state).append('\n')
             }
         }
+        return ScreenFrame(elems, snap, seq, pkg)
     }
+
+    /** Fast semantic snapshot used to detect UI settle, typing, focus, scroll, and toggle changes. */
+    fun screenSnapshot(limit: Int = 120): String =
+        screenFrame(limit = limit, snapshotLimit = limit).snapshot
 
     private fun shortResId(raw: String?): String {
         val id = raw?.substringAfterLast('/')?.trim() ?: return ""

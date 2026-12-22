@@ -496,6 +496,146 @@ class SkydiveSpeedTest {
         assertNull(MacroMatcher.findMatch("search bank password on youtube", listOf(original)))
         assertNull(MacroMatcher.findMatch("open maps directions home", listOf(original)))
     }
+
+    @Test fun speculativePrefetchPolicyBlocksUnsafeAndSensitiveContexts() {
+        val elems = listOf(
+            ScreenElement("e1", "button", "Search", 860, 80, 790, 30, 930, 130, "menu_search")
+        )
+        assertTrue(
+            SpeculativePrefetchPolicy.canPrefetch(
+                actionOk = true,
+                actionChanged = true,
+                stepSensitive = false,
+                hasFollowUps = false,
+                steeringPending = false,
+                isStuck = false,
+                trackingCount = false,
+                richTree = true,
+                contentApp = false,
+                afterPkg = "com.google.android.youtube",
+                afterElements = elems
+            )
+        )
+        // Must block banking/wallet, password fields, sensitive steps, NO_CHANGE, steering, stuck, or follow-up batches
+        assertFalse(SpeculativePrefetchPolicy.canPrefetch(true, true, false, false, false, false, false, true, false, "com.bkash.customerapp", elems))
+        assertFalse(SpeculativePrefetchPolicy.canPrefetch(true, true, true, false, false, false, false, true, false, "com.google.android.youtube", elems))
+        assertFalse(SpeculativePrefetchPolicy.canPrefetch(true, false, false, false, false, false, false, true, false, "com.google.android.youtube", elems))
+        assertFalse(SpeculativePrefetchPolicy.canPrefetch(true, true, false, true, false, false, false, true, false, "com.google.android.youtube", elems))
+        assertFalse(SpeculativePrefetchPolicy.canPrefetch(true, true, false, false, true, false, false, true, false, "com.google.android.youtube", elems))
+        val pwElems = listOf(ScreenElement("e1", "input", "Enter code", 500, 400, 200, 360, 800, 440, state = "password"))
+        assertFalse(SpeculativePrefetchPolicy.canPrefetch(true, true, false, false, false, false, false, true, false, "com.example.app", pwElems))
+    }
+
+    @Test fun speculativePrefetcherReusesExactMatchAndRollsBackOnDrift() {
+        val elems = listOf(
+            ScreenElement("e1", "button", "Home", 150, 920, 50, 870, 250, 970, "tab_home")
+        )
+        val handoff = HandedOffScreen("com.google.android.youtube", elems, "sig_1", 12L, false, 1000)
+        assertTrue(handoff.isReusable("com.google.android.youtube", 12L, steeringPending = false))
+        assertFalse(handoff.isReusable("com.google.android.youtube", 13L, steeringPending = false))
+        assertFalse(handoff.isReusable("com.android.settings", 12L, steeringPending = false))
+        assertFalse(handoff.isReusable("com.google.android.youtube", 12L, steeringPending = true))
+
+        val prefetcher = SpeculativePrefetcher<String>()
+        prefetcher.start("com.google.android.youtube", "sig_1", 12L) { isCancelled ->
+            if (isCancelled()) null else "prepared_plan"
+        }
+        val hit = prefetcher.takeMatching("com.google.android.youtube", "sig_1", 12L, steeringPending = false, waitMs = 500L)
+        assertNotNull(hit)
+        assertEquals("prepared_plan", hit!!.first)
+
+        // Rollback guard: any drift in uiSeq/sig/pkg or pending steering discards speculative output immediately
+        prefetcher.start("com.google.android.youtube", "sig_1", 15L) { "stale_plan" }
+        assertNull(prefetcher.takeMatching("com.google.android.youtube", "sig_1", 16L, steeringPending = false, waitMs = 200L))
+        prefetcher.start("com.google.android.youtube", "sig_2", 20L) { "steered_plan" }
+        assertNull(prefetcher.takeMatching("com.google.android.youtube", "sig_2", 20L, steeringPending = true, waitMs = 200L))
+    }
+
+    @Test fun pointerMotionAdaptiveOverlapAndDriftGuard() {
+        // Near-zero distance snaps with 0ms delay
+        assertEquals(0L, PointerMotion.adaptiveDurationMs(2f, 3f, fastPath = true))
+        assertEquals(0L, PointerMotion.adaptiveDurationMs(2f, 3f, fastPath = false))
+
+        // Fast path is strictly bounded tighter than standard path
+        val fastDur = PointerMotion.adaptiveDurationMs(1200f, 3f, fastPath = true)
+        val normDur = PointerMotion.adaptiveDurationMs(1200f, 3f, fastPath = false)
+        assertTrue(fastDur in 48L..95L)
+        assertTrue(normDur in 85L..145L)
+        assertTrue(fastDur < normDur)
+
+        // Work overlapped with the glide subtracts from remaining wait (zero wasted time)
+        assertEquals(0L, PointerMotion.remainingWaitMs(80L, elapsedOverlapMs = 95L, fastPath = true))
+        assertEquals(45L, PointerMotion.remainingWaitMs(80L, elapsedOverlapMs = 35L, fastPath = true))
+        assertEquals(90L, PointerMotion.remainingWaitMs(200L, elapsedOverlapMs = 0L, fastPath = true))
+        assertEquals(135L, PointerMotion.remainingWaitMs(200L, elapsedOverlapMs = 0L, fastPath = false))
+
+        // Ambient hover stays within gentle bounds and pulse stays normalized
+        val (dx, dy) = PointerMotion.ambientOffset(350L, 3f)
+        assertTrue(kotlin.math.abs(dx) <= 42.1f)
+        assertTrue(kotlin.math.abs(dy) <= 25.6f)
+        val pulse = PointerMotion.ambientPulse(350L)
+        assertTrue(pulse in 0f..1f)
+
+        // Click-ready drift guard blocks tap if stopped or uiSeq mutated mid-glide
+        assertFalse(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 10L, stopRequested = false))
+        assertTrue(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 11L, stopRequested = false))
+        assertTrue(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 10L, stopRequested = true))
+        assertFalse(PointerMotion.shouldAbortBeforeClick(startSeq = 0L, currentSeq = 5L, stopRequested = false))
+    }
+
+    @Test fun dynamicHedgeDelayAdaptsToPrimaryLatency() {
+        assertEquals(580L, FailoverPolicy.dynamicHedgeDelayMs(null))
+        assertEquals(580L, FailoverPolicy.dynamicHedgeDelayMs(0.0))
+        assertEquals(380L, FailoverPolicy.dynamicHedgeDelayMs(200.0))
+        assertEquals(460L, FailoverPolicy.dynamicHedgeDelayMs(400.0))
+        assertEquals(680L, FailoverPolicy.dynamicHedgeDelayMs(1500.0))
+    }
+
+    @Test fun autoTier0PromotesQuarantinesAndPersistsSafely() {
+        AutoTier0Store.clear()
+        val live = listOf(
+            ScreenElement("e1", "button", "Skip", 880, 120, 810, 80, 950, 160, "skip_btn")
+        )
+        // 1st success should NOT promote yet
+        assertFalse(AutoTier0Store.recordSuccess("com.google.android.youtube", "skip ad", "skip_btn", "Skip", sensitive = false))
+        assertNull(AutoTier0Store.lookup("com.google.android.youtube", "skip ad", live))
+
+        // 2nd consecutive identical success promotes to layout-independent Tier-0
+        assertTrue(AutoTier0Store.recordSuccess("com.google.android.youtube", "skip ad", "skip_btn", "Skip", sensitive = false))
+        val movedLive = listOf(
+            ScreenElement("e9", "button", "Skip", 720, 240, 650, 200, 790, 280, "skip_btn")
+        )
+        val hit = AutoTier0Store.lookup("com.google.android.youtube", "skip ad", movedLive)
+        assertNotNull(hit)
+        assertEquals(720, hit!!.x)
+        assertEquals(240, hit.y)
+        assertEquals("e9", hit.targetId)
+
+        // Ambiguous duplicate resource-id must NOT blind-click
+        val dupLive = listOf(
+            ScreenElement("e1", "button", "Skip", 200, 200, 120, 160, 280, 240, "skip_btn"),
+            ScreenElement("e2", "button", "Skip", 800, 200, 720, 160, 880, 240, "skip_btn")
+        )
+        assertNull(AutoTier0Store.lookup("com.google.android.youtube", "skip ad", dupLive))
+
+        // Banking/wallet & sensitive targets must NEVER promote
+        assertFalse(AutoTier0Store.recordSuccess("com.bkash.customerapp", "send money", "btn_send", "Send", sensitive = false))
+        assertFalse(AutoTier0Store.recordSuccess("com.bkash.customerapp", "send money", "btn_send", "Send", sensitive = false))
+        assertFalse(AutoTier0Store.recordSuccess("com.example.app", "confirm payment", "btn_pay", "Pay", sensitive = false))
+        assertFalse(AutoTier0Store.recordSuccess("com.example.app", "open tab", "btn_x", "Open", sensitive = true))
+
+        // Persistence round-trip keeps promoted safe rules only
+        val encoded = AutoTier0Store.encodeJson()
+        AutoTier0Store.clear()
+        assertEquals(1, AutoTier0Store.decodeAndMerge(encoded))
+        assertNotNull(AutoTier0Store.lookup("com.google.android.youtube", "skip ad", movedLive))
+
+        // Immediate quarantine on single failure
+        AutoTier0Store.recordFailure("com.google.android.youtube", "skip ad")
+        assertNull(AutoTier0Store.lookup("com.google.android.youtube", "skip ad", movedLive))
+        AutoTier0Store.clear()
+    }
 }
+
 
 

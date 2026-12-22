@@ -82,6 +82,46 @@ object PointerMotion {
         val y = u * u * sy + 2f * u * t * cy + t * t * ey
         return x to y
     }
+
+    /** Crisp glide timing tailored for minimal latency while keeping motion smooth and complete. */
+    fun adaptiveDurationMs(distancePx: Float, density: Float, fastPath: Boolean = false): Long {
+        if (distancePx <= 4f) return 0L
+        val d = density.coerceAtLeast(1f)
+        val distDp = distancePx / d
+        return if (fastPath) {
+            (48f + distDp * 0.14f).toLong().coerceIn(48L, 95L)
+        } else {
+            (85f + distDp * 0.18f).toLong().coerceIn(85L, 145L)
+        }
+    }
+
+    /** Subtracts work overlapped with the glide (e.g. screenSnapshot) so adding smooth motion adds minimal/zero delay. */
+    fun remainingWaitMs(glideMs: Long, elapsedOverlapMs: Long, fastPath: Boolean = false): Long {
+        if (glideMs <= 0L) return 0L
+        val cap = if (fastPath) 90L else 135L
+        return (glideMs.coerceAtMost(cap) - elapsedOverlapMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
+    /** Gentle figure-8 hover offset shown only while planning/thinking (runs in parallel, 0ms added delay). */
+    fun ambientOffset(elapsedMs: Long, density: Float): Pair<Float, Float> {
+        val d = density.coerceAtLeast(1f)
+        val t = (elapsedMs.coerceAtLeast(0L) % 60_000L) / 1000.0
+        val rx = 14f * d
+        val ry = 8.5f * d
+        return (kotlin.math.sin(t * 2.4) * rx).toFloat() to (kotlin.math.sin(t * 4.8) * ry).toFloat()
+    }
+
+    /** Soft breathing pulse (0..1) indicating cursor is waiting and NOT ready to click yet. */
+    fun ambientPulse(elapsedMs: Long): Float {
+        val t = (elapsedMs.coerceAtLeast(0L) % 60_000L) / 1000.0
+        return ((kotlin.math.sin(t * 5.2) + 1.0) * 0.5).toFloat().coerceIn(0f, 1f)
+    }
+
+    /** Click-ready drift guard: abort click if stopped or screen mutated during the brief glide. */
+    fun shouldAbortBeforeClick(startSeq: Long, currentSeq: Long, stopRequested: Boolean): Boolean {
+        if (stopRequested) return true
+        return startSeq > 0L && currentSeq != startSeq
+    }
 }
 
 /**
@@ -98,8 +138,12 @@ class OverlayController(private val context: Context) {
     private var marker: View? = null
     private var pointer: PointerView? = null
     private var pointerAnimator: ValueAnimator? = null
+    private var thinkingAnimator: ValueAnimator? = null
     private var pointerX = -1
     private var pointerY = -1
+    @Volatile private var livePointerX = -1f
+    @Volatile private var livePointerY = -1f
+    private var pointerThinking = false
     private var approvalCard: LinearLayout? = null
     private var takeoverCard: LinearLayout? = null
     private var debugOverlayView: DebugElementsView? = null
@@ -369,43 +413,106 @@ class OverlayController(private val context: Context) {
 
 
     /**
-     * Smooth full-screen mouse-pointer cursor: glides along a gentle quadratic curve
-     * with hardware-accelerated rendering and zero per-frame IPC lag.
-     * @return actual glide duration in ms so callers can wait cleanly before clicking.
+     * Non-blocking waiting hover shown while planning/fetching skills/LLM before a click is ready.
+     * Runs entirely in parallel with background work so it adds 0ms of wall-clock latency.
      */
-    fun animatePointer(px: Int, py: Int, label: String = ""): Long {
-        val density = context.resources.displayMetrics.density
-        val estStartX = if (pointerX >= 0) pointerX else px
-        val estStartY = if (pointerY >= 0) pointerY else py
-        val dist = PointerMotion.distance(estStartX.toFloat(), estStartY.toFloat(), px.toFloat(), py.toFloat())
-        val glideMs = if (dist <= 4f) 0L else PointerMotion.durationMs(dist, density)
+    fun startPointerThinking(anchorPx: Int = -1, anchorPy: Int = -1) {
         main.post {
             if (!canDraw()) return@post
             val view = ensurePointer() ?: return@post
             view.refreshWindowOrigin()
+            if (pointerThinking && thinkingAnimator?.isRunning == true) return@post
+            pointerAnimator?.cancel(); pointerAnimator = null
+            val dm = context.resources.displayMetrics
+            val baseX = when {
+                anchorPx >= 0 -> anchorPx.toFloat()
+                livePointerX >= 0f -> livePointerX
+                pointerX >= 0 -> pointerX.toFloat()
+                else -> dm.widthPixels * 0.5f
+            }
+            val baseY = when {
+                anchorPy >= 0 -> anchorPy.toFloat()
+                livePointerY >= 0f -> livePointerY
+                pointerY >= 0 -> pointerY.toFloat()
+                else -> dm.heightPixels * 0.44f
+            }
+            val density = dm.density
+            val startAt = System.currentTimeMillis()
+            pointerThinking = true
+            thinkingAnimator?.cancel()
+            view.setThinking(true, 0.5f)
+            thinkingAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1200L
+                repeatCount = ValueAnimator.INFINITE
+                addUpdateListener {
+                    val elapsed = System.currentTimeMillis() - startAt
+                    val (dx, dy) = PointerMotion.ambientOffset(elapsed, density)
+                    val cx = (baseX + dx).coerceIn(12f * density, (dm.widthPixels - 24f * density).coerceAtLeast(12f * density))
+                    val cy = (baseY + dy).coerceIn(24f * density, (dm.heightPixels - 32f * density).coerceAtLeast(24f * density))
+                    livePointerX = cx
+                    livePointerY = cy
+                    view.setThinking(true, PointerMotion.ambientPulse(elapsed))
+                    view.setCursor(cx, cy)
+                }
+                start()
+            }
+        }
+    }
+
+    /** Stops the ambient hover halo without hiding the cursor. */
+    fun stopPointerThinking() {
+        main.post {
+            pointerThinking = false
+            thinkingAnimator?.cancel(); thinkingAnimator = null
+            pointer?.setThinking(false, 0f)
+        }
+    }
+
+    /**
+     * Smooth full-screen mouse-pointer cursor: glides along a gentle quadratic curve
+     * from its exact live position (seamless handoff from ambient thinking) with crisp
+     * adaptive timing and zero per-frame IPC lag.
+     * @return actual glide duration in ms so callers can overlap work and wait minimally.
+     */
+    fun animatePointer(px: Int, py: Int, label: String = "", fastPath: Boolean = false): Long {
+        val density = context.resources.displayMetrics.density
+        val estStartX = if (livePointerX >= 0f) livePointerX else if (pointerX >= 0) pointerX.toFloat() else px.toFloat()
+        val estStartY = if (livePointerY >= 0f) livePointerY else if (pointerY >= 0) pointerY.toFloat() else py.toFloat()
+        val dist = PointerMotion.distance(estStartX, estStartY, px.toFloat(), py.toFloat())
+        val glideMs = PointerMotion.adaptiveDurationMs(dist, density, fastPath = fastPath)
+        main.post {
+            if (!canDraw()) return@post
+            val view = ensurePointer() ?: return@post
+            view.refreshWindowOrigin()
+            pointerThinking = false
+            thinkingAnimator?.cancel(); thinkingAnimator = null
+            view.setThinking(false, 0f)
             if (label.isNotBlank()) showMarker(px, py, label)
-            val startX = if (pointerX >= 0) pointerX else px
-            val startY = if (pointerY >= 0) pointerY else py
-            val actualDist = PointerMotion.distance(startX.toFloat(), startY.toFloat(), px.toFloat(), py.toFloat())
+            val startX = if (livePointerX >= 0f) livePointerX else if (pointerX >= 0) pointerX.toFloat() else px.toFloat()
+            val startY = if (livePointerY >= 0f) livePointerY else if (pointerY >= 0) pointerY.toFloat() else py.toFloat()
+            val actualDist = PointerMotion.distance(startX, startY, px.toFloat(), py.toFloat())
             pointerAnimator?.cancel()
             if (actualDist <= 4f) {
-                view.setCursor(px.toFloat(), py.toFloat())
+                view.setCursor(px.toFloat(), py.toFloat(), progress = 1f)
                 pointerX = px; pointerY = py
+                livePointerX = px.toFloat(); livePointerY = py.toFloat()
                 return@post
             }
             val (ctrlX, ctrlY) = PointerMotion.controlPoint(
-                startX.toFloat(), startY.toFloat(), px.toFloat(), py.toFloat(), density
+                startX, startY, px.toFloat(), py.toFloat(), density
             )
-            val dur = PointerMotion.durationMs(actualDist, density)
-            view.startTrail(startX.toFloat(), startY.toFloat(), ctrlX, ctrlY, px.toFloat(), py.toFloat(), dur + 160L)
+            val dur = PointerMotion.adaptiveDurationMs(actualDist, density, fastPath = fastPath)
+            view.startTrail(startX, startY, ctrlX, ctrlY, px.toFloat(), py.toFloat(), dur + 140L)
             pointerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = dur
+                duration = dur.coerceAtLeast(1L)
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
                     val e = PointerMotion.easeOutCubic(t)
                     val (cx, cy) = PointerMotion.quadBezier(
-                        startX.toFloat(), startY.toFloat(), ctrlX, ctrlY, px.toFloat(), py.toFloat(), e
+                        startX, startY, ctrlX, ctrlY, px.toFloat(), py.toFloat(), e
                     )
+                    livePointerX = cx
+                    livePointerY = cy
                     view.setCursor(cx, cy, progress = e)
                 }
                 start()
@@ -420,8 +527,12 @@ class OverlayController(private val context: Context) {
         main.post {
             val view = ensurePointer() ?: return@post
             view.refreshWindowOrigin()
+            pointerThinking = false
+            thinkingAnimator?.cancel(); thinkingAnimator = null
+            view.setThinking(false, 0f)
             pointerAnimator?.cancel(); pointerAnimator = null
             pointerX = px; pointerY = py
+            livePointerX = px.toFloat(); livePointerY = py.toFloat()
             view.setCursor(px.toFloat(), py.toFloat(), progress = 1f)
             view.ripple(px.toFloat(), py.toFloat())
         }
@@ -446,7 +557,10 @@ class OverlayController(private val context: Context) {
 
     fun hidePointer() {
         main.post {
+            pointerThinking = false
+            thinkingAnimator?.cancel(); thinkingAnimator = null
             pointerAnimator?.cancel(); pointerAnimator = null
+            livePointerX = -1f; livePointerY = -1f
             pointer?.cancelAnimations()
             pointer?.let { try { wm.removeView(it) } catch (_: Exception) {} }
             pointer = null
@@ -516,6 +630,18 @@ class OverlayController(private val context: Context) {
         private var rippleY = -100f
         private var rippleT = 1f
         private var rippleAnimator: ValueAnimator? = null
+        private var isThinking = false
+        private var thinkingPulse = 0f
+        private val thinkingRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#38BDF8")
+            style = Paint.Style.STROKE
+        }
+
+        fun setThinking(active: Boolean, pulse: Float) {
+            isThinking = active
+            thinkingPulse = pulse.coerceIn(0f, 1f)
+            if (!active) postInvalidateOnAnimation()
+        }
 
         fun refreshWindowOrigin() {
             if (isAttachedToWindow) {
@@ -651,6 +777,12 @@ class OverlayController(private val context: Context) {
                 canvas.drawPath(arrowPath, rimGlow)
                 canvas.drawPath(arrowPath, fill)
                 canvas.drawPath(arrowPath, stroke)
+                if (isThinking) {
+                    val ringR = (6f + thinkingPulse * 9f) * d
+                    thinkingRingPaint.strokeWidth = (1.8f + (1f - thinkingPulse) * 1.2f) * d
+                    thinkingRingPaint.alpha = (85 + thinkingPulse * 115f).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(0f, 0f, ringR, thinkingRingPaint)
+                }
                 canvas.drawCircle(0f, 0f, 2.2f * d, hotspotPaint)
                 canvas.restore()
             }

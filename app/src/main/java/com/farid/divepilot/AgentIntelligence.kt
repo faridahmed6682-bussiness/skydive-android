@@ -1843,4 +1843,373 @@ object SkydiveLatencyPolicy {
         }.distinct().take(maxOrigins)
 }
 
+/** Snapshot handed off from step N's post-action settle to step N+1 to avoid redundant A11y tree dumps. */
+data class HandedOffScreen(
+    val pkg: String,
+    val elements: List<ScreenElement>,
+    val screenSig: String,
+    val uiSeq: Long,
+    val kbOpen: Boolean,
+    val kbTop: Int
+) {
+    fun isReusable(livePkg: String, liveSeq: Long, steeringPending: Boolean): Boolean =
+        !steeringPending &&
+            elements.isNotEmpty() &&
+            pkg.isNotBlank() &&
+            pkg == livePkg &&
+            uiSeq == liveSeq
+}
+
+/** Safety and rollback guard for pipelined speculative pre-planning (never blinds-clicks!). */
+object SpeculativePrefetchPolicy {
+    private val blockedPkgRe = Regex(
+        """(?i)(bkash|nagad|rocket|upay|cellfin|paypal|revolut|wise|wallet|bank|paytm|phonepe|paisa|gpay|authenticator|password|bitwarden|1password|keepass)"""
+    )
+
+    fun isSensitivePackage(pkg: String): Boolean = blockedPkgRe.containsMatchIn(pkg)
+
+    fun canPrefetch(
+        actionOk: Boolean,
+        actionChanged: Boolean,
+        stepSensitive: Boolean,
+        hasFollowUps: Boolean,
+        steeringPending: Boolean,
+        isStuck: Boolean,
+        trackingCount: Boolean,
+        richTree: Boolean,
+        contentApp: Boolean,
+        afterPkg: String,
+        afterElements: List<ScreenElement>
+    ): Boolean {
+        if (!actionOk || !actionChanged || stepSensitive || hasFollowUps || steeringPending) return false
+        if (isStuck || trackingCount || !richTree || contentApp) return false
+        if (afterPkg.isBlank() || afterElements.isEmpty()) return false
+        if (blockedPkgRe.containsMatchIn(afterPkg)) return false
+        if (afterElements.any { it.state.contains("password", ignoreCase = true) }) return false
+        return true
+    }
+
+    /** Exact rollback guard: rejects prefetched plan if package, UI signature, or event seq drifted. */
+    fun canReuse(
+        prefetchPkg: String,
+        prefetchSig: String,
+        prefetchSeq: Long,
+        livePkg: String,
+        liveSig: String,
+        liveSeq: Long,
+        steeringPending: Boolean
+    ): Boolean {
+        if (steeringPending || prefetchPkg.isBlank() || prefetchSig.isBlank()) return false
+        return prefetchPkg == livePkg && prefetchSig == liveSig && prefetchSeq == liveSeq
+    }
+}
+
+/** Holds one cancellable in-flight speculative preparation/LLM result for step N+1. */
+class SpeculativePrefetcher<T> {
+    private class Slot<T>(
+        val pkg: String,
+        val screenSig: String,
+        val uiSeq: Long,
+        val latch: java.util.concurrent.CountDownLatch = java.util.concurrent.CountDownLatch(1)
+    ) {
+        @Volatile var value: T? = null
+        @Volatile var cancelled: Boolean = false
+        @Volatile var elapsedMs: Long = 0L
+    }
+
+    @Volatile private var activeSlot: Slot<T>? = null
+
+    fun start(
+        pkg: String,
+        screenSig: String,
+        uiSeq: Long,
+        work: (isCancelled: () -> Boolean) -> T?
+    ) {
+        cancel()
+        val slot = Slot<T>(pkg, screenSig, uiSeq)
+        activeSlot = slot
+        val startedAt = System.currentTimeMillis()
+        Thread({
+            try {
+                if (!slot.cancelled) {
+                    val res = work { slot.cancelled }
+                    if (!slot.cancelled) {
+                        slot.value = res
+                        slot.elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                    }
+                }
+            } catch (_: Exception) {
+                // Speculative failures are silently discarded; main loop re-plans cleanly.
+            } finally {
+                slot.latch.countDown()
+            }
+        }, "divepilot-prefetch").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
+     * Takes the prefetched value only when its screen state matches the live screen exactly.
+     * Returns null immediately on any mismatch (rollback guard) or timeout.
+     */
+    fun takeMatching(
+        livePkg: String,
+        liveSig: String,
+        liveSeq: Long,
+        steeringPending: Boolean,
+        waitMs: Long = 1800L
+    ): Pair<T, Long>? {
+        val slot = activeSlot ?: return null
+        if (!SpeculativePrefetchPolicy.canReuse(
+                prefetchPkg = slot.pkg,
+                prefetchSig = slot.screenSig,
+                prefetchSeq = slot.uiSeq,
+                livePkg = livePkg,
+                liveSig = liveSig,
+                liveSeq = liveSeq,
+                steeringPending = steeringPending
+            )
+        ) {
+            cancel()
+            return null
+        }
+        return try {
+            val done = slot.latch.await(waitMs.coerceAtLeast(0L), java.util.concurrent.TimeUnit.MILLISECONDS)
+            val result = if (done && !slot.cancelled) slot.value else null
+            activeSlot = null
+            if (result != null) result to slot.elapsedMs else null
+        } catch (_: InterruptedException) {
+            cancel()
+            null
+        }
+    }
+
+    fun cancel() {
+        activeSlot?.let {
+            it.cancelled = true
+            it.value = null
+            it.latch.countDown()
+        }
+        activeSlot = null
+    }
+}
+
+/**
+ * Safe auto-promotion store (LLM -> 0-LLM Tier-0):
+ * Once a non-sensitive tap for `(pkg, normalizedGoal)` succeeds 2 consecutive times on the
+ * exact same `resId` or exact `label` (across any screen layout), it promotes to a layout-
+ * independent Tier-0 shortcut. Any failure immediately quarantines the entry so stale rules
+ * never cause repeated misclicks.
+ */
+object AutoTier0Store {
+    const val PROMOTE_AFTER_SUCCESSES = 2
+    private const val MAX_ENTRIES = 120
+
+    data class Rule(
+        val key: String,
+        val pkg: String,
+        val goalNorm: String,
+        val resId: String,
+        val label: String,
+        val successes: Int = 1,
+        val quarantined: Boolean = false,
+        val updatedAtMs: Long = 0L
+    ) {
+        val promoted: Boolean get() = !quarantined && successes >= PROMOTE_AFTER_SUCCESSES
+    }
+
+    private val entries = LinkedHashMap<String, Rule>()
+    private var dirty = false
+    private var loadedPath: String? = null
+
+    private fun normGoal(goal: String): String =
+        goal.trim().lowercase().replace(Regex("""\s+"""), " ").take(96)
+
+    private fun keyOf(pkg: String, goalNorm: String): String =
+        "${pkg.trim().lowercase()}|$goalNorm"
+
+    private fun isSafeTarget(pkg: String, goal: String, resId: String, label: String, sensitive: Boolean): Boolean {
+        if (sensitive) return false
+        if (pkg.isBlank() || SpeculativePrefetchPolicy.isSensitivePackage(pkg)) return false
+        if (resId.isBlank() && label.trim().length < 2) return false
+        return SkydiveActionCache.isSafeToCache(goal, label, resId, sensitive = false)
+    }
+
+    private fun justTappedLabel(label: String, recentHistory: List<String>): Boolean {
+        val low = label.trim().lowercase()
+        if (low.length < 2) return false
+        val last = recentHistory.lastOrNull()?.lowercase() ?: return false
+        return last.contains("tap") && last.contains(low)
+    }
+
+    @Synchronized fun recordSuccess(
+        pkg: String,
+        goal: String,
+        resId: String,
+        label: String,
+        sensitive: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val cleanGoal = normGoal(goal)
+        val cleanRes = resId.trim()
+        val cleanLabel = label.trim().take(80)
+        if (!isSafeTarget(pkg, cleanGoal, cleanRes, cleanLabel, sensitive)) return false
+        val k = keyOf(pkg, cleanGoal)
+        val prev = entries[k]
+        val matchesPrev = prev != null && !prev.quarantined && (
+            (cleanRes.isNotBlank() && prev.resId.equals(cleanRes, ignoreCase = true)) ||
+                (cleanRes.isBlank() && prev.resId.isBlank() && prev.label.equals(cleanLabel, ignoreCase = true))
+            )
+        val nextCount = if (matchesPrev) (prev!!.successes + 1).coerceAtMost(20) else 1
+        val rule = Rule(
+            key = k,
+            pkg = pkg.trim().lowercase(),
+            goalNorm = cleanGoal,
+            resId = cleanRes,
+            label = cleanLabel,
+            successes = nextCount,
+            quarantined = false,
+            updatedAtMs = nowMs
+        )
+        entries.remove(k)
+        entries[k] = rule
+        while (entries.size > MAX_ENTRIES) {
+            val first = entries.keys.firstOrNull() ?: break
+            entries.remove(first)
+        }
+        dirty = true
+        return rule.promoted
+    }
+
+    @Synchronized fun recordFailure(pkg: String, goal: String, nowMs: Long = System.currentTimeMillis()) {
+        val k = keyOf(pkg, normGoal(goal))
+        val prev = entries[k] ?: return
+        entries[k] = prev.copy(quarantined = true, successes = 0, updatedAtMs = nowMs)
+        dirty = true
+    }
+
+    @Synchronized fun lookup(
+        pkg: String,
+        goal: String,
+        liveElements: List<ScreenElement>,
+        recentHistory: List<String> = emptyList()
+    ): AgentAction? {
+        if (pkg.isBlank() || SpeculativePrefetchPolicy.isSensitivePackage(pkg)) return null
+        val rule = entries[keyOf(pkg, normGoal(goal))] ?: return null
+        if (!rule.promoted) return null
+        if (!isSafeTarget(pkg, rule.goalNorm, rule.resId, rule.label, sensitive = false)) return null
+        if (justTappedLabel(rule.label, recentHistory)) return null
+
+        val safeLive = liveElements.filter {
+            !it.state.contains("password", ignoreCase = true) &&
+                !it.state.contains("disabled", ignoreCase = true) &&
+                it.cx in 1..999 && it.cy in 1..999
+        }
+        val matches = if (rule.resId.isNotBlank()) {
+            val byRes = safeLive.filter { it.resId.equals(rule.resId, ignoreCase = true) }
+            if (byRes.size == 1) byRes else emptyList()
+        } else {
+            val byLabel = safeLive.filter {
+                it.label.trim().equals(rule.label, ignoreCase = true) &&
+                    (it.kind == "button" || it.kind == "item" || it.kind == "tab")
+            }
+            if (byLabel.size == 1) byLabel else emptyList()
+        }
+        val target = matches.singleOrNull() ?: return null
+        return AgentAction(
+            action = "tap",
+            x = target.cx,
+            y = target.cy,
+            targetId = target.id,
+            reason = "⚡ AutoTier0 (${rule.label.ifBlank { rule.resId }.take(20)})",
+            sensitive = false
+        )
+    }
+
+    @Synchronized fun encodeJson(): String {
+        val sb = StringBuilder("[")
+        var first = true
+        for (e in entries.values) {
+            if (!e.promoted) continue
+            if (!first) sb.append(',')
+            first = false
+            sb.append('{')
+                .append("\"pkg\":\"").append(esc(e.pkg)).append("\",")
+                .append("\"goal\":\"").append(esc(e.goalNorm)).append("\",")
+                .append("\"res\":\"").append(esc(e.resId)).append("\",")
+                .append("\"label\":\"").append(esc(e.label)).append("\",")
+                .append("\"ok\":").append(e.successes).append(',')
+                .append("\"ts\":").append(e.updatedAtMs)
+                .append('}')
+        }
+        return sb.append(']').toString()
+    }
+
+    @Synchronized fun decodeAndMerge(raw: String): Int {
+        if (raw.isBlank() || raw.length > 192_000) return 0
+        var loaded = 0
+        val objRe = Regex("""\{[^{}]+\}""")
+        val strRe = { key: String, obj: String ->
+            Regex(""""$key"\s*:\s*"((?:\\.|[^"\\])*)"""").find(obj)?.groupValues?.get(1)
+                ?.replace("\\\"", "\"")?.replace("\\\\", "\\").orEmpty()
+        }
+        val numRe = { key: String, obj: String ->
+            Regex(""""$key"\s*:\s*(\d+)""").find(obj)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        }
+        for (m in objRe.findAll(raw)) {
+            val obj = m.value
+            val pkg = strRe("pkg", obj)
+            val goal = normGoal(strRe("goal", obj))
+            val res = strRe("res", obj)
+            val label = strRe("label", obj)
+            val okCount = numRe("ok", obj).toInt().coerceIn(0, 20)
+            val ts = numRe("ts", obj)
+            if (okCount >= PROMOTE_AFTER_SUCCESSES && isSafeTarget(pkg, goal, res, label, sensitive = false)) {
+                val k = keyOf(pkg, goal)
+                entries[k] = Rule(k, pkg, goal, res, label.take(80), okCount, false, ts)
+                loaded++
+            }
+        }
+        while (entries.size > MAX_ENTRIES) {
+            val first = entries.keys.firstOrNull() ?: break
+            entries.remove(first)
+        }
+        return loaded
+    }
+
+    @Synchronized fun loadOnce(file: java.io.File) {
+        val path = file.absolutePath
+        if (loadedPath == path) return
+        loadedPath = path
+        try {
+            if (file.isFile && file.length() in 2..(192 * 1024L)) {
+                decodeAndMerge(file.readText())
+                dirty = false
+            }
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized fun saveIfDirty(file: java.io.File) {
+        if (!dirty) return
+        try {
+            file.writeText(encodeJson())
+            dirty = false
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized fun size(): Int = entries.size
+
+    @Synchronized fun clear() {
+        entries.clear()
+        dirty = false
+        loadedPath = null
+    }
+
+    private fun esc(s: String): String =
+        s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+}
+
+
+
 
