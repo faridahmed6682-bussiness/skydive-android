@@ -1526,13 +1526,30 @@ class SkydiveSpeedTest {
         assertTrue(homeSteps[1] is LauncherStep.Swipe)
         assertTrue(homeSteps[2] is LauncherStep.Tap)
 
-        // Deterministic DRAWER scroll steps: GoHome + OpenDrawer + 1 vertical swipe + Tap
+        // Deterministic DRAWER scroll steps (VERTICAL default)
         val drawerSteps = LauncherNavigationPlanner.planSteps(waMatch!!)
         assertEquals(4, drawerSteps.size)
         assertTrue(drawerSteps[0] is LauncherStep.GoHome)
         assertTrue(drawerSteps[1] is LauncherStep.OpenDrawer)
-        assertTrue(drawerSteps[2] is LauncherStep.Swipe)
+        val vSwipe = drawerSteps[2] as LauncherStep.Swipe
+        assertEquals(500, vSwipe.x1)
+        assertTrue(vSwipe.y1 > vSwipe.y2)
         assertTrue(drawerSteps[3] is LauncherStep.Tap)
+
+        // Horizontal App Drawer auto-detection (Samsung/Oppo/Realme/Vivo) + left-right swipe plan
+        assertEquals(
+            DrawerAxis.HORIZONTAL,
+            LauncherNavigationPlanner.detectDrawerAxis("a|b", "c|d", "home")
+        )
+        assertNull(LauncherNavigationPlanner.detectDrawerAxis("a|b", "a|b", "home"))
+        assertNull(LauncherNavigationPlanner.detectDrawerAxis("a|b", "home", "home"))
+
+        val horizWa = waMatch.copy(drawerAxis = DrawerAxis.HORIZONTAL, page = 2)
+        val hSteps = LauncherNavigationPlanner.planSteps(horizWa)
+        assertEquals(5, hSteps.size)
+        val hSwipe = hSteps[2] as LauncherStep.Swipe
+        assertEquals(520, hSwipe.y1)
+        assertTrue(hSwipe.x1 > hSwipe.x2) // swipes right-to-left to advance horizontal drawer pages
     }
 }
 
