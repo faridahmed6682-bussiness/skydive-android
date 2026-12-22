@@ -426,6 +426,7 @@ class AgentEngine(
             val pendingCachePromotions = ArrayList<Triple<String, String, String>>()
             val pendingCachePayloads = ArrayList<SkydiveActionCache.Entry>()
             var lastZeroLlmCacheTap: Triple<String, String, String>? = null
+            var lastZeroLlmCacheStableSig = ""
             var lastZeroLlmAutoTier0Key: Pair<String, String>? = null
             var emptySweepScrolls = 0
             var step = resumeStep
@@ -489,6 +490,12 @@ class AgentEngine(
                 val richTree = TreePolicy.isRichTree(screenElems)
                 val screenSig = reusedFrame?.screenSig ?: TrainingContext.signature(screenElems)
                 val richCacheSig = ActionCacheScreenFingerprint.build(
+                    beforePkg,
+                    PilotAccessibilityService.currentActivity,
+                    screenElems,
+                    kbOpenThisStep
+                )
+                val stableCacheSig = ActionCacheScreenFingerprint.buildStable(
                     beforePkg,
                     PilotAccessibilityService.currentActivity,
                     screenElems,
@@ -597,6 +604,20 @@ class AgentEngine(
                         recentHistory = history,
                         lastNoChange = lastNoChange
                     ) ?: if (currentCacheKey !in firedCacheKeysThisRun) {
+                        val liveIconHashes = if (
+                            capture != null && SkydiveActionCache.needsIconHashesForLookup(
+                                beforePkg, richCacheSig, fastCacheGoal, stableCacheSig
+                            )
+                        ) {
+                            val bmp = try { capture.captureBitmap() } catch (_: Exception) { null }
+                            if (bmp != null) {
+                                try {
+                                    ActionCacheIconHashHelper.computeElementHashes(bmp, screenElems)
+                                } finally {
+                                    if (!bmp.isRecycled) bmp.recycle()
+                                }
+                            } else emptyMap()
+                        } else emptyMap()
                         SkydiveActionCache.lookup(
                             pkg = beforePkg,
                             screenSig = richCacheSig,
@@ -604,7 +625,9 @@ class AgentEngine(
                             elements = screenElems,
                             recentHistory = history,
                             appVersion = appVersionCode,
-                            requireVerifiedTrust = true
+                            requireVerifiedTrust = true,
+                            liveIconHashes = liveIconHashes,
+                            stableSig = stableCacheSig
                         )
                     } else null
                     val resolved = directHit ?: skillPackStore.tryMatchExecutableSkill(
@@ -655,6 +678,7 @@ class AgentEngine(
                             ?: SkydiveActionCache.cacheKey(beforePkg, richCacheSig, fastCacheGoal)
                         firedCacheKeysThisRun.add(ck)
                         lastZeroLlmCacheTap = Triple(beforePkg, richCacheSig, fastCacheGoal)
+                        lastZeroLlmCacheStableSig = stableCacheSig
                     } else if (isAutoTier0Hit) {
                         lastZeroLlmAutoTier0Key = beforePkg to fastCacheGoal
                     }
@@ -1244,8 +1268,9 @@ class AgentEngine(
                         val reasonTag = if (loopGuard.oscillationDetected) "oscillation (A↔B)" else "repeated stall"
                         // Self-heal poisoned zero-LLM cache/auto-tier0 entries whenever A<->B loop or stall hits.
                         lastZeroLlmCacheTap?.let { (cp, cs, cg) ->
-                            SkydiveActionCache.recordFailure(cp, cs, cg)
+                            SkydiveActionCache.recordFailure(cp, cs, cg, lastZeroLlmCacheStableSig)
                             lastZeroLlmCacheTap = null
+                            lastZeroLlmCacheStableSig = ""
                         }
                         lastZeroLlmAutoTier0Key?.let { (ap, ag) ->
                             AutoTier0Store.recordFailure(ap, ag)
@@ -1382,7 +1407,11 @@ class AgentEngine(
                                     y = payload.y,
                                     sensitive = false,
                                     appVersion = payload.appVersion,
-                                    iconHash = payload.iconHash
+                                    iconHash = payload.iconHash,
+                                    context = payload.context,
+                                    expectedOutcome = payload.expectedOutcome,
+                                    stableSig = payload.stableSig,
+                                    actionKind = payload.actionKind
                                 )
                             }
                             pendingCachePromotions.clear()
@@ -1649,6 +1678,24 @@ class AgentEngine(
                     if (sweepMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(sweepMs, 0L, fastPath = true))
                 }
                 val seqBeforeExec = a11y.currentUiSeq()
+                // Capture 64-bit dHash right before tapping unlabeled icon buttons (0 extra screenshots/LLM calls).
+                val preTapIconHash = if (
+                    capture != null &&
+                    !needsGate &&
+                    !execAction.sensitive &&
+                    execAction.action in setOf("tap", "long_press") &&
+                    targetElemPre != null &&
+                    targetElemPre.label.isBlank()
+                ) {
+                    val bmp = try { capture.captureBitmap() } catch (_: Exception) { null }
+                    if (bmp != null) {
+                        try {
+                            ActionCacheIconHashHelper.computeSingleHash(bmp, targetElemPre)
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                    } else ""
+                } else ""
                 val res = execute(execAction, a11y, w, h, targetElemPre, combinedElems)
                 val ok = res.ok
                 val dispatchMs = (System.currentTimeMillis() - tDispatchStart).coerceAtLeast(0L)
@@ -1852,6 +1899,12 @@ class AgentEngine(
                         afterElems,
                         afterKbOpen
                     )
+                    val prefStableCacheSig = ActionCacheScreenFingerprint.buildStable(
+                        afterPkg,
+                        PilotAccessibilityService.currentActivity,
+                        afterElems,
+                        afterKbOpen
+                    )
                     val prefAppVer = AppVersionHelper.getVersionCode(context, afterPkg)
                     val prefLikelyZeroLlm = SkydiveFastPath.tryMatch(
                         goal = goal,
@@ -1866,7 +1919,8 @@ class AgentEngine(
                         elements = afterElems,
                         recentHistory = nextHistorySnap,
                         appVersion = prefAppVer,
-                        requireVerifiedTrust = true
+                        requireVerifiedTrust = true,
+                        stableSig = prefStableCacheSig
                     ) != null || skillPackStore.tryMatchExecutableSkill(
                         pkg = afterPkg,
                         goal = nextPlanSnap.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal,
@@ -1942,12 +1996,37 @@ class AgentEngine(
                 val resolvedLabel = matchedEl?.label?.ifBlank { targetText } ?: targetText
                 val stepGatedOrSensitive = needsGate || execAction.sensitive || a11y.focusedIsPassword() ||
                     (matchedEl?.state?.contains("password", ignoreCase = true) == true)
-                // Passive auto-learn: buffer successful taps until Verifier confirms done; prune broken spots immediately.
+                // Passive auto-learn: buffer successful taps (including unlabeled icons with dHash/resId) until Verifier confirms done.
+                val hasCacheAnchor = resolvedLabel.isNotBlank() ||
+                    matchedEl?.resId?.isNotBlank() == true ||
+                    preTapIconHash.length == 16
                 if (execAction.action in setOf("tap", "long_press") && !stepGatedOrSensitive &&
-                    execAction.x in 0..1000 && execAction.y in 0..1000 && resolvedLabel.isNotBlank()
+                    execAction.x in 0..1000 && execAction.y in 0..1000 && hasCacheAnchor
                 ) {
-                    val spotSucceeded = ok && tapFinalChanged && !lastNoChange
+                    val actualOutcome = ActionCacheScreenFingerprint.classifyOutcome(
+                        beforePkg = beforePkg,
+                        afterPkg = afterPkg,
+                        beforeElems = screenElems,
+                        afterElems = afterElems,
+                        beforeKb = kbOpenThisStep,
+                        afterKb = afterKbOpen
+                    )
                     val activeGoalKey = plan.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal
+                    val cacheOutcomeOk = if (plannerTier == "ActionCache" && ok) {
+                        val matchedExpected = SkydiveActionCache.verifyOutcome(
+                            pkg = beforePkg,
+                            screenSig = richCacheSig,
+                            goal = activeGoalKey,
+                            actualOutcome = actualOutcome,
+                            uiChanged = tapFinalChanged && !lastNoChange,
+                            stableSig = stableCacheSig
+                        )
+                        if (!matchedExpected) {
+                            log("↺ ক্যাশ ফলাফল মেলেনি ($actualOutcome) — Trust কমানো হলো")
+                        }
+                        matchedExpected
+                    } else true
+                    val spotSucceeded = ok && tapFinalChanged && !lastNoChange && cacheOutcomeOk
                     activeTier0SkillId?.let { skillId ->
                         skillPackStore.recordSkillOutcome(skillId, spotSucceeded)
                     }
@@ -1980,7 +2059,12 @@ class AgentEngine(
                                     label = resolvedLabel,
                                     x = execAction.x,
                                     y = execAction.y,
-                                    appVersion = appVersionCode
+                                    iconHash = preTapIconHash,
+                                    appVersion = appVersionCode,
+                                    context = matchedEl?.context.orEmpty(),
+                                    expectedOutcome = actualOutcome,
+                                    stableSig = stableCacheSig,
+                                    actionKind = execAction.action
                                 )
                             )
                             val promoted = AutoTier0Store.recordSuccess(
@@ -1994,29 +2078,33 @@ class AgentEngine(
                                 log("⚡ AutoTier0 প্রোমোট হয়েছে: ${resolvedLabel.take(24)} (পরেরবার 0 LLM)")
                             }
                         }
-                        UserMemoryStore.recordAppAffinity(beforePkg, resolvedLabel, stepGatedOrSensitive)
-                        pendingSpots.recordCandidate(
-                            PendingLearnedSpot(
+                        if (resolvedLabel.isNotBlank()) {
+                            UserMemoryStore.recordAppAffinity(beforePkg, resolvedLabel, stepGatedOrSensitive)
+                            pendingSpots.recordCandidate(
+                                PendingLearnedSpot(
+                                    pkg = beforePkg,
+                                    label = resolvedLabel,
+                                    x = execAction.x,
+                                    y = execAction.y,
+                                    resId = matchedEl?.resId.orEmpty(),
+                                    screenSig = screenSig
+                                )
+                            )
+                        }
+                    } else {
+                        SkydiveActionCache.recordFailure(beforePkg, richCacheSig, activeGoalKey, stableCacheSig)
+                        AutoTier0Store.recordFailure(beforePkg, activeGoalKey)
+                        if (resolvedLabel.isNotBlank()) {
+                            trainingStore.recordOutcome(
                                 pkg = beforePkg,
                                 label = resolvedLabel,
+                                resId = matchedEl?.resId.orEmpty(),
+                                screenSig = screenSig,
                                 x = execAction.x,
                                 y = execAction.y,
-                                resId = matchedEl?.resId.orEmpty(),
-                                screenSig = screenSig
+                                succeeded = false
                             )
-                        )
-                    } else {
-                        SkydiveActionCache.recordFailure(beforePkg, richCacheSig, activeGoalKey)
-                        AutoTier0Store.recordFailure(beforePkg, activeGoalKey)
-                        trainingStore.recordOutcome(
-                            pkg = beforePkg,
-                            label = resolvedLabel,
-                            resId = matchedEl?.resId.orEmpty(),
-                            screenSig = screenSig,
-                            x = execAction.x,
-                            y = execAction.y,
-                            succeeded = false
-                        )
+                        }
                     }
                 }
                 val prunedSteps = macroRecorder?.record(
@@ -2038,8 +2126,9 @@ class AgentEngine(
                         pendingCachePromotions.removeAt(pendingCachePromotions.lastIndex)
                     }
                     lastZeroLlmCacheTap?.let { (cp, cs, cg) ->
-                        SkydiveActionCache.recordFailure(cp, cs, cg)
+                        SkydiveActionCache.recordFailure(cp, cs, cg, lastZeroLlmCacheStableSig)
                         lastZeroLlmCacheTap = null
+                        lastZeroLlmCacheStableSig = ""
                     }
                     lastZeroLlmAutoTier0Key?.let { (ap, ag) ->
                         AutoTier0Store.recordFailure(ap, ag)

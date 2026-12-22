@@ -89,6 +89,152 @@ object ActionCacheScreenFingerprint {
         parts.addAll(anchors)
         return parts.joinToString("|").take(240)
     }
+
+    /**
+     * Structural chrome-only fingerprint (immune to dynamic feed posts, unread counts, timestamps).
+     * Combines Activity + selected tab + keyboard/search flags + top/bottom stable resource-IDs only.
+     */
+    fun buildStable(
+        pkg: String,
+        activityName: String,
+        elements: List<ScreenElement>,
+        kbOpen: Boolean = false
+    ): String {
+        val parts = ArrayList<String>(10)
+        val cleanAct = activityName.trim().substringAfterLast('.')
+            .replace(Regex("""[^A-Za-z0-9_]"""), "")
+            .lowercase()
+            .take(32)
+        if (cleanAct.length >= 3) parts.add("act=$cleanAct")
+
+        val selected = elements.asSequence()
+            .filter {
+                it.state.contains("selected", ignoreCase = true) ||
+                    it.state.contains("checked", ignoreCase = true)
+            }
+            .mapNotNull { el ->
+                val raw = el.resId.trim().lowercase().replace('|', ' ')
+                if (raw.length in 2..28 && !digitsRunRe.containsMatchIn(raw)) raw else null
+            }
+            .distinct()
+            .take(2)
+            .toList()
+        for (s in selected) parts.add("sel=$s")
+
+        if (kbOpen) parts.add("kb=1")
+        if (ZeroLlmAntiLoop.hasOpenSearchInput(elements)) parts.add("srch=1")
+
+        // Only top/bottom structural resource-IDs (never volatile middle-screen feed text).
+        val chromeRes = elements.asSequence()
+            .filter { it.resId.isNotBlank() && (it.cy <= 220 || it.cy >= 780) }
+            .map { el ->
+                val z = zoneOf(el.cx, el.cy)
+                val clean = el.resId.trim().substringAfterLast('/').lowercase().replace('|', ' ')
+                if (clean.length in 2..28 && !digitsRunRe.containsMatchIn(clean)) "$z:$clean" else ""
+            }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .sorted()
+            .take(6)
+            .toList()
+        parts.addAll(chromeRes)
+        return parts.joinToString("|").take(200)
+    }
+
+    /** Classifies the real post-action state transition for self-verifying Action Cache replay. */
+    fun classifyOutcome(
+        beforePkg: String,
+        afterPkg: String,
+        beforeElems: List<ScreenElement>,
+        afterElems: List<ScreenElement>,
+        beforeKb: Boolean,
+        afterKb: Boolean
+    ): String {
+        if (beforePkg.isNotBlank() && afterPkg.isNotBlank() && !beforePkg.equals(afterPkg, ignoreCase = true)) {
+            return "pkg_changed"
+        }
+        val beforeSearch = ZeroLlmAntiLoop.hasOpenSearchInput(beforeElems)
+        val afterSearch = ZeroLlmAntiLoop.hasOpenSearchInput(afterElems)
+        if (!beforeSearch && afterSearch) return "search_opened"
+        if (!beforeKb && afterKb) return "kb_opened"
+
+        val beforeSel = selectedTokens(beforeElems)
+        val afterSel = selectedTokens(afterElems)
+        if (afterSel.isNotEmpty() && beforeSel != afterSel) return "tab_changed"
+        return "ui_changed"
+    }
+
+    /** Checks whether the observed post-tap outcome satisfies what the cached action promised. */
+    fun outcomeMatches(expectedOutcome: String, actualOutcome: String, uiChanged: Boolean): Boolean {
+        val exp = expectedOutcome.trim().lowercase()
+        if (exp.isBlank() || exp == "ui_changed") return uiChanged
+        if (exp == actualOutcome) return true
+        // Opening search naturally implies keyboard/ui change in some apps; accept pkg_changed as higher transition
+        if (exp == "search_opened" && actualOutcome in setOf("search_opened", "kb_opened", "pkg_changed")) return true
+        if (exp == "kb_opened" && actualOutcome in setOf("kb_opened", "search_opened")) return true
+        if (exp == "tab_changed" && actualOutcome in setOf("tab_changed", "pkg_changed")) return true
+        return false
+    }
+
+    private fun selectedTokens(elems: List<ScreenElement>): Set<String> =
+        elems.asSequence()
+            .filter {
+                it.state.contains("selected", ignoreCase = true) ||
+                    it.state.contains("checked", ignoreCase = true)
+            }
+            .mapNotNull { el ->
+                val raw = el.resId.ifBlank { el.label }.trim().lowercase()
+                if (raw.length >= 2) raw else null
+            }
+            .toSet()
+}
+
+/** Zero-network helper to compute perceptual 64-bit dHashes for unlabeled icon buttons from an existing screen bitmap. */
+object ActionCacheIconHashHelper {
+    fun computeSingleHash(screenBitmap: android.graphics.Bitmap, el: ScreenElement): String {
+        return try {
+            val bw = screenBitmap.width
+            val bh = screenBitmap.height
+            if (bw < 32 || bh < 32) return ""
+            val left = (el.left * bw / 1000).coerceIn(0, bw - 1)
+            val top = (el.top * bh / 1000).coerceIn(0, bh - 1)
+            val right = (el.right * bw / 1000).coerceIn(left + 1, bw)
+            val bottom = (el.bottom * bh / 1000).coerceIn(top + 1, bh)
+            val cw = right - left
+            val ch = bottom - top
+            if (cw < 10 || ch < 10 || cw > bw / 2 || ch > bh / 3) return ""
+            val crop = android.graphics.Bitmap.createBitmap(screenBitmap, left, top, cw, ch)
+            try {
+                IconHash.computeFromBitmap(crop)
+            } finally {
+                if (crop !== screenBitmap) crop.recycle()
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun computeElementHashes(
+        screenBitmap: android.graphics.Bitmap,
+        elements: List<ScreenElement>,
+        maxIcons: Int = 12
+    ): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val candidates = elements.asSequence()
+            .filter { el ->
+                (el.kind == "button" || el.kind == "input") &&
+                    !el.state.contains("disabled", ignoreCase = true) &&
+                    (el.right - el.left) in 18..260 &&
+                    (el.bottom - el.top) in 18..180
+            }
+            .sortedBy { if (it.label.isBlank()) 0 else 1 }
+            .take(maxIcons)
+        for (el in candidates) {
+            val h = computeSingleHash(screenBitmap, el)
+            if (h.length == 16) out[el.id] = h
+        }
+        return out
+    }
 }
 
 /**

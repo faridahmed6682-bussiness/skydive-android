@@ -1726,11 +1726,30 @@ object SkydiveActionCache {
         val zone: String = "",
         val iconHash: String = "",
         val appVersion: Long = 0L,
-        val trust: Int = 1
+        val trust: Int = 1,
+        val context: String = "",
+        val expectedOutcome: String = "",
+        val failCount: Int = 0,
+        val stableSig: String = "",
+        val actionKind: String = "tap"
     )
 
+    data class CacheStats(
+        val totalEntries: Int,
+        val verifiedEntries: Int,
+        val iconEntries: Int,
+        val totalHits: Int,
+        val totalFails: Int
+    ) {
+        val accuracyPercent: Int
+            get() {
+                val denom = totalHits + totalFails
+                return if (denom <= 0) 100 else ((totalHits * 100) / denom).coerceIn(0, 100)
+            }
+    }
+
     const val MIN_TRUST_FOR_AUTO_REPLAY = 2
-    private const val MAX_ENTRIES = 250
+    private const val MAX_ENTRIES = 350
     private val sensitiveRe = Regex(
         """(?i)\b(pay|payment|bkash|nagad|rocket|upay|send\s*money|transfer|delete|remove|uninstall|password|passcode|otp|pin|confirm\s*order|checkout|logout|sign\s*out|block|report)\b|টাকা|পেমেন্ট|ডিলিট|মুছ|আনইনস্টল|পাসওয়ার্ড|পাসওয়ার্ড|ওটিপি|পিন"""
     )
@@ -1766,6 +1785,20 @@ object SkydiveActionCache {
         return "${pkg.trim().lowercase()}|${screenSig.trim()}|$tmpl"
     }
 
+    /** Structural chrome-only fallback key immune to dynamic feed posts/badges. */
+    fun stableCacheKey(pkg: String, stableSig: String, goal: String): String? {
+        val clean = stableSig.trim()
+        if (clean.length < 4) return null
+        return "${pkg.trim().lowercase()}|s:$clean|${normalizeGoal(goal)}"
+    }
+
+    fun stableIntentCacheKey(pkg: String, stableSig: String, goal: String): String? {
+        val clean = stableSig.trim()
+        if (clean.length < 4) return null
+        val tmpl = ActionCacheIntentTemplate.toTemplateKey(goal) ?: return null
+        return "${pkg.trim().lowercase()}|s:$clean|$tmpl"
+    }
+
     private val transientNavLabelRe = Regex(
         """(?i)^(?:back|navigate\s*up|go\s*back|previous|close|cancel|clear|clear\s*text|clear\s*query|dismiss|not\s*now|maybe\s*later|ব্যাক|পেছনে|পিছনে|বন্ধ|বন্ধ\s*করুন|বাতিল|মুছে\s*ফেলুন|এখন\s*না)$"""
     )
@@ -1782,9 +1815,20 @@ object SkydiveActionCache {
         return false
     }
 
-    fun isSafeToCache(goal: String, label: String, resId: String, sensitive: Boolean): Boolean {
+    private fun isValidIconHash(raw: String): Boolean {
+        val h = raw.trim().lowercase()
+        return h.length == 16 && h.toULongOrNull(16) != null
+    }
+
+    fun isSafeToCache(
+        goal: String,
+        label: String,
+        resId: String,
+        sensitive: Boolean,
+        iconHash: String = ""
+    ): Boolean {
         if (sensitive) return false
-        if (label.isBlank() && resId.isBlank()) return false
+        if (label.isBlank() && resId.isBlank() && !isValidIconHash(iconHash)) return false
         if (sensitiveRe.containsMatchIn(goal) || sensitiveRe.containsMatchIn(label)) return false
         return true
     }
@@ -1798,13 +1842,19 @@ object SkydiveActionCache {
         y: Int,
         zone: String,
         iconHash: String,
-        appVersion: Long
+        appVersion: Long,
+        context: String,
+        expectedOutcome: String,
+        stableSig: String,
+        actionKind: String
     ) {
         val prev = entries[key]
         val sameTarget = prev != null && (
             (resId.isNotBlank() && prev.resId.equals(resId, ignoreCase = true)) ||
                 (resId.isBlank() && prev.resId.isBlank() &&
-                    label.isNotBlank() && prev.label.equals(label, ignoreCase = true))
+                    label.isNotBlank() && prev.label.equals(label, ignoreCase = true)) ||
+                (label.isBlank() && resId.isBlank() && isValidIconHash(iconHash) &&
+                    prev.iconHash.isNotBlank() && IconHash.hammingDistance(prev.iconHash, iconHash) <= 6)
             )
         val versionChanged = prev != null && prev.appVersion > 0L && appVersion > 0L && prev.appVersion != appVersion
         val nextTrust = when {
@@ -1812,7 +1862,9 @@ object SkydiveActionCache {
             sameTarget -> (prev!!.trust + 1).coerceAtMost(10)
             else -> 1
         }
-        val cleanHash = iconHash.trim().lowercase().takeIf { it.length == 16 && it.toULongOrNull(16) != null }.orEmpty()
+        val cleanHash = iconHash.trim().lowercase().takeIf { isValidIconHash(it) }.orEmpty()
+        val cleanAction = if (actionKind == "long_press") "long_press" else "tap"
+        val cleanOutcome = expectedOutcome.trim().take(24)
         entries[key] = Entry(
             key = key,
             pkg = pkg.trim().lowercase(),
@@ -1825,7 +1877,12 @@ object SkydiveActionCache {
             zone = zone.ifBlank { ActionCacheScreenFingerprint.zoneOf(x, y) },
             iconHash = cleanHash.ifBlank { prev?.iconHash.orEmpty() },
             appVersion = if (appVersion > 0L) appVersion else (prev?.appVersion ?: 0L),
-            trust = nextTrust
+            trust = nextTrust,
+            context = context.trim().take(48).ifBlank { prev?.context.orEmpty() },
+            expectedOutcome = cleanOutcome.ifBlank { prev?.expectedOutcome.orEmpty() },
+            failCount = if (versionChanged || !sameTarget) 0 else (prev?.failCount ?: 0),
+            stableSig = stableSig.trim().take(200).ifBlank { prev?.stableSig.orEmpty() },
+            actionKind = cleanAction
         )
         dirty = true
     }
@@ -1840,16 +1897,47 @@ object SkydiveActionCache {
         y: Int,
         sensitive: Boolean = false,
         appVersion: Long = 0L,
-        iconHash: String = ""
+        iconHash: String = "",
+        context: String = "",
+        expectedOutcome: String = "",
+        stableSig: String = "",
+        actionKind: String = "tap"
     ): Boolean {
         if (pkg.isBlank() || screenSig.isBlank() || goal.isBlank()) return false
         if (x !in 0..1000 || y !in 0..1000) return false
         if (isTransientNavTarget(label, resId)) return false
-        if (!isSafeToCache(goal, label, resId, sensitive)) return false
+        if (!isSafeToCache(goal, label, resId, sensitive, iconHash)) return false
         val zone = ActionCacheScreenFingerprint.zoneOf(x, y)
         val primaryKey = intentCacheKey(pkg, screenSig, goal) ?: cacheKey(pkg, screenSig, goal)
-        storeEntry(primaryKey, pkg, resId, label, x, y, zone, iconHash, appVersion)
+        storeEntry(
+            primaryKey, pkg, resId, label, x, y, zone, iconHash, appVersion,
+            context, expectedOutcome, stableSig, actionKind
+        )
+        // Mirror under stable structural chrome key so feed refreshes keep hitting cleanly
+        val stableKey = stableIntentCacheKey(pkg, stableSig, goal) ?: stableCacheKey(pkg, stableSig, goal)
+        if (stableKey != null && stableKey != primaryKey) {
+            storeEntry(
+                stableKey, pkg, resId, label, x, y, zone, iconHash, appVersion,
+                context, expectedOutcome, stableSig, actionKind
+            )
+        }
         return true
+    }
+
+    /** True if a cached entry matching this goal exists and requires live icon dHash matching. */
+    @Synchronized fun needsIconHashesForLookup(
+        pkg: String,
+        screenSig: String,
+        goal: String,
+        stableSig: String = ""
+    ): Boolean {
+        val candidates = listOfNotNull(
+            cacheKey(pkg, screenSig, goal),
+            intentCacheKey(pkg, screenSig, goal),
+            stableCacheKey(pkg, stableSig, goal),
+            stableIntentCacheKey(pkg, stableSig, goal)
+        )
+        return candidates.any { k -> entries[k]?.iconHash?.length == 16 }
     }
 
     private fun resolveCandidate(
@@ -1863,27 +1951,34 @@ object SkydiveActionCache {
                 el.cx in 0..1000 && el.cy in 0..1000
         }
         val entryZone = entry.zone.ifBlank { ActionCacheScreenFingerprint.zoneOf(entry.x, entry.y) }
-        fun preferZone(list: List<ScreenElement>, maxDistSq: Int): ScreenElement? {
+        val entryCtx = entry.context.trim().lowercase()
+
+        fun preferContextAndZone(list: List<ScreenElement>, maxDistSq: Int, allowSingleFar: Boolean): ScreenElement? {
             if (list.isEmpty()) return null
-            if (list.size == 1) return list[0]
-            val sameZone = list.filter { ActionCacheScreenFingerprint.zoneOf(it.cx, it.cy) == entryZone }
-            val pool = sameZone.ifEmpty { list }
-            return pool.minByOrNull { dxDySq(it.cx, it.cy, entry.x, entry.y) }
-                ?.takeIf { sameZone.size == 1 || dxDySq(it.cx, it.cy, entry.x, entry.y) <= maxDistSq }
+            val ctxPool = if (entryCtx.length >= 2) {
+                list.filter { it.context.trim().equals(entryCtx, ignoreCase = true) }.ifEmpty { list }
+            } else list
+            val sameZone = ctxPool.filter { ActionCacheScreenFingerprint.zoneOf(it.cx, it.cy) == entryZone }
+            val pool = sameZone.ifEmpty { ctxPool }
+            val best = pool.minByOrNull { dxDySq(it.cx, it.cy, entry.x, entry.y) } ?: return null
+            val dSq = dxDySq(best.cx, best.cy, entry.x, entry.y)
+            // Strict drift guard: never blindly click a same-labeled button in a totally different corner
+            if (sameZone.isEmpty() && !allowSingleFar && dSq > 340 * 340) return null
+            return best.takeIf { sameZone.size == 1 || allowSingleFar && list.size == 1 && dSq <= 420 * 420 || dSq <= maxDistSq }
         }
 
         // 1) Resource-ID match (device/resolution-independent)
         if (entry.resId.isNotBlank()) {
             val byRes = interactive.filter { it.resId.equals(entry.resId, ignoreCase = true) }
-            preferZone(byRes, 140 * 140)?.let { return it }
+            preferContextAndZone(byRes, 150 * 150, allowSingleFar = true)?.let { return it }
         }
-        // 2) Semantic label match with universal 3x3 zone tie-breaking
+        // 2) Semantic label match with context + universal 3x3 zone tie-breaking
         if (entry.label.length >= 2) {
             val byLabel = interactive.filter { ClickPrecisionGuard.labelsCompatible(entry.label, it.label) }
-            preferZone(byLabel, 110 * 110)?.let { return it }
+            preferContextAndZone(byLabel, 115 * 115, allowSingleFar = false)?.let { return it }
         }
-        // 3) Perceptual 64-bit dHash match for unlabeled icon buttons (same zone, Hamming <= 6)
-        if (entry.iconHash.length == 16 && liveIconHashes.isNotEmpty()) {
+        // 3) Perceptual 64-bit dHash match for unlabeled icon buttons (same zone, Hamming <= 6, margin >= 2)
+        if (isValidIconHash(entry.iconHash) && liveIconHashes.isNotEmpty()) {
             val iconMatches = interactive.mapNotNull { el ->
                 val h = liveIconHashes[el.id] ?: return@mapNotNull null
                 val dist = IconHash.hammingDistance(entry.iconHash, h)
@@ -1900,8 +1995,8 @@ object SkydiveActionCache {
     }
 
     /**
-     * Resolves a cached tap against live [elements]. Checks exact key first, then
-     * reusable intent-template key. Matches by resource-id -> label + zone -> icon dHash.
+     * Resolves a cached action against live [elements]. Priority order:
+     * exact key -> intent-template key -> stable structural key -> stable intent-template key.
      */
     @Synchronized fun lookup(
         pkg: String,
@@ -1911,19 +2006,25 @@ object SkydiveActionCache {
         recentHistory: List<String> = emptyList(),
         appVersion: Long = 0L,
         requireVerifiedTrust: Boolean = false,
-        liveIconHashes: Map<String, String> = emptyMap()
+        liveIconHashes: Map<String, String> = emptyMap(),
+        stableSig: String = ""
     ): AgentAction? {
         if (pkg.isBlank() || screenSig.isBlank() || goal.isBlank() || elements.isEmpty()) return null
         val exactKey = cacheKey(pkg, screenSig, goal)
         val tmplKey = intentCacheKey(pkg, screenSig, goal)
+        val stableKey = stableCacheKey(pkg, stableSig, goal)
+        val stableTmplKey = stableIntentCacheKey(pkg, stableSig, goal)
+
         val keyPair = when {
             entries.containsKey(exactKey) -> exactKey to entries[exactKey]!!
             tmplKey != null && entries.containsKey(tmplKey) -> tmplKey to entries[tmplKey]!!
+            stableKey != null && entries.containsKey(stableKey) -> stableKey to entries[stableKey]!!
+            stableTmplKey != null && entries.containsKey(stableTmplKey) -> stableTmplKey to entries[stableTmplKey]!!
             else -> return null
         }
         val (key, entry) = keyPair
         if (isTransientNavTarget(entry.label, entry.resId) ||
-            !isSafeToCache(goal, entry.label, entry.resId, sensitive = false)
+            !isSafeToCache(goal, entry.label, entry.resId, sensitive = false, iconHash = entry.iconHash)
         ) {
             entries.remove(key)
             dirty = true
@@ -1931,6 +2032,8 @@ object SkydiveActionCache {
         }
         // Require at least 2 verified outcomes before autonomous replay when requested by engine.
         if (requireVerifiedTrust && entry.trust < MIN_TRUST_FOR_AUTO_REPLAY) return null
+        // Auto-demote chronic misfires if failure rate grows high after multiple attempts
+        if (requireVerifiedTrust && entry.failCount >= 3 && entry.failCount >= entry.hitCount) return null
         // Auto re-verify if the target app updated since this entry was learned.
         if (appVersion > 0L && entry.appVersion > 0L && entry.appVersion != appVersion) return null
 
@@ -1954,15 +2057,52 @@ object SkydiveActionCache {
             return null
         }
 
-        val tag = if (key == tmplKey) "ActionCache T" else "ActionCache"
+        val tag = when (key) {
+            tmplKey -> "ActionCache T"
+            stableKey, stableTmplKey -> "ActionCache S"
+            else -> "ActionCache"
+        }
         return AgentAction(
-            action = "tap",
+            action = if (entry.actionKind == "long_press") "long_press" else "tap",
             x = chosen.cx,
             y = chosen.cy,
             targetId = chosen.id,
-            reason = "⚡ $tag: ${chosen.label.ifBlank { entry.resId }.take(26)}",
+            reason = "⚡ $tag: ${chosen.label.ifBlank { entry.resId }.ifBlank { "icon" }.take(26)}",
             confidence = if (entry.trust >= MIN_TRUST_FOR_AUTO_REPLAY) 0.96 else 0.92
         )
+    }
+
+    /** Returns the expected post-action outcome saved for a cache key (used for self-healing verification). */
+    @Synchronized fun expectedOutcomeFor(
+        pkg: String,
+        screenSig: String,
+        goal: String,
+        stableSig: String = ""
+    ): String {
+        val candidates = listOfNotNull(
+            cacheKey(pkg, screenSig, goal),
+            intentCacheKey(pkg, screenSig, goal),
+            stableCacheKey(pkg, stableSig, goal),
+            stableIntentCacheKey(pkg, stableSig, goal)
+        )
+        return candidates.firstNotNullOfOrNull { entries[it]?.expectedOutcome?.takeIf { o -> o.isNotBlank() } }.orEmpty()
+    }
+
+    /** Verifies a fired cache entry against the actual post-tap outcome; penalizes immediately on mismatch. */
+    @Synchronized fun verifyOutcome(
+        pkg: String,
+        screenSig: String,
+        goal: String,
+        actualOutcome: String,
+        uiChanged: Boolean,
+        stableSig: String = ""
+    ): Boolean {
+        val expected = expectedOutcomeFor(pkg, screenSig, goal, stableSig)
+        val ok = ActionCacheScreenFingerprint.outcomeMatches(expected, actualOutcome, uiChanged)
+        if (!ok) {
+            recordFailure(pkg, screenSig, goal, stableSig)
+        }
+        return ok
     }
 
     @Synchronized fun invalidate(pkg: String, screenSig: String, goal: String) {
@@ -1974,16 +2114,32 @@ object SkydiveActionCache {
         }
     }
 
-    @Synchronized fun recordFailure(pkg: String, screenSig: String, goal: String) {
+    @Synchronized fun recordFailure(pkg: String, screenSig: String, goal: String, stableSig: String = "") {
         fun penalize(k: String) {
             val prev = entries[k] ?: return
             val nextTrust = prev.trust - 1
             if (nextTrust <= 0) entries.remove(k)
-            else entries[k] = prev.copy(trust = nextTrust)
+            else entries[k] = prev.copy(trust = nextTrust, failCount = prev.failCount + 1)
             dirty = true
         }
         penalize(cacheKey(pkg, screenSig, goal))
         intentCacheKey(pkg, screenSig, goal)?.let { penalize(it) }
+        stableCacheKey(pkg, stableSig, goal)?.let { penalize(it) }
+        stableIntentCacheKey(pkg, stableSig, goal)?.let { penalize(it) }
+    }
+
+    @Synchronized fun stats(): CacheStats {
+        var verified = 0
+        var icons = 0
+        var hits = 0
+        var fails = 0
+        for (e in entries.values) {
+            if (e.trust >= MIN_TRUST_FOR_AUTO_REPLAY) verified++
+            if (e.iconHash.length == 16) icons++
+            hits += e.hitCount
+            fails += e.failCount
+        }
+        return CacheStats(entries.size, verified, icons, hits, fails)
     }
 
     @Synchronized fun encodeJson(): String = buildString {
@@ -2001,7 +2157,13 @@ object SkydiveActionCache {
             if (e.zone.isNotBlank()) append(",\"zone\":\"").append(esc(e.zone)).append('"')
             if (e.iconHash.isNotBlank()) append(",\"hash\":\"").append(esc(e.iconHash)).append('"')
             if (e.appVersion > 0L) append(",\"ver\":").append(e.appVersion)
-            append(",\"trust\":").append(e.trust).append('}')
+            append(",\"trust\":").append(e.trust)
+            if (e.context.isNotBlank()) append(",\"ctx\":\"").append(esc(e.context)).append('"')
+            if (e.expectedOutcome.isNotBlank()) append(",\"out\":\"").append(esc(e.expectedOutcome)).append('"')
+            if (e.failCount > 0) append(",\"fails\":").append(e.failCount)
+            if (e.stableSig.isNotBlank()) append(",\"ssig\":\"").append(esc(e.stableSig)).append('"')
+            if (e.actionKind != "tap") append(",\"act\":\"").append(esc(e.actionKind)).append('"')
+            append('}')
         }
         append("]}")
     }
@@ -2042,17 +2204,27 @@ object SkydiveActionCache {
                             val hash = ActionParser.stringField(obj, "hash").orEmpty()
                             val ver = ActionParser.doubleField(obj, "ver")?.toLong()?.coerceAtLeast(0L) ?: 0L
                             val trust = (ActionParser.intField(obj, "trust") ?: 1).coerceIn(1, 10)
+                            val ctx = ActionParser.stringField(obj, "ctx").orEmpty()
+                            val out = ActionParser.stringField(obj, "out").orEmpty()
+                            val fails = (ActionParser.intField(obj, "fails") ?: 0).coerceAtLeast(0)
+                            val ssig = ActionParser.stringField(obj, "ssig").orEmpty()
+                            val act = ActionParser.stringField(obj, "act").orEmpty().ifBlank { "tap" }
                             val goalPart = key.substringAfterLast('|', "")
                             if (key.isNotBlank() && pkg.isNotBlank() && x in 0..1000 && y in 0..1000 &&
                                 !isTransientNavTarget(label, res) &&
-                                isSafeToCache(goalPart, label, res, sensitive = false)
+                                isSafeToCache(goalPart, label, res, sensitive = false, iconHash = hash)
                             ) {
                                 entries[key] = Entry(
                                     key, pkg, res, label.take(80), x, y, hits, ts,
                                     zone = zone.ifBlank { ActionCacheScreenFingerprint.zoneOf(x, y) },
                                     iconHash = hash,
                                     appVersion = ver,
-                                    trust = trust
+                                    trust = trust,
+                                    context = ctx.take(48),
+                                    expectedOutcome = out.take(24),
+                                    failCount = fails,
+                                    stableSig = ssig.take(200),
+                                    actionKind = if (act == "long_press") "long_press" else "tap"
                                 )
                                 loaded++
                             }
