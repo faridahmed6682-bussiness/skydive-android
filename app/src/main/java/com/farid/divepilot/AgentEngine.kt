@@ -108,10 +108,12 @@ class AgentEngine(
         val autoTier0File = java.io.File(context.filesDir, "divepilot-auto-tier0.json")
         val appPolicyFile = java.io.File(context.filesDir, "divepilot-app-policy.json")
         val userMemoryFile = java.io.File(context.filesDir, "divepilot-user-memory.json")
+        val appExpFile = java.io.File(context.filesDir, "divepilot-app-experience.json")
         SkydiveActionCache.loadOnce(actionCacheFile)
         AutoTier0Store.loadOnce(autoTier0File)
         AppPolicyStore.loadOnce(appPolicyFile)
         UserMemoryStore.loadOnce(userMemoryFile)
+        AppExperienceMemory.loadOnce(appExpFile)
         val prewarmLanes = settings.lanes()
         if (prewarmLanes.isNotEmpty()) {
             ModelClient.prewarmEndpoints(prewarmLanes.map { it.baseUrl })
@@ -139,6 +141,30 @@ class AgentEngine(
                 log("🎯 কাজ: $goal")
             }
             saveCheckpoint(goal, resumeStep, history, "running")
+            // Zero-LLM local personal memory ("মনে রাখো আম্মু মানে নাজমা বেগম" / "remember ..."):
+            if (resumeHistory.isEmpty()) {
+                val remembered = PersonalMemoryParser.tryParseRememberCommand(goal)
+                if (remembered != null) {
+                    if (UserMemoryStore.remember(remembered.key, remembered.value)) {
+                        UserMemoryStore.saveIfDirty(userMemoryFile)
+                        TokenTracker.recordZeroLlmHit(500L)
+                        outcome = "done"
+                        uiStatus("✅ ${remembered.displayBn}")
+                        log("🧠 ${remembered.displayBn} (0 LLM)")
+                        speak(remembered.displayBn)
+                        main.postDelayed({ overlay.hideStatus() }, 1800)
+                        return
+                    }
+                }
+            }
+            val (goalAliasHint, resolvedGoal) = if (resumeHistory.isEmpty()) {
+                UserMemoryStore.expandAliases(goal)
+            } else {
+                "" to goal
+            }
+            if (goalAliasHint.isNotBlank()) {
+                log("🧠 মেমোরি থেকে চিনলাম: ${goalAliasHint.removePrefix("Aliases: ")}")
+            }
             // Fast local path: simple navigation/scroll commands execute with 0 LLM calls.
             if (resumeHistory.isEmpty()) {
                 val quick = FastLocalPlanner.matchSingleStep(goal)
@@ -160,7 +186,7 @@ class AgentEngine(
                 // Zero-LLM direct label match (e.g. "Search চাপো", "tap Play") — still runs SafetyGate!
                 if (a11yQuick != null) {
                     val liveElems = a11yQuick.screenElements()
-                    val directTap = DirectLabelMatcher.match(goal, liveElems)
+                    val directTap = DirectLabelMatcher.match(resolvedGoal, liveElems)
                     if (directTap != null && directTap.x in 0..1000 && directTap.y in 0..1000) {
                         val (dw, dh) = a11yQuick.realScreenSize()
                         val targetText = a11yQuick.nodeTextAt(directTap.x * dw / 1000, directTap.y * dh / 1000)
@@ -188,7 +214,7 @@ class AgentEngine(
             }
             val pkgBeforeLaunch = PilotAccessibilityService.currentPackage
             if (resumeHistory.isEmpty()) {
-                AppLauncher.tryDirectIntent(context, goal)?.let { desc ->
+                AppLauncher.tryDirectIntent(context, resolvedGoal)?.let { desc ->
                     log("⚡ Direct Intent: $desc")
                     history.add("executed direct Android intent: $desc")
                     waitForPackageChange(pkgBeforeLaunch, 1500L)
@@ -210,7 +236,7 @@ class AgentEngine(
                 }
             }
             val pkgBeforeAppLaunch = PilotAccessibilityService.currentPackage
-            AppLauncher.tryLaunch(context, goal)?.let { app ->
+            AppLauncher.tryLaunch(context, resolvedGoal)?.let { app ->
                 log("📱 $app খুললাম")
                 history.add("opened app $app directly by package intent")
                 waitForPackageChange(pkgBeforeAppLaunch, 1800L)
@@ -229,7 +255,7 @@ class AgentEngine(
                 // Fire safe Tier-0 deeplink immediately after app launch when available (skips 2-4 clicks).
                 val launchedPkg = PilotAccessibilityService.currentPackage
                 if (resumeHistory.isEmpty() && launchedPkg != pkgBeforeAppLaunch) {
-                    skillPackStore.tryMatchDeeplink(launchedPkg, goal)?.let { (dlRule, dlUri) ->
+                    skillPackStore.tryMatchDeeplink(launchedPkg, resolvedGoal)?.let { (dlRule, dlUri) ->
                         try {
                             val dlIntent = android.content.Intent(
                                 android.content.Intent.ACTION_VIEW,
@@ -268,11 +294,12 @@ class AgentEngine(
                     Thread.sleep(140)
                 }
             }
-            // AppAgentX Macro Replay: zero-LLM replay of previously learned safe multi-step workflows.
+            // AppAgentX Macro Replay: zero-LLM replay of previously learned safe multi-step workflows
+            // (including parameterized 1-2 slot macros and alias-resolved goals).
             if (resumeHistory.isEmpty() && settings.macrosEnabled) {
-                val matchedMacro = macroStore.findMatch(goal)
+                val matchedMacro = macroStore.findMatch(resolvedGoal) ?: macroStore.findMatch(goal)
                 if (matchedMacro != null) {
-                    val replayOk = replayMacro(matchedMacro, goal)
+                    val replayOk = replayMacro(matchedMacro, resolvedGoal)
                     if (replayOk) return
                     if (stopRequested) return
                     history.add("macro replay did not complete; continue cleanly with the live model")
@@ -323,6 +350,7 @@ class AgentEngine(
             var redundantNeedShotCount = 0
             var verifyRejectCount = 0
             var lastVerifySig = ""
+            var lastStalledScrollPkgSig: Pair<String, String>? = null
             var handedOffScreen: HandedOffScreen? = null
             var activeSweepSeed: PageBatchSweeper.SweepSeed? = null
             val sweptRowKeys = LinkedHashSet<String>()
@@ -498,7 +526,10 @@ class AgentEngine(
                         lastNoChange = lastNoChange
                     )
                     resolved?.takeUnless { cand ->
-                        blacklist.isBlacklisted(screenSig, cand)
+                        val candEl = screenElems.firstOrNull { it.id == cand.targetId }
+                        blacklist.isBlacklisted(screenSig, cand) ||
+                            (cand.action in setOf("tap", "long_press") && candEl != null &&
+                                AppExperienceMemory.isKnownBroken(beforePkg, screenSig, candEl.resId, candEl.label))
                     }
                 } else null
 
@@ -792,6 +823,8 @@ class AgentEngine(
                                     plan.promptBlock() +
                                     taskCounter.promptBlock() +
                                     UserMemoryStore.promptBlock(beforePkg) +
+                                    UserMemoryStore.aliasPromptBlock(goal) +
+                                    AppExperienceMemory.promptBlock(beforePkg, screenSig) +
                                     (if (kbOpenThisStep) "Keyboard: OPEN covering bottom y>=$kbTopThisStep..1000. If your target is obscured beneath the keyboard, press enter or back to close keyboard.\n" else "") +
                                     skillBlock +
                                     blacklistBlock +
@@ -1328,6 +1361,7 @@ class AgentEngine(
                     else -> 720L
                 }
                 var tapFinalChanged = false
+                var learnedTouchFallback = false
                 var settleOutcome = SettleOutcome(false, null)
                 if (ok && execAction.action in setOf("tap", "long_press")) {
                     settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = isFastTier, beforePkg = beforePkg)
@@ -1356,6 +1390,7 @@ class AgentEngine(
                             if (tapped) {
                                 settleOutcome = waitForScreenSettle(a11y, beforeSnap, 480L, fastMode = true, beforePkg = beforePkg)
                                 finalChanged = settleOutcome.changed
+                                if (finalChanged) learnedTouchFallback = true
                             }
                         } else {
                             log("⚠️ Tap-এ screen বদলায়নি (load হচ্ছে হতে পারে)")
@@ -1544,6 +1579,8 @@ class AgentEngine(
                                 prefLanes.take(1), goal, prefHist,
                                 "Pkg: $afterPkg\n" +
                                     nextPlanSnap.promptBlock() +
+                                    UserMemoryStore.aliasPromptBlock(goal) +
+                                    AppExperienceMemory.promptBlock(afterPkg, afterScreenSig) +
                                     (if (afterKbOpen) "Keyboard: OPEN covering bottom y>=$afterKbTop..1000.\n" else "") +
                                     prefSkillBlock +
                                     learnedText(prefGoalForSkills, afterElems, afterScreenSig, prefTokenSaver) +
@@ -1590,7 +1627,20 @@ class AgentEngine(
                     activeTier0SkillId?.let { skillId ->
                         skillPackStore.recordSkillOutcome(skillId, spotSucceeded)
                     }
+                    if (learnedTouchFallback) {
+                        AppExperienceMemory.recordTouchGestureRequired(
+                            beforePkg,
+                            matchedEl?.resId.orEmpty(),
+                            resolvedLabel
+                        )
+                    }
                     if (spotSucceeded) {
+                        AppExperienceMemory.recordControlSuccess(
+                            beforePkg,
+                            screenSig,
+                            matchedEl?.resId.orEmpty(),
+                            resolvedLabel
+                        )
                         SkydiveActionCache.recordSuccess(
                             pkg = beforePkg,
                             screenSig = screenSig,
@@ -1677,6 +1727,16 @@ class AgentEngine(
                 if (reflection.verdict == ReflectionVerdict.NO_CHANGE) {
                     consecutiveNoChange++
                     blacklist.recordFailure(screenSig, execAction, matchedEl?.label?.ifBlank { targetText } ?: targetText)
+                    if (execAction.action in setOf("tap", "long_press") && !stepGatedOrSensitive) {
+                        AppExperienceMemory.recordControlFailure(
+                            beforePkg,
+                            screenSig,
+                            matchedEl?.resId.orEmpty(),
+                            resolvedLabel
+                        )
+                    } else if (ScrollGeometry.isScrollAction(execAction.action)) {
+                        lastStalledScrollPkgSig = beforePkg to screenSig
+                    }
                     log("🪞 ${reflection.note}")
                     if (consecutiveNoChange >= 1 && CaptureService.instance != null) {
                         forceScreenshot = true
@@ -1686,6 +1746,12 @@ class AgentEngine(
                     }
                 } else {
                     consecutiveNoChange = 0
+                    if (ScrollGeometry.isScrollAction(execAction.action) &&
+                        lastStalledScrollPkgSig == (beforePkg to screenSig)
+                    ) {
+                        AppExperienceMemory.recordScrollTip(beforePkg, screenSig, execAction.action)
+                    }
+                    lastStalledScrollPkgSig = null
                 }
                 saveCheckpoint(goal, step + 1, history, "running")
                 if (!ok) {
@@ -2115,8 +2181,24 @@ class AgentEngine(
                         if (bReflect.verdict == ReflectionVerdict.NO_CHANGE) {
                             consecutiveNoChange++
                             blacklist.recordFailure(bBeforeScreenSig, regroundedNext, bLabel)
+                            if (!bSensitive && regroundedNext.action in setOf("tap", "long_press")) {
+                                AppExperienceMemory.recordControlFailure(
+                                    prevPkgForBatch,
+                                    bBeforeScreenSig,
+                                    bMatchedEl?.resId.orEmpty(),
+                                    bLabel
+                                )
+                            }
                         } else {
                             consecutiveNoChange = 0
+                            if (bRes.ok && bChanged && !bSensitive && regroundedNext.action in setOf("tap", "long_press")) {
+                                AppExperienceMemory.recordControlSuccess(
+                                    prevPkgForBatch,
+                                    bBeforeScreenSig,
+                                    bMatchedEl?.resId.orEmpty(),
+                                    bLabel
+                                )
+                            }
                         }
                         saveCheckpoint(goal, step + 1, history, "running")
                         prevActionForBatch = regroundedNext
@@ -2142,6 +2224,7 @@ class AgentEngine(
             try { AutoTier0Store.saveIfDirty(autoTier0File) } catch (_: Exception) {}
             try { AppPolicyStore.saveIfDirty(appPolicyFile) } catch (_: Exception) {}
             try { UserMemoryStore.saveIfDirty(userMemoryFile) } catch (_: Exception) {}
+            try { AppExperienceMemory.saveIfDirty(appExpFile) } catch (_: Exception) {}
             try { skillPackStore.flushHealthIfDirty() } catch (_: Exception) {}
             if (outcome == "done" || outcome == "stopped") {
                 try { checkpoints.clear() } catch (_: Exception) {}
@@ -2271,8 +2354,20 @@ class AgentEngine(
         notifyStep(1, macro.steps.size, goal, "⚡ Macro replay")
         for ((idx, step) in macro.steps.withIndex()) {
             if (stopRequested) return false
-            val liveElems = a11y.screenElements()
-            val action = step.toAgentAction(liveElems)
+            var action = step.toAgentAction(a11y.screenElements())
+            if (step.strictLabelMatch && (action.x !in 0..1000 || action.y !in 0..1000)) {
+                val targetWaitDeadline = System.currentTimeMillis() + 650L
+                while (!stopRequested && System.currentTimeMillis() < targetWaitDeadline) {
+                    val waitSeq = a11y.currentUiSeq()
+                    a11y.awaitUiEvent(waitSeq, 140L)
+                    action = step.toAgentAction(a11y.screenElements())
+                    if (action.x in 0..1000 && action.y in 0..1000) break
+                }
+                if (action.x !in 0..1000 || action.y !in 0..1000) {
+                    log("⚠️ ভেরিয়েবল টার্গেট '${step.targetLabel}' স্ক্রিনে মেলেনি — AI মোডে যাচ্ছি")
+                    return false
+                }
+            }
             val (w, h) = a11y.realScreenSize()
             val targetText = if (action.x in 0..1000 && action.y in 0..1000)
                 a11y.nodeTextAt(action.x * w / 1000, action.y * h / 1000) else ""
@@ -2439,10 +2534,16 @@ class AgentEngine(
                 else {
                     val tx = ClickPrecisionGuard.normToPx(action.x, w)
                     val ty = ClickPrecisionGuard.normToPx(action.y, h)
-                    val touchFirst = action.action == "long_press" || TapStrategy.preferTouchGesture(
-                        PilotAccessibilityService.currentPackage,
-                        a11y.isInsideWebViewAt(tx, ty)
-                    )
+                    val touchFirst = action.action == "long_press" ||
+                        TapStrategy.preferTouchGesture(
+                            PilotAccessibilityService.currentPackage,
+                            a11y.isInsideWebViewAt(tx, ty)
+                        ) ||
+                        AppExperienceMemory.shouldPreferTouchGesture(
+                            PilotAccessibilityService.currentPackage,
+                            expectedElem?.resId.orEmpty(),
+                            expectedElem?.label.orEmpty()
+                        )
                     if (!touchFirst && expectedElem != null &&
                         (expectedElem.resId.isNotBlank() || expectedElem.label.length >= 2) &&
                         a11y.clickMatchingNode(expectedElem.resId, expectedElem.label, tx, ty)

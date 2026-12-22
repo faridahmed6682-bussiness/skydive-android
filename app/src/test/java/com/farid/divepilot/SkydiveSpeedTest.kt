@@ -952,7 +952,148 @@ class SkydiveSpeedTest {
         val summary = telemetry.formatTaskSummaryBn()
         assertTrue("p50=934ms" in summary && "p95=2550ms" in summary && "75%" in summary)
     }
+
+    @Test fun parameterizedMacroHandlesOneAndTwoSlotsWithStrictLiveTargetCheck() {
+        val searchMacro = SavedMacro(
+            id = "m_yt_search",
+            goal = "YouTube এ cricket search করো",
+            normalizedGoal = MacroMatcher.normalizeGoal("YouTube এ cricket search করো"),
+            steps = listOf(
+                MacroStep("tap", 880, 75, targetLabel = "Search", resId = "menu_search", pkg = "com.google.android.youtube"),
+                MacroStep("type", 500, 90, text = "cricket", targetLabel = "Search YouTube", resId = "search_edit_text", pkg = "com.google.android.youtube"),
+                MacroStep("enter", pkg = "com.google.android.youtube")
+            ),
+            runCount = 3
+        )
+        val newSearch = MacroMatcher.findMatch("YouTube এ natok search করো", listOf(searchMacro))
+        assertNotNull(newSearch)
+        assertEquals("natok", newSearch!!.steps[1].text)
+
+        val oneSlotMsgMacro = SavedMacro(
+            id = "m_msg_one_slot",
+            goal = "Messenger এ Karim কে Hello পাঠাও",
+            normalizedGoal = MacroMatcher.normalizeGoal("Messenger এ Karim কে Hello পাঠাও"),
+            steps = listOf(
+                MacroStep("tap", 500, 320, targetLabel = "Karim", resId = "thread_title", pkg = "com.facebook.orca"),
+                MacroStep("type", 420, 920, text = "Hello", targetLabel = "Message", pkg = "com.facebook.orca"),
+                MacroStep("tap", 930, 920, targetLabel = "Send", resId = "send_btn", pkg = "com.facebook.orca")
+            ),
+            runCount = 4
+        )
+        val swapped = MacroMatcher.findMatch("Messenger এ Karim কে Assalamu Alaikum পাঠাও", listOf(oneSlotMsgMacro))
+        assertNotNull(swapped)
+        assertEquals("assalamu alaikum", swapped!!.steps[1].text)
+
+        val twoTypeMacro = SavedMacro(
+            id = "m_two_type",
+            goal = "Messenger এ Karim কে Hello পাঠাও",
+            normalizedGoal = MacroMatcher.normalizeGoal("Messenger এ Karim কে Hello পাঠাও"),
+            steps = listOf(
+                MacroStep("type", 450, 120, text = "Karim", resId = "search_input", pkg = "com.facebook.orca"),
+                MacroStep("tap", 500, 320, targetLabel = "Karim", resId = "row_title", pkg = "com.facebook.orca"),
+                MacroStep("type", 420, 920, text = "Hello", resId = "msg_input", pkg = "com.facebook.orca"),
+                MacroStep("tap", 930, 920, targetLabel = "Send", resId = "send_btn", pkg = "com.facebook.orca")
+            ),
+            runCount = 5
+        )
+        val matchedTwo = MacroMatcher.findMatch("Messenger এ Rahim কে কেমন আছো পাঠাও", listOf(twoTypeMacro))
+        assertNotNull(matchedTwo)
+        assertEquals("rahim", matchedTwo!!.steps[0].text)
+        assertEquals("rahim", matchedTwo.steps[1].targetLabel)
+        assertTrue(matchedTwo.steps[1].strictLabelMatch)
+        assertEquals("কেমন আছো", matchedTwo.steps[2].text)
+
+        // strictLabelMatch must NEVER blind-click stale coordinates if target person isn't on screen
+        val missingLive = listOf(ScreenElement("e1", "button", "Other Person", 500, 320, 400, 300, 600, 340))
+        val unresolvedAct = matchedTwo.steps[1].toAgentAction(missingLive)
+        assertEquals(-1, unresolvedAct.x)
+        assertEquals(-1, unresolvedAct.y)
+
+        // When Rahim IS live at a new position, strictLabelMatch resolves exact coordinates
+        val presentLive = listOf(ScreenElement("e7", "button", "Rahim Ahmed", 480, 460, 380, 440, 580, 480))
+        val resolvedAct = matchedTwo.steps[1].toAgentAction(presentLive)
+        assertEquals(480, resolvedAct.x)
+        assertEquals(460, resolvedAct.y)
+        assertEquals("e7", resolvedAct.targetId)
+    }
+
+    @Test fun personalMemoryParserAndUserMemoryResolveAliasesAndBlockSecrets() {
+        UserMemoryStore.clear()
+        val f1 = PersonalMemoryParser.tryParseRememberCommand("মনে রাখো আম্মু মানে নাজমা বেগম")
+        assertNotNull(f1)
+        assertTrue(f1!!.isAlias)
+        assertTrue(UserMemoryStore.remember(f1.key, f1.value))
+
+        val f2 = PersonalMemoryParser.tryParseRememberCommand("মনে রাখো আমার পছন্দের মিউজিক অ্যাপ হলো Spotify")
+        assertNotNull(f2)
+        assertFalse(f2!!.isAlias)
+        assertEquals("pref_music", f2.key)
+        assertTrue(UserMemoryStore.remember(f2.key, f2.value))
+
+        // Strict secret & digit guard rejects PIN/OTP/password/phone numbers
+        assertNull(PersonalMemoryParser.tryParseRememberCommand("মনে রাখো বিকাশ পিন হলো 12345"))
+        assertNull(PersonalMemoryParser.tryParseRememberCommand("remember my password is mySecret99"))
+        assertNull(PersonalMemoryParser.tryParseRememberCommand("remember otp means 445566"))
+        assertNull(PersonalMemoryParser.tryParseRememberCommand("মনে রাখো আম্মু মানে 01712345678"))
+        assertFalse(UserMemoryStore.remember("alias:ব্যাংক", "01712345678"))
+
+        // Alias resolution expands Bengali suffix goals seamlessly
+        val (hint, expanded) = UserMemoryStore.expandAliases("আম্মুকে হোয়াটসঅ্যাপে হ্যালো পাঠাও")
+        assertTrue("আম্মু=নাজমা বেগম" in hint)
+        assertEquals("নাজমা বেগমকে হোয়াটসঅ্যাপে হ্যালো পাঠাও", expanded)
+        assertTrue("Aliases: আম্মু=নাজমা বেগম" in UserMemoryStore.aliasPromptBlock("আম্মুকে কল করো"))
+        assertTrue("pref_music=Spotify" in UserMemoryStore.promptBlock("com.example.app"))
+        UserMemoryStore.clear()
+    }
+
+    @Test fun appExperienceMemoryLearnsTouchBrokenAutoHealScrollAndBlocksSensitivePkgs() {
+        AppExperienceMemory.clear()
+        val pkg = "com.facebook.katana"
+        val sig = "sig_fb_feed"
+        val t0 = System.currentTimeMillis() - 5_000L
+
+        // 1. Touch gesture preference after nodeClick fallback succeeded
+        assertTrue(AppExperienceMemory.recordTouchGestureRequired(pkg, "btn_react", "Like", nowMs = t0))
+        assertTrue(AppExperienceMemory.shouldPreferTouchGesture(pkg, "btn_react", "Like", nowMs = t0 + 1000L))
+
+        // 2. Repeated failing control becomes known broken at count >= 2 and auto-heals on success
+        assertTrue(AppExperienceMemory.recordControlFailure(pkg, sig, "btn_broken", "Share", nowMs = t0))
+        assertFalse(AppExperienceMemory.isKnownBroken(pkg, sig, "btn_broken", "Share", nowMs = t0 + 1000L))
+        assertTrue(AppExperienceMemory.recordControlFailure(pkg, sig, "btn_broken", "Share", nowMs = t0 + 1500L))
+        assertTrue(AppExperienceMemory.isKnownBroken(pkg, sig, "btn_broken", "Share", nowMs = t0 + 2000L))
+
+        // 3. Working scroll tip saved & included in compact promptBlock
+        assertTrue(AppExperienceMemory.recordScrollTip(pkg, sig, "scroll_right", nowMs = t0 + 2200L))
+        val prompt = AppExperienceMemory.promptBlock(pkg, sig, nowMs = t0 + 2500L)
+        assertTrue("Avoid=Share(2x)" in prompt)
+        assertTrue("Scroll=scroll_right" in prompt)
+        assertTrue(prompt.length <= 160)
+
+        // Auto-heal clears failure when control succeeds later
+        AppExperienceMemory.recordControlSuccess(pkg, sig, "btn_broken", "Share")
+        assertFalse(AppExperienceMemory.isKnownBroken(pkg, sig, "btn_broken", "Share", nowMs = t0 + 3000L))
+
+        // JSON persistence round-trip
+        val json = AppExperienceMemory.encodeJson()
+        AppExperienceMemory.clear()
+        assertEquals(0, AppExperienceMemory.size())
+        assertTrue(AppExperienceMemory.decodeAndMerge(json) >= 2)
+        assertTrue(AppExperienceMemory.shouldPreferTouchGesture(pkg, "btn_react", "Like"))
+        // 15-day-old entries cleanly expire past 14-day TTL
+        assertFalse(
+            AppExperienceMemory.shouldPreferTouchGesture(
+                pkg, "btn_react", "Like", nowMs = t0 + 15L * 24 * 60 * 60 * 1000L
+            )
+        )
+
+        // Sensitive banking packages are completely excluded
+        assertFalse(AppExperienceMemory.recordTouchGestureRequired("com.bKash.customerapp", "btn_ok", "Confirm"))
+        assertFalse(AppExperienceMemory.recordControlFailure("com.nagad.app", "sig_pay", "btn_send", "Send Money"))
+        assertFalse(AppExperienceMemory.recordScrollTip("com.dutchbangla.bank", "sig_acc", "scroll_down"))
+        AppExperienceMemory.clear()
+    }
 }
+
 
 
 

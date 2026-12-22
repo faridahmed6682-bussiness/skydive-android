@@ -17,19 +17,28 @@ data class MacroStep(
     val text: String = "",
     val targetLabel: String = "",
     val resId: String = "",
-    val pkg: String = ""
+    val pkg: String = "",
+    val strictLabelMatch: Boolean = false
 ) {
     fun toAgentAction(liveElements: List<ScreenElement> = emptyList()): AgentAction {
         // Resilient replay: prefer matching live element label/resId on the current screen.
         val liveMatch = if (action in setOf("tap", "long_press", "type") && liveElements.isNotEmpty()) {
-            liveElements.firstOrNull {
-                resId.isNotBlank() && it.resId.equals(resId, ignoreCase = true)
-            } ?: liveElements.firstOrNull {
-                targetLabel.isNotBlank() && it.label.equals(targetLabel, ignoreCase = true)
+            if (strictLabelMatch && targetLabel.isNotBlank()) {
+                liveElements.firstOrNull {
+                    it.label.equals(targetLabel, ignoreCase = true) ||
+                        targetLabel.lowercase() in it.label.lowercase() ||
+                        targetLabel.lowercase() in it.context.lowercase()
+                }
+            } else {
+                liveElements.firstOrNull {
+                    resId.isNotBlank() && it.resId.equals(resId, ignoreCase = true)
+                } ?: liveElements.firstOrNull {
+                    targetLabel.isNotBlank() && it.label.equals(targetLabel, ignoreCase = true)
+                }
             }
         } else null
-        val rx = liveMatch?.cx ?: x
-        val ry = liveMatch?.cy ?: y
+        val rx = if (strictLabelMatch) (liveMatch?.cx ?: -1) else (liveMatch?.cx ?: x)
+        val ry = if (strictLabelMatch) (liveMatch?.cy ?: -1) else (liveMatch?.cy ?: y)
         return AgentAction(
             action = action,
             x = rx,
@@ -95,46 +104,120 @@ object MacroMatcher {
             .maxByOrNull { it.second }
             ?.first
             ?.let { return it }
-        // 3. Safe single-slot parameterized replay (e.g. "youtube search cricket" -> "youtube search news")
+        // 3. Safe 1-2 slot parameterized variable macro replay (e.g. "youtube search X" or "messenger Y ke Z pathao")
         return findParameterizedMatch(norm, eligible)
     }
 
+    private data class SlotOccurrence(
+        val stepIndex: Int,
+        val origNorm: String,
+        val startPos: Int,
+        val endPos: Int
+    )
+
     /**
-     * Reuses a learned macro that has exactly one non-empty `type` step when the new goal
-     * shares the exact normalized prefix and suffix around the original typed phrase.
-     * Never mutates the stored macro and never matches sensitive/financial goals.
+     * Reuses a learned macro that has 1 or 2 typed variable slots when the new goal preserves
+     * the exact surrounding fixed phrasing, updating both `type` texts and any matching tapped
+     * target labels (marking substituted taps as [MacroStep.strictLabelMatch] so they never blind-tap).
      */
     fun findParameterizedMatch(normGoal: String, eligible: List<SavedMacro>): SavedMacro? {
-        if (normGoal.length !in 5..120) return null
+        if (normGoal.length !in 5..140) return null
         if (!SkydiveActionCache.isSafeToCache(normGoal, "macro", "macro", sensitive = false)) return null
         for (macro in eligible.sortedByDescending { it.runCount }) {
-            val typeIndices = macro.steps.mapIndexedNotNull { idx, step ->
-                if (step.action == "type" && step.text.trim().length in 2..48) idx else null
+            val typeSteps = macro.steps.mapIndexedNotNull { idx, step ->
+                if (step.action == "type" && step.text.trim().length in 2..48) idx to step else null
             }
-            if (typeIndices.size != 1) continue
-            val tIdx = typeIndices[0]
-            val origSlot = normalizeGoal(macro.steps[tIdx].text)
-            if (origSlot.length < 2) continue
-            val pos = macro.normalizedGoal.indexOf(origSlot)
-            if (pos < 0 || pos != macro.normalizedGoal.lastIndexOf(origSlot)) continue
-            val beforeOk = pos == 0 || macro.normalizedGoal[pos - 1] == ' '
-            val afterPos = pos + origSlot.length
-            val afterOk = afterPos == macro.normalizedGoal.length || macro.normalizedGoal[afterPos] == ' '
-            if (!beforeOk || !afterOk) continue
-            val prefix = macro.normalizedGoal.substring(0, pos).trim()
-            val suffix = macro.normalizedGoal.substring(afterPos).trim()
-            // Require meaningful fixed framing around the slot so unrelated goals never collide.
-            if (prefix.length < 3 && suffix.length < 3) continue
-            if (prefix.isNotEmpty() && !normGoal.startsWith("$prefix ")) continue
-            if (suffix.isNotEmpty() && !normGoal.endsWith(" $suffix")) continue
-            val startIdx = if (prefix.isNotEmpty()) prefix.length + 1 else 0
-            val endIdx = if (suffix.isNotEmpty()) normGoal.length - suffix.length - 1 else normGoal.length
-            if (endIdx <= startIdx) continue
-            val newSlot = normGoal.substring(startIdx, endIdx).trim()
-            if (newSlot.length !in 2..64 || newSlot == origSlot) continue
-            if (!SkydiveActionCache.isSafeToCache(newSlot, "macro", "macro", sensitive = false)) continue
+            if (typeSteps.isEmpty() || typeSteps.size > 2) continue
+
+            val occurrences = ArrayList<SlotOccurrence>(2)
+            var invalid = false
+            for ((idx, step) in typeSteps) {
+                val origSlot = normalizeGoal(step.text)
+                if (origSlot.length < 2) { invalid = true; break }
+                val pos = macro.normalizedGoal.indexOf(origSlot)
+                if (pos < 0 || pos != macro.normalizedGoal.lastIndexOf(origSlot)) { invalid = true; break }
+                val beforeOk = pos == 0 || macro.normalizedGoal[pos - 1] == ' '
+                val afterPos = pos + origSlot.length
+                val afterOk = afterPos == macro.normalizedGoal.length || macro.normalizedGoal[afterPos] == ' '
+                if (!beforeOk || !afterOk) { invalid = true; break }
+                occurrences.add(SlotOccurrence(idx, origSlot, pos, afterPos))
+            }
+            if (invalid || occurrences.isEmpty()) continue
+            occurrences.sortBy { it.startPos }
+            // Disallow overlapping slots
+            if (occurrences.size == 2 && occurrences[0].endPos >= occurrences[1].startPos) continue
+
+            val segments = ArrayList<String>(occurrences.size + 1)
+            var cursor = 0
+            for (occ in occurrences) {
+                segments.add(macro.normalizedGoal.substring(cursor, occ.startPos).trim())
+                cursor = occ.endPos
+            }
+            segments.add(macro.normalizedGoal.substring(cursor).trim())
+
+            val fixedCharSum = segments.sumOf { it.length }
+            if (fixedCharSum < 3) continue
+            // If 2 slots, the middle separator must be non-empty so slots split unambiguously.
+            if (occurrences.size == 2 && segments[1].length < 2) continue
+
+            val extractedSlots = ArrayList<String>(occurrences.size)
+            val prefix = segments[0]
+            var gPos = 0
+            if (prefix.isNotEmpty()) {
+                if (!normGoal.startsWith("$prefix ")) continue
+                gPos = prefix.length + 1
+            }
+
+            var matchFailed = false
+            for (sIdx in occurrences.indices) {
+                val nextFixed = segments[sIdx + 1]
+                val slotEnd = if (nextFixed.isEmpty()) {
+                    if (sIdx == occurrences.lastIndex) normGoal.length else { matchFailed = true; break }
+                } else {
+                    if (sIdx == occurrences.lastIndex) {
+                        if (!normGoal.endsWith(" $nextFixed")) { matchFailed = true; break }
+                        normGoal.length - nextFixed.length - 1
+                    } else {
+                        val found = normGoal.indexOf(" $nextFixed ", gPos)
+                        if (found < 0) { matchFailed = true; break }
+                        found
+                    }
+                }
+                if (slotEnd <= gPos) { matchFailed = true; break }
+                val newVal = normGoal.substring(gPos, slotEnd).trim()
+                if (newVal.length !in 2..64) { matchFailed = true; break }
+                if (!SkydiveActionCache.isSafeToCache(newVal, "macro", "macro", sensitive = false)) {
+                    matchFailed = true; break
+                }
+                extractedSlots.add(newVal)
+                gPos = slotEnd + if (nextFixed.isEmpty()) 0 else nextFixed.length + 2
+            }
+            if (matchFailed || extractedSlots.size != occurrences.size) continue
+            // Require at least one slot to actually differ from the original (otherwise exact match handles it)
+            if (occurrences.indices.all { extractedSlots[it] == occurrences[it].origNorm }) continue
+
+            val slotMap = occurrences.indices.associate { idx ->
+                occurrences[idx].stepIndex to extractedSlots[idx]
+            }
+            val labelReplacementMap = occurrences.indices
+                .filter { idx -> extractedSlots[idx] != occurrences[idx].origNorm }
+                .associate { idx -> occurrences[idx].origNorm to extractedSlots[idx] }
+
             val patchedSteps = macro.steps.mapIndexed { idx, step ->
-                if (idx == tIdx) step.copy(text = newSlot) else step
+                val directSlot = slotMap[idx]
+                when {
+                    directSlot != null -> step.copy(text = directSlot)
+                    step.action in setOf("tap", "long_press") && step.targetLabel.isNotBlank() -> {
+                        val lblNorm = normalizeGoal(step.targetLabel)
+                        val replacement = labelReplacementMap.entries.firstOrNull { (orig, _) ->
+                            lblNorm == orig || (orig.length >= 3 && orig in lblNorm)
+                        }?.value
+                        if (replacement != null) {
+                            step.copy(targetLabel = replacement, strictLabelMatch = true)
+                        } else step
+                    }
+                    else -> step
+                }
             }
             return macro.copy(steps = patchedSteps)
         }

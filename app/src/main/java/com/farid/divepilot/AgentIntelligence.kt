@@ -2380,9 +2380,10 @@ object AppPolicyStore {
  * Worker/Planner clicks the right target on the first try without asking repeat questions.
  */
 object UserMemoryStore {
-    private const val MAX_ITEMS = 24
+    private const val MAX_ITEMS = 36
     private const val MAX_PROMPT_CHARS = 155
-    private val secretWordRe = Regex("""(?i)(password|passwd|pin|otp|cvv|card|secret|token|bank|bkash|nagad|rocket|wallet|pay|transfer|send\s+money)""")
+    private val secretWordRe = Regex("""(?i)(password|passwd|pin|otp|cvv|card|secret|token|nid|passport|bank|bkash|nagad|rocket|wallet|pay|transfer|send\s+money)""")
+    private val longDigitsRe = Regex("""\d{7,}""")
     private val prefs = LinkedHashMap<String, String>()
     private var dirty = false
     private var loadedPath: String? = null
@@ -2392,6 +2393,7 @@ object UserMemoryStore {
         val v = value.trim()
         if (k.length < 2 || v.length < 2) return false
         if (secretWordRe.containsMatchIn(k) || secretWordRe.containsMatchIn(v)) return false
+        if (longDigitsRe.containsMatchIn(v)) return false
         return SkydiveActionCache.isSafeToCache("$k $v", v, k, sensitive = false) &&
             !SpeculativePrefetchPolicy.isSensitivePackage(v)
     }
@@ -2404,8 +2406,8 @@ object UserMemoryStore {
         prefs.remove(k)
         prefs[k] = v
         while (prefs.size > MAX_ITEMS) {
-            val first = prefs.keys.firstOrNull() ?: break
-            prefs.remove(first)
+            val evictKey = prefs.keys.firstOrNull { it.startsWith("top_") } ?: prefs.keys.firstOrNull() ?: break
+            prefs.remove(evictKey)
         }
         dirty = true
         return true
@@ -2420,16 +2422,29 @@ object UserMemoryStore {
         remember("top_$shortPkg", cleanLabel)
     }
 
+    @Synchronized fun expandAliases(goal: String): Pair<String, String> =
+        PersonalMemoryParser.matchAliasesInGoal(goal, prefs)
+
+    @Synchronized fun aliasPromptBlock(goal: String): String {
+        val (hint, _) = PersonalMemoryParser.matchAliasesInGoal(goal, prefs)
+        return if (hint.isBlank()) "" else hint.take(MAX_PROMPT_CHARS) + "\n"
+    }
+
+    @Synchronized fun prefsSnapshot(): Map<String, String> = LinkedHashMap(prefs)
+
     @Synchronized fun promptBlock(activePkg: String = ""): String {
         if (prefs.isEmpty()) return ""
         val shortPkg = activePkg.substringAfterLast('.').trim().lowercase()
-        val ordered = prefs.entries.sortedByDescending { (k, _) ->
-            when {
-                shortPkg.isNotBlank() && k == "top_$shortPkg" -> 2
-                !k.startsWith("top_") -> 1
-                else -> 0
+        val ordered = prefs.entries
+            .filter { (k, _) -> !k.startsWith("alias:") }
+            .sortedByDescending { (k, _) ->
+                when {
+                    shortPkg.isNotBlank() && k == "top_$shortPkg" -> 3
+                    k.startsWith("pref_") -> 2
+                    !k.startsWith("top_") -> 1
+                    else -> 0
+                }
             }
-        }
         val sb = StringBuilder("UserPrefs: ")
         var added = 0
         for ((k, v) in ordered) {
