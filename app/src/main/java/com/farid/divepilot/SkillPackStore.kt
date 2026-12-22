@@ -629,6 +629,7 @@ object SkillRetriever {
                 r.tier == 2 && r.stateGate in activeStates -> 5f
                 else -> 2f
             }
+            if (r.deeplink.isNotBlank() && SkillPackCodec.isSafeDeeplink(r.deeplink)) score += 1.5f
             if (r.failCount > 0) score -= r.failCount * 3f
             if (goalTokens.isNotEmpty()) {
                 var tagScore = 0f
@@ -872,7 +873,7 @@ class SkillPackStore(context: Context) {
             if (!r.enabled || r.isQuarantined) continue
             activeCount++
             pkgBuckets.getOrPut(r.pkgPrefix) { ArrayList() }.add(r)
-            if (r.tier == 0 && (r.selectorResId.isNotBlank() || r.selectorLabel.isNotBlank())) {
+            if (r.tier == 0 && (r.selectorResId.isNotBlank() || r.selectorLabel.isNotBlank() || r.deeplink.isNotBlank())) {
                 tier0Buckets.getOrPut(r.pkgPrefix) { ArrayList(4) }.add(r)
             }
             if (r.source != "remote") {
@@ -975,8 +976,9 @@ class SkillPackStore(context: Context) {
             if (!r.enabled || r.isQuarantined || r.actionType != "tap") continue
             if (!SkydiveActionCache.isSafeToCache(goal, r.selectorLabel, r.selectorResId, sensitive = false)) continue
             val triggerTokens = r.intentTags.filter { it !in SkillRetriever.noiseTags }
+            val actionMatches = triggerTokens.count { it in goalTokens && !isAppNameOnlyTag(it, r.pkgPrefix) }
+            if (actionMatches == 0) continue
             val matchedTriggers = triggerTokens.count { it in goalTokens }
-            if (matchedTriggers == 0) continue
             val matches = liveElements.filter { el ->
                 !el.state.contains("disabled", ignoreCase = true) &&
                     el.cx in 0..1000 && el.cy in 0..1000 &&
@@ -1018,32 +1020,27 @@ class SkillPackStore(context: Context) {
         if (lowPkg.isBlank() || goal.isBlank()) return null
         val goalTokens = SkillRetriever.expandGoalTokens(goal)
         if (goalTokens.isEmpty()) return null
-        var best: Pair<SkillRule, Float>? = null
+        val query = extractSearchQuery(goal)
+        var best: Triple<SkillRule, String, Float>? = null
         for ((prefix, list) in tier0Buckets) {
             if (prefix == "*" || !lowPkg.startsWith(prefix, ignoreCase = true)) continue
             for (r in list) {
                 if (!r.enabled || r.isQuarantined || r.deeplink.isBlank()) continue
                 if (!SkillPackCodec.isSafeDeeplink(r.deeplink)) continue
-                if (!SkydiveActionCache.isSafeToCache(goal, r.selectorLabel, r.selectorResId, sensitive = false)) continue
-                val matched = r.intentTags.count { it !in SkillRetriever.noiseTags && it in goalTokens }
-                if (matched == 0) continue
-                val score = matched * 4f + r.successCount.coerceAtMost(4) * 0.5f - r.failCount * 3f
-                if (best == null || score > best.second) best = r to score
+                if (!SkydiveActionCache.isSafeToCache(goal, r.selectorLabel.ifBlank { "deeplink" }, r.selectorResId, sensitive = false)) continue
+                val triggerTokens = r.intentTags.filter { it !in SkillRetriever.noiseTags }
+                val actionMatches = triggerTokens.count { it in goalTokens && !isAppNameOnlyTag(it, r.pkgPrefix) }
+                if (actionMatches == 0) continue
+                val resolvedUri = resolveDeeplinkUri(r.deeplink, goal, query) ?: continue
+                val matched = triggerTokens.count { it in goalTokens }
+                val queryTemplateBonus = if (query.isNotBlank() && isQueryTemplate(r.deeplink)) 10f else 0f
+                val score = matched * 4f + queryTemplateBonus + r.successCount.coerceAtMost(4) * 0.5f - r.failCount * 3f
+                if (best == null || score > best.third) best = Triple(r, resolvedUri, score)
             }
         }
         val winner = best ?: return null
-        if (winner.second < 4f) return null
-        val rule = winner.first
-        val query = extractSearchQuery(goal)
-        val hasQueryParamTarget = rule.deeplink.contains("results") && "search_query=" !in rule.deeplink
-        val uri = if (query.isNotBlank() && hasQueryParamTarget) {
-            val enc = java.net.URLEncoder.encode(query, "UTF-8")
-            val sep = if ('?' in rule.deeplink) "&" else "?"
-            "${rule.deeplink}${sep}search_query=$enc"
-        } else {
-            rule.deeplink
-        }
-        return if (SkillPackCodec.isSafeDeeplink(uri)) rule to uri else null
+        if (winner.third < 4f) return null
+        return winner.first to winner.second
     }
 
     /** Runtime health loop: auto-promotes working skills and quarantines broken ones (failCount >= 2). */
@@ -1474,23 +1471,77 @@ class SkillPackStore(context: Context) {
         const val FAILED_RETRY_COOLDOWN_MS = 10 * 60_000L
 
         private val appLeadRe = Regex(
-            """(?i)^\s*(?:please\s+)?(?:youtube|yt|facebook|fb|instagram|ig|tiktok|whatsapp|google|maps|chrome|daraz|spotify|reddit|twitter|telegram)\s*(?:এ|তে|-এ|-তে|on|in)?\s+"""
+            """(?i)^\s*(?:please\s+)?(?:youtube\s+music|play\s+store|youtube|yt|facebook\s+lite|fb\s+lite|facebook|fb|instagram|ig|tiktok|whatsapp|google\s+maps|google|maps|chrome|brave|firefox|edge|duckduckgo|daraz|rokomari|chaldal|bikroy|amazon|flipkart|aliexpress|ebay|foodpanda|spotify|reddit|twitter|x|linkedin|pinterest|wikipedia|github|telegram)\s*(?:এ|তে|-এ|-তে|on|in)?\s+"""
         )
         private val searchLeadRe = Regex(
-            """(?i)^\s*(?:please\s+)?(?:search(?:\s+for)?|find|সার্চ\s+করো|সার্চ|খোঁজো|খুজো)\s+"""
+            """(?i)^\s*(?:please\s+)?(?:search(?:\s+for)?|find|সার্চ\s+করো|সার্চ|খোঁজো|খুজো|খুঁজে\s+দাও|খুজে\s+দাও)\s+"""
         )
         private val searchTrailRe = Regex(
-            """(?i)\s*(?:লিখে\s*সার্চ\s*করো|সার্চ\s*করো|সার্চ\s*কর|খোঁজো|খুজো|দেখাও|search\s*করো|search)\s*$"""
+            """(?i)\s*(?:লিখে\s*সার্চ\s*করো|সার্চ\s*করো|সার্চ\s*কর|খোঁজো|খুজো|খুঁজে\s*দাও|খুজে\s*দাও|দেখাও|search\s*করো|search)\s*$"""
         )
 
         private val compoundClauseRe = Regex(
             """(?i)\b(and\s+play|and\s+open|then\s+|first\s+video|second\s+video|subscribe|download|like\s+it|comment)\b|তারপর|এরপর|প্রথম\s+ভিডিও|করে\s+প্লে|করে\s+চালা|করে\s+লাইক|সাবস্ক্রাইব"""
         )
 
+        private val genericAppNameTags = setOf(
+            "facebook", "fb", "katana", "instagram", "ig", "youtube", "yt", "tiktok", "musically",
+            "whatsapp", "messenger", "orca", "telegram", "chrome", "brave", "firefox", "edge",
+            "maps", "spotify", "daraz", "rokomari", "chaldal", "bikroy", "amazon", "flipkart",
+            "aliexpress", "ebay", "foodpanda", "pathao", "uber", "netflix", "hoichoi", "chorki",
+            "reddit", "twitter", "linkedin", "pinterest", "wikipedia", "github", "bkash", "nagad",
+            "ফেসবুক", "ইউটিউব", "ইনস্টাগ্রাম", "হোয়াটসঅ্যাপ", "মেসেঞ্জার", "টেলিগ্রাম", "দারাজ",
+            "রকমারি", "চালডাল", "বিক্রয়", "বিকাশ", "নগদ", "ম্যাপস", "স্পটিফাই", "গুগল"
+        )
+
+        internal fun isAppNameOnlyTag(tag: String, pkgPrefix: String): Boolean {
+            val low = tag.trim().lowercase()
+            if (low.isBlank()) return true
+            if (low in genericAppNameTags) return true
+            if (pkgPrefix != "*" && low.length >= 4 && pkgPrefix.lowercase().split('.').any { it == low }) {
+                return true
+            }
+            return false
+        }
+
+        fun isQueryTemplate(template: String): Boolean =
+            "{q}" in template || (template.contains("results") && "search_query=" !in template)
+
+        private val fulfilledQueryParamRe = Regex(
+            """(?i)(?:[?&](?:q|search_query|k|search|term|keywords|query|SearchText|_nkw)=[^&\s]+|spotify:search:[^\s]+|chaldal\.com/search/[^\s]+)"""
+        )
+
+        fun isQueryFulfilledDeeplink(uri: String): Boolean =
+            fulfilledQueryParamRe.containsMatchIn(uri)
+
+        /** Resolves `{q}` placeholder or YouTube `results` deeplink templates safely; returns null if missing required query. */
+        fun resolveDeeplinkUri(template: String, goal: String, preExtractedQuery: String? = null): String? {
+            if (!SkillPackCodec.isSafeDeeplink(template)) return null
+            val query = preExtractedQuery ?: extractSearchQuery(goal)
+            val resolved = when {
+                "{q}" in template -> {
+                    if (query.isBlank()) return null
+                    if (!SkydiveActionCache.isSafeToCache(query, "deeplink", "", sensitive = false)) return null
+                    val enc = java.net.URLEncoder.encode(query, "UTF-8")
+                    template.replace("{q}", enc)
+                }
+                template.contains("results") && "search_query=" !in template -> {
+                    if (query.isBlank()) return template
+                    if (!SkydiveActionCache.isSafeToCache(query, "deeplink", "", sensitive = false)) return null
+                    val enc = java.net.URLEncoder.encode(query, "UTF-8")
+                    val sep = if ('?' in template) "&" else "?"
+                    "${template}${sep}search_query=$enc"
+                }
+                else -> template
+            }
+            if ("{q}" in resolved || !SkillPackCodec.isSafeDeeplink(resolved)) return null
+            return resolved
+        }
+
         /** Extracts clean search query text when a user command requests a single search phrase. */
         fun extractSearchQuery(goal: String): String {
             val low = goal.lowercase()
-            if (listOf("search", "find", "সার্চ", "খোঁজো", "খুজো").none { it in low }) return ""
+            if (listOf("search", "find", "সার্চ", "খোঁজো", "খুজো", "খুঁজে", "খুজে").none { it in low }) return ""
             if (compoundClauseRe.containsMatchIn(low)) return ""
             val cleaned = goal.trim()
                 .replace(appLeadRe, "")

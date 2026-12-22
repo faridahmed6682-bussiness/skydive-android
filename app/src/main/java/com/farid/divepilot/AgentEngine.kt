@@ -278,7 +278,7 @@ class AgentEngine(
                                 log("⚡ ডিপলিঙ্ক শর্টকাট (0 LLM): ${dlUri.take(60)}")
                                 TokenTracker.recordZeroLlmHit(1100L)
                                 if (!hasFollowUpAction(goal) &&
-                                    (FastLocalPlanner.isOpenOnlyGoal(goal) || "search_query=" in dlUri)
+                                    (FastLocalPlanner.isOpenOnlyGoal(goal) || SkillPackStore.isQueryFulfilledDeeplink(dlUri))
                                 ) {
                                     outcome = "done"
                                     uiStatus("✅ দ্রুত খোলা হয়েছে")

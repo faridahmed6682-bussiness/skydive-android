@@ -2,6 +2,7 @@ package com.farid.divepilot
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -246,5 +247,75 @@ class TreeAndBatchSpeedTest {
         val left = ScreenElement("e1", "button", "Follow", 260, 400, 160, 380, 360, 420, context = "Alex")
         val right = ScreenElement("e2", "button", "Follow", 740, 400, 640, 380, 840, 420, context = "Alex")
         assertTrue(PageBatchSweeper.rowKey(left) != PageBatchSweeper.rowKey(right))
+    }
+
+    @Test
+    fun deeplinkTemplates_resolveEnglishAndBanglaQueriesAndRejectUnsafeOrEmpty() {
+        val mapsUri = SkillPackStore.resolveDeeplinkUri("geo:0,0?q={q}", "maps এ dhanmondi সার্চ করো")
+        assertEquals("geo:0,0?q=dhanmondi", mapsUri)
+        assertTrue(SkillPackStore.isQueryFulfilledDeeplink(mapsUri!!))
+
+        val spotifyUri = SkillPackStore.resolveDeeplinkUri("spotify:search:{q}", "spotify search warfaze")
+        assertEquals("spotify:search:warfaze", spotifyUri)
+        assertTrue(SkillPackStore.isQueryFulfilledDeeplink(spotifyUri!!))
+
+        val darazUri = SkillPackStore.resolveDeeplinkUri(
+            "https://www.daraz.com.bd/catalog/?q={q}",
+            "daraz search wireless earbuds"
+        )
+        assertEquals("https://www.daraz.com.bd/catalog/?q=wireless+earbuds", darazUri)
+        assertTrue(SkillPackStore.isQueryFulfilledDeeplink(darazUri!!))
+
+        val ytUri = SkillPackStore.resolveDeeplinkUri(
+            "https://www.youtube.com/results",
+            "youtube এ নতুন নাটক সার্চ করো"
+        )
+        assertTrue(ytUri!!.startsWith("https://www.youtube.com/results?search_query="))
+        assertTrue(SkillPackStore.isQueryFulfilledDeeplink(ytUri))
+
+        // {q} template must NOT fire without a query or with sensitive terms
+        assertNull(SkillPackStore.resolveDeeplinkUri("geo:0,0?q={q}", "open maps"))
+        assertNull(SkillPackStore.resolveDeeplinkUri("https://www.google.com/search?q={q}", "chrome search otp password"))
+        assertFalse(SkillPackStore.isQueryFulfilledDeeplink("fb://friends"))
+    }
+
+    @Test
+    fun skillPacks_haveZeroDuplicateTier0TapsAndExpandedVerifiedDeeplinks() {
+        val manifestFile = listOf(
+            java.io.File("../skills/divepilot-skills.json"),
+            java.io.File("skills/divepilot-skills.json")
+        ).first { it.isFile }
+        val skillsDir = manifestFile.parentFile!!
+        val packs = skillsDir.listFiles { f ->
+            f.isFile && f.extension == "json" && f.name != "divepilot-skills.json"
+        }?.sortedBy { it.name }.orEmpty()
+        assertEquals(18, packs.size)
+
+        val seenTier0Tap = HashSet<Triple<String, String, String>>()
+        var deeplinkCount = 0
+        var coreHasInlineRule = false
+
+        for (file in packs) {
+            val rules = SkillPackCodec.decode(file.readText(), defaultSource = "remote", maxRules = 35_000)
+            for (r in rules) {
+                if (r.deeplink.isNotBlank()) {
+                    assertTrue("Unsafe deeplink in ${file.name}: ${r.deeplink}", SkillPackCodec.isSafeDeeplink(r.deeplink))
+                    deeplinkCount++
+                }
+                if (r.tier == 0 && r.actionType == "tap") {
+                    val key = Triple(r.pkgPrefix.lowercase(), r.selectorLabel.trim().lowercase(), r.selectorKind.lowercase())
+                    assertTrue("Duplicate Tier-0 tap rule found: $key in ${file.name}", seenTier0Tap.add(key))
+                }
+                if (file.name == "core_universal.json" && "Name · Add friend" in r.rule) {
+                    coreHasInlineRule = true
+                }
+            }
+        }
+        assertTrue("Expected >= 30 verified deeplink shortcuts, got $deeplinkCount", deeplinkCount >= 30)
+        assertTrue("core_universal.json should include inline action row guidance", coreHasInlineRule)
+        assertTrue(SkillPackStore.isAppNameOnlyTag("facebook", "com.facebook.katana"))
+        assertTrue(SkillPackStore.isAppNameOnlyTag("youtube", "com.google.android.youtube"))
+        assertFalse(SkillPackStore.isAppNameOnlyTag("search", "com.google.android.youtube"))
+        assertFalse(SkillPackStore.isAppNameOnlyTag("people", "com.facebook.katana"))
     }
 }
