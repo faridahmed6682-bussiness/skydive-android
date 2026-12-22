@@ -544,4 +544,88 @@ class TreeAndBatchSpeedTest {
             LiveDirectActionGuard.checkTapAllowed("com.example.app", "Send Money | Next", false, false, 500, 400)
         )
     }
+
+    @Test
+    fun zeroLlmAntiLoop_blocksSearchBackSearchAndIgnoresReflectionAndPartialIdMatches() {
+        val realEngineHistory = listOf(
+            "tap [e5] ⚡ ActionCache: Search -> ok",
+            "[Reflection] PROGRESSED (+6/-3 labels). Continue toward the next sub-goal.",
+            "back দ্রুত Back -> ok",
+            "[Reflection] PROGRESSED (+3/-6 labels). Continue toward the next sub-goal."
+        )
+        // Must detect Search tapped 2 steps ago (across Reflection + Back!)
+        assertTrue(ZeroLlmAntiLoop.wasRecentlyTapped("e5", "Search", realEngineHistory, windowEntries = 12))
+        // Must detect even when history line lacks [e5] (label match!)
+        val noIdHistory = listOf(
+            "tap ⚡ ActionCache: Search -> ok",
+            "[Reflection] PROGRESSED (+6/-3 labels)."
+        )
+        assertTrue(ZeroLlmAntiLoop.wasRecentlyTapped("e99", "Search", noIdHistory, windowEntries = 12))
+        // Word-bounded ID check: "e1" must NOT falsely match "e12"
+        val id12History = listOf(
+            "tap [e12] Add friend -> ok",
+            "[Reflection] SMALL_CHANGE (+1/-1 labels)."
+        )
+        assertFalse(ZeroLlmAntiLoop.wasRecentlyTapped("e1", "Home", id12History, windowEntries = 12))
+        assertTrue(ZeroLlmAntiLoop.wasRecentlyTapped("e12", "Add friend", id12History, windowEntries = 12))
+    }
+
+    @Test
+    fun actionCacheAndAutoTier0_blockAndPurgeTransientNavAndOpenSearchLoops() {
+        SkydiveActionCache.clear()
+        AutoTier0Store.clear()
+        try {
+            // Transient nav controls must NEVER be cached or promoted
+            assertFalse(SkydiveActionCache.recordSuccess("com.facebook.katana", "sig1", "find friend", "btn_back", "Back", 60, 80))
+            assertFalse(SkydiveActionCache.recordSuccess("com.facebook.katana", "sig1", "find friend", "navigate_up", "Navigate up", 60, 80))
+            assertFalse(SkydiveActionCache.recordSuccess("com.facebook.katana", "sig1", "find friend", "", "ব্যাক", 60, 80))
+            assertFalse(SkydiveActionCache.recordSuccess("com.facebook.katana", "sig1", "find friend", "search_close_btn", "Clear query", 900, 80))
+            assertFalse(SkydiveActionCache.recordSuccess("com.facebook.katana", "sig1", "find friend", "btn_cancel", "Cancel", 500, 800))
+
+            // Poisoned JSON entries saved on older installs must be purged on decode
+            val purged = SkydiveActionCache.decodeAndMerge(
+                """{"entries":[
+                    {"key":"com.facebook.katana|sig1|find","pkg":"com.facebook.katana","res":"btn_back","label":"Back","x":60,"y":80,"hits":4,"ts":100},
+                    {"key":"com.facebook.katana|sig1|close","pkg":"com.facebook.katana","res":"close_btn","label":"Close","x":900,"y":80,"hits":3,"ts":100}
+                ]}"""
+            )
+            assertEquals(0, purged)
+
+            // Search cache must NOT re-fire when an open search input is already visible on screen
+            assertTrue(SkydiveActionCache.recordSuccess("com.facebook.katana", "sig_fb", "search tanvir", "fb_search", "Search", 900, 80))
+            val searchScreenElems = listOf(
+                ScreenElement("e1", "button", "Search", 900, 80, 840, 40, 960, 120, "fb_search"),
+                ScreenElement("e2", "input", "Search Facebook", 460, 80, 120, 40, 800, 120, "search_input", state = "focused")
+            )
+            assertNull(SkydiveActionCache.lookup("com.facebook.katana", "sig_fb", "search tanvir", searchScreenElems))
+
+            // And Search must NOT re-fire after Search -> Back -> Search ping-pong history
+            val homeOnlyElems = listOf(
+                ScreenElement("e1", "button", "Search", 900, 80, 840, 40, 960, 120, "fb_search")
+            )
+            val pingPongHistory = listOf(
+                "tap [e1] ⚡ ActionCache: Search -> ok",
+                "[Reflection] PROGRESSED (+5/-2 labels).",
+                "back দ্রুত Back -> ok",
+                "[Reflection] PROGRESSED (+2/-5 labels)."
+            )
+            assertNull(
+                SkydiveActionCache.lookup("com.facebook.katana", "sig_fb", "search tanvir", homeOnlyElems, pingPongHistory)
+            )
+
+            // AutoTier0 must NEVER promote Back/Cancel AND must honor history across [Reflection] lines
+            assertFalse(AutoTier0Store.recordSuccess("com.facebook.katana", "go", "btn_back", "Back", sensitive = false))
+            assertFalse(AutoTier0Store.recordSuccess("com.facebook.katana", "go", "btn_back", "Back", sensitive = false))
+            assertFalse(AutoTier0Store.recordSuccess("com.facebook.katana", "go", "btn_search", "Search", sensitive = false))
+            assertTrue(AutoTier0Store.recordSuccess("com.facebook.katana", "go", "btn_search", "Search", sensitive = false))
+            val autoElems = listOf(
+                ScreenElement("e7", "button", "Search", 900, 80, 840, 40, 960, 120, "btn_search")
+            )
+            assertNotNull(AutoTier0Store.lookup("com.facebook.katana", "go", autoElems, emptyList()))
+            assertNull(AutoTier0Store.lookup("com.facebook.katana", "go", autoElems, pingPongHistory))
+        } finally {
+            SkydiveActionCache.clear()
+            AutoTier0Store.clear()
+        }
+    }
 }

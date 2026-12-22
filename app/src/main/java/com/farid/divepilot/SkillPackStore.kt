@@ -970,11 +970,16 @@ class SkillPackStore(context: Context) {
             }
         }
         if (candidates.isEmpty()) return null
-        val lastTwo = recentHistory.takeLast(2).joinToString(" ").lowercase()
+        val explicitNav = ZeroLlmAntiLoop.isExplicitNavGoal(goal)
+        val hasOpenSearch = ZeroLlmAntiLoop.hasOpenSearchInput(liveElements)
         var best: Triple<SkillRule, ScreenElement, Float>? = null
         for (r in candidates) {
             if (!r.enabled || r.isQuarantined || r.actionType != "tap") continue
             if (!SkydiveActionCache.isSafeToCache(goal, r.selectorLabel, r.selectorResId, sensitive = false)) continue
+            if (!explicitNav && SkydiveActionCache.isTransientNavTarget(r.selectorLabel, r.selectorResId)) continue
+            val isSearchRule = r.selectorLabel.contains("search", ignoreCase = true) ||
+                r.selectorResId.contains("search", ignoreCase = true)
+            if (isSearchRule && r.selectorKind != "input" && hasOpenSearch) continue
             val triggerTokens = r.intentTags.filter { it !in SkillRetriever.noiseTags }
             val actionMatches = triggerTokens.count { it in goalTokens && !isAppNameOnlyTag(it, r.pkgPrefix) }
             if (actionMatches == 0) continue
@@ -990,7 +995,9 @@ class SkillPackStore(context: Context) {
             }
             if (matches.size != 1) continue // strictly unambiguous
             val target = matches[0]
-            if ("skillexec" in lastTwo && target.id.lowercase() in lastTwo) continue
+            if (!explicitNav && SkydiveActionCache.isTransientNavTarget(target.label, target.resId)) continue
+            if (isSearchRule && target.kind == "button" && hasOpenSearch) continue
+            if (ZeroLlmAntiLoop.wasRecentlyTapped(target.id, target.label.ifBlank { r.selectorLabel }, recentHistory, windowEntries = 12)) continue
             val score = matchedTriggers * 4f + (if (r.pkgPrefix == "*") 0f else 8f) +
                 (if (r.selectorResId.isNotBlank() && target.resId.equals(r.selectorResId, ignoreCase = true)) 6f else 2f) +
                 r.successCount.coerceAtMost(5) * 0.5f - r.failCount * 3f

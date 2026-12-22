@@ -339,13 +339,17 @@ object CandidateRanker {
         // Require a crisp bilingual/label match (52+) + wide margin over any runner-up
         if (best.score < 52 || (best.score - secondScore) < 24) return null
 
-        val bestLabel = normalize(best.element.label)
-        if (recentHistory.takeLast(3).any { line ->
-                val low = line.lowercase()
-                ("tap" in low || "র‍্যাংক" in low || "skydive" in low) &&
-                    (best.element.id.lowercase() in low || (bestLabel.length >= 3 && bestLabel in normalize(line)))
-            }
+        if (!ZeroLlmAntiLoop.isExplicitNavGoal(query) &&
+            SkydiveActionCache.isTransientNavTarget(best.element.label, best.element.resId)
         ) {
+            return null
+        }
+        val isSearchEl = best.element.label.contains("search", ignoreCase = true) ||
+            best.element.resId.contains("search", ignoreCase = true)
+        if (isSearchEl && best.element.kind == "button" && ZeroLlmAntiLoop.hasOpenSearchInput(elements)) {
+            return null
+        }
+        if (ZeroLlmAntiLoop.wasRecentlyTapped(best.element.id, best.element.label, recentHistory, windowEntries = 12)) {
             return null
         }
 

@@ -56,10 +56,21 @@ class PilotAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event?.packageName?.toString()?.let { pkg ->
             if (pkg.isNotBlank() && pkg != packageName && pkg != "com.android.systemui") {
+                if (pkg != currentPackage) currentActivity = ""
                 currentPackage = pkg
             }
         }
         val type = event?.eventType ?: 0
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val evPkg = event?.packageName?.toString().orEmpty()
+            val cls = event?.className?.toString().orEmpty()
+            if (evPkg.isNotBlank() && evPkg != packageName && evPkg != "com.android.systemui" &&
+                cls.isNotBlank() && !cls.startsWith("android.widget.") &&
+                !cls.startsWith("android.view.") && !cls.startsWith("androidx.appcompat.app.AlertDialog")
+            ) {
+                currentActivity = cls.substringAfterLast('.').take(48)
+            }
+        }
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
             type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
@@ -898,6 +909,7 @@ class PilotAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile var instance: PilotAccessibilityService? = null
         @Volatile var currentPackage: String = ""
+        @Volatile var currentActivity: String = ""
         @Volatile var trainingListener: ((String, String, Int, Int) -> Unit)? = null
         private val uiChangeSeq = AtomicLong(0L)
         private val uiChangeLock = Object()

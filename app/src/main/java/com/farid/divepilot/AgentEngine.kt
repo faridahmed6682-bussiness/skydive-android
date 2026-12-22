@@ -379,6 +379,11 @@ class AgentEngine(
             var activeSweepSeed: PageBatchSweeper.SweepSeed? = null
             val sweptRowKeys = LinkedHashSet<String>()
             val spriteTriedSigs = HashSet<String>()
+            val firedCacheKeysThisRun = HashSet<String>()
+            val pendingCachePromotions = ArrayList<Triple<String, String, String>>()
+            val pendingCachePayloads = ArrayList<SkydiveActionCache.Entry>()
+            var lastZeroLlmCacheTap: Triple<String, String, String>? = null
+            var lastZeroLlmAutoTier0Key: Pair<String, String>? = null
             var emptySweepScrolls = 0
             var step = resumeStep
             while (!stopRequested) {
@@ -440,6 +445,13 @@ class AgentEngine(
                 val screenElems = reusedFrame?.elements ?: a11y.screenElements()
                 val richTree = TreePolicy.isRichTree(screenElems)
                 val screenSig = reusedFrame?.screenSig ?: TrainingContext.signature(screenElems)
+                val richCacheSig = ActionCacheScreenFingerprint.build(
+                    beforePkg,
+                    PilotAccessibilityService.currentActivity,
+                    screenElems,
+                    kbOpenThisStep
+                )
+                val appVersionCode = AppVersionHelper.getVersionCode(context, beforePkg)
                 val treeMs = (System.currentTimeMillis() - tStepStart).coerceAtLeast(0L)
                 val contentApp = TreePolicy.isContentDependentPackage(beforePkg)
                 val wantScreenshot = TreePolicy.shouldCaptureScreenshot(
@@ -532,19 +544,25 @@ class AgentEngine(
                 val fastCandidate = sweepFastCandidate ?: if (!usedPlannerThisStep && !lastNoChange &&
                     !taskCounter.isTracking
                 ) {
+                    val currentCacheKey = SkydiveActionCache.intentCacheKey(beforePkg, richCacheSig, fastCacheGoal)
+                        ?: SkydiveActionCache.cacheKey(beforePkg, richCacheSig, fastCacheGoal)
                     val directHit = SkydiveFastPath.tryMatch(
                         goal = goal,
                         activeSubgoal = plan.activeSubgoal,
                         elements = screenElems,
                         recentHistory = history,
                         lastNoChange = lastNoChange
-                    ) ?: SkydiveActionCache.lookup(
-                        pkg = beforePkg,
-                        screenSig = screenSig,
-                        goal = fastCacheGoal,
-                        elements = screenElems,
-                        recentHistory = history
-                    )
+                    ) ?: if (currentCacheKey !in firedCacheKeysThisRun) {
+                        SkydiveActionCache.lookup(
+                            pkg = beforePkg,
+                            screenSig = richCacheSig,
+                            goal = fastCacheGoal,
+                            elements = screenElems,
+                            recentHistory = history,
+                            appVersion = appVersionCode,
+                            requireVerifiedTrust = true
+                        )
+                    } else null
                     val resolved = directHit ?: skillPackStore.tryMatchExecutableSkill(
                         pkg = beforePkg,
                         goal = fastCacheGoal,
@@ -587,6 +605,14 @@ class AgentEngine(
                     if (!isSkillHit) {
                         activeTier0SkillId = null
                         activeTier0Rule = null
+                    }
+                    if (isCacheHit) {
+                        val ck = SkydiveActionCache.intentCacheKey(beforePkg, richCacheSig, fastCacheGoal)
+                            ?: SkydiveActionCache.cacheKey(beforePkg, richCacheSig, fastCacheGoal)
+                        firedCacheKeysThisRun.add(ck)
+                        lastZeroLlmCacheTap = Triple(beforePkg, richCacheSig, fastCacheGoal)
+                    } else if (isAutoTier0Hit) {
+                        lastZeroLlmAutoTier0Key = beforePkg to fastCacheGoal
                     }
                     val size = a11y.realScreenSize()
                     w = size.first; h = size.second
@@ -1135,6 +1161,15 @@ class AgentEngine(
                     }
                     LoopVerdict.STOP_STUCK -> {
                         val reasonTag = if (loopGuard.oscillationDetected) "oscillation (A↔B)" else "repeated stall"
+                        // Self-heal poisoned zero-LLM cache/auto-tier0 entries whenever A<->B loop or stall hits.
+                        lastZeroLlmCacheTap?.let { (cp, cs, cg) ->
+                            SkydiveActionCache.recordFailure(cp, cs, cg)
+                            lastZeroLlmCacheTap = null
+                        }
+                        lastZeroLlmAutoTier0Key?.let { (ap, ag) ->
+                            AutoTier0Store.recordFailure(ap, ag)
+                            lastZeroLlmAutoTier0Key = null
+                        }
                         loopGuard.reset()
                         forceScreenshot = CaptureService.instance != null
                         forcePlannerNext = true
@@ -1235,6 +1270,26 @@ class AgentEngine(
                         }
                         outcome = "done"
                         val learnedCount = pendingSpots.commitTo(trainingStore)
+                        if (pendingCachePayloads.isNotEmpty()) {
+                            for (i in pendingCachePayloads.indices) {
+                                val (cp, cs, cg) = pendingCachePromotions[i]
+                                val payload = pendingCachePayloads[i]
+                                SkydiveActionCache.recordSuccess(
+                                    pkg = cp,
+                                    screenSig = cs,
+                                    goal = cg,
+                                    resId = payload.resId,
+                                    label = payload.label,
+                                    x = payload.x,
+                                    y = payload.y,
+                                    sensitive = false,
+                                    appVersion = payload.appVersion,
+                                    iconHash = payload.iconHash
+                                )
+                            }
+                            pendingCachePromotions.clear()
+                            pendingCachePayloads.clear()
+                        }
                         if (learnedCount > 0) {
                             log("🧠 Verifier নিশ্চিত করেছে — $learnedCount টি পরিষ্কার UI ধাপ ট্রেনিং ডাটায় সেভ হলো")
                         }
@@ -1673,6 +1728,13 @@ class AgentEngine(
                         hasImage = false,
                         estimatedChars = afterElems.size * 48
                     )
+                    val prefRichCacheSig = ActionCacheScreenFingerprint.build(
+                        afterPkg,
+                        PilotAccessibilityService.currentActivity,
+                        afterElems,
+                        afterKbOpen
+                    )
+                    val prefAppVer = AppVersionHelper.getVersionCode(context, afterPkg)
                     val prefLikelyZeroLlm = SkydiveFastPath.tryMatch(
                         goal = goal,
                         activeSubgoal = nextPlanSnap.activeSubgoal,
@@ -1681,10 +1743,12 @@ class AgentEngine(
                         lastNoChange = false
                     ) != null || SkydiveActionCache.lookup(
                         pkg = afterPkg,
-                        screenSig = afterScreenSig,
+                        screenSig = prefRichCacheSig,
                         goal = nextPlanSnap.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal,
                         elements = afterElems,
-                        recentHistory = nextHistorySnap
+                        recentHistory = nextHistorySnap,
+                        appVersion = prefAppVer,
+                        requireVerifiedTrust = true
                     ) != null || skillPackStore.tryMatchExecutableSkill(
                         pkg = afterPkg,
                         goal = nextPlanSnap.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal,
@@ -1777,31 +1841,40 @@ class AgentEngine(
                         )
                     }
                     if (spotSucceeded) {
+                        val isTransientNav = SkydiveActionCache.isTransientNavTarget(
+                            resolvedLabel,
+                            matchedEl?.resId.orEmpty()
+                        )
                         AppExperienceMemory.recordControlSuccess(
                             beforePkg,
                             screenSig,
                             matchedEl?.resId.orEmpty(),
                             resolvedLabel
                         )
-                        SkydiveActionCache.recordSuccess(
-                            pkg = beforePkg,
-                            screenSig = screenSig,
-                            goal = activeGoalKey,
-                            resId = matchedEl?.resId.orEmpty(),
-                            label = resolvedLabel,
-                            x = execAction.x,
-                            y = execAction.y,
-                            sensitive = stepGatedOrSensitive
-                        )
-                        val promoted = AutoTier0Store.recordSuccess(
-                            pkg = beforePkg,
-                            goal = activeGoalKey,
-                            resId = matchedEl?.resId.orEmpty(),
-                            label = resolvedLabel,
-                            sensitive = stepGatedOrSensitive
-                        )
-                        if (promoted && plannerTier != "AutoTier0") {
-                            log("⚡ AutoTier0 প্রোমোট হয়েছে: ${resolvedLabel.take(24)} (পরেরবার 0 LLM)")
+                        if (!isTransientNav && !taskCounter.isTracking) {
+                            // Outcome-aware: buffer candidate and promote trust only once goal completes (Verifier-checked).
+                            pendingCachePromotions.add(Triple(beforePkg, richCacheSig, activeGoalKey))
+                            pendingCachePayloads.add(
+                                SkydiveActionCache.Entry(
+                                    key = SkydiveActionCache.cacheKey(beforePkg, richCacheSig, activeGoalKey),
+                                    pkg = beforePkg,
+                                    resId = matchedEl?.resId.orEmpty(),
+                                    label = resolvedLabel,
+                                    x = execAction.x,
+                                    y = execAction.y,
+                                    appVersion = appVersionCode
+                                )
+                            )
+                            val promoted = AutoTier0Store.recordSuccess(
+                                pkg = beforePkg,
+                                goal = activeGoalKey,
+                                resId = matchedEl?.resId.orEmpty(),
+                                label = resolvedLabel,
+                                sensitive = stepGatedOrSensitive
+                            )
+                            if (promoted && plannerTier != "AutoTier0") {
+                                log("⚡ AutoTier0 প্রোমোট হয়েছে: ${resolvedLabel.take(24)} (পরেরবার 0 LLM)")
+                            }
                         }
                         UserMemoryStore.recordAppAffinity(beforePkg, resolvedLabel, stepGatedOrSensitive)
                         pendingSpots.recordCandidate(
@@ -1815,7 +1888,7 @@ class AgentEngine(
                             )
                         )
                     } else {
-                        SkydiveActionCache.invalidate(beforePkg, screenSig, activeGoalKey)
+                        SkydiveActionCache.recordFailure(beforePkg, richCacheSig, activeGoalKey)
                         AutoTier0Store.recordFailure(beforePkg, activeGoalKey)
                         trainingStore.recordOutcome(
                             pkg = beforePkg,
@@ -1841,12 +1914,26 @@ class AgentEngine(
                     afterPkg = afterPkg
                 ) ?: 0
                 val prunedSpots = if (execAction.action == "back" && ok && !lastNoChange && afterScreenSig.isNotBlank()) {
+                    // Back undid the previous step — drop buffered promotion & penalize any cached shortcut.
+                    if (pendingCachePayloads.isNotEmpty()) {
+                        pendingCachePayloads.removeAt(pendingCachePayloads.lastIndex)
+                        pendingCachePromotions.removeAt(pendingCachePromotions.lastIndex)
+                    }
+                    lastZeroLlmCacheTap?.let { (cp, cs, cg) ->
+                        SkydiveActionCache.recordFailure(cp, cs, cg)
+                        lastZeroLlmCacheTap = null
+                    }
+                    lastZeroLlmAutoTier0Key?.let { (ap, ag) ->
+                        AutoTier0Store.recordFailure(ap, ag)
+                        lastZeroLlmAutoTier0Key = null
+                    }
                     pendingSpots.pruneBackTo(afterScreenSig, afterPkg)
                 } else 0
                 if (prunedSteps > 0 || prunedSpots > 0) {
                     log("🧹 ভুল পথ (${maxOf(prunedSteps, prunedSpots)} ধাপ) ট্রেনিং ও ম্যাক্রো থেকে বাদ দেওয়া হলো")
                 }
-                history.add("${execAction.action} ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
+                val histIdTag = if (execAction.targetId.isNotBlank()) " [${execAction.targetId}]" else ""
+                history.add("${execAction.action}$histIdTag ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
                 history.add(reflection.note)
                 if (taskCounter.recordAttempt(
                         action = execAction,

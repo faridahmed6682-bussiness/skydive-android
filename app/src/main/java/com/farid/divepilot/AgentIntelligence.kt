@@ -1542,7 +1542,8 @@ object SkydiveFastPath {
         if (sensitiveRe.containsMatchIn(goal) || sensitiveRe.containsMatchIn(query)) return null
         if (complexIntentRe.containsMatchIn(query)) return null
 
-        val lastLines = recentHistory.takeLast(3).joinToString("\n").lowercase()
+        val lastLines = recentHistory.takeLast(8).filter { ZeroLlmAntiLoop.isActionLine(it) }
+            .joinToString("\n").lowercase()
 
         when {
             navBackRe.matches(query) -> {
@@ -1599,13 +1600,8 @@ object SkydiveFastPath {
             else -> return null
         }
 
-        // Prevent repeating the exact same fast-path tap twice in a row
-        val chosenNorm = normalize(chosen.label)
-        if (recentHistory.takeLast(3).any { line ->
-                val low = line.lowercase()
-                ("skydive" in low || "tap" in low) && (chosen.id.lowercase() in low || chosenNorm in normalize(line))
-            }
-        ) {
+        // Prevent repeating the exact same fast-path tap in the recent step window
+        if (ZeroLlmAntiLoop.wasRecentlyTapped(chosen.id, chosen.label, recentHistory, windowEntries = 12)) {
             return null
         }
 
@@ -1618,6 +1614,68 @@ object SkydiveFastPath {
             confidence = 0.96
         )
     }
+}
+
+/**
+ * Shared pure JVM anti-repeat guard for all 0-LLM layers (ActionCache, SkillExec,
+ * AutoTier0, SkydiveFastPath, CandidateRanker).
+ * Properly ignores [Reflection]/system note lines, spans multiple steps (default 12 entries),
+ * and checks both word-bounded element IDs (e.g. [e9]) and normalized action labels.
+ */
+object ZeroLlmAntiLoop {
+    private val nonWordRe = Regex("""[^\p{L}\p{M}\p{N}\s]+""")
+    private val wsRe = Regex("""\s+""")
+    private val actionPrefixes = listOf("tap ", "long_press ", "type ", "back ", "home ", "scroll_", "swipe ")
+    private val explicitNavAskRe = Regex(
+        """(?i)\b(back|go\s+back|navigate\s+up|previous|close|cancel|clear|dismiss)\b|ব্যাক|পেছনে|পিছনে|বন্ধ|বাতিল|মুছে\s*ফেল"""
+    )
+
+    private fun norm(s: String): String =
+        wsRe.replace(nonWordRe.replace(s.lowercase(), " "), " ").trim()
+
+    fun isActionLine(line: String): Boolean {
+        val low = line.trimStart().lowercase()
+        if (low.startsWith("[")) return false
+        return actionPrefixes.any { low.startsWith(it) }
+    }
+
+    fun isExplicitNavGoal(goal: String): Boolean = explicitNavAskRe.containsMatchIn(goal)
+
+    fun wasRecentlyTapped(
+        targetId: String,
+        targetLabel: String,
+        recentHistory: List<String>,
+        windowEntries: Int = 12
+    ): Boolean {
+        val cleanId = targetId.trim().lowercase()
+        val idRe = if (cleanId.isNotEmpty()) {
+            Regex("""(?i)(?:^|[\s\[(=,])${Regex.escape(cleanId)}(?:$|[\s\])=,>:])""")
+        } else null
+        val lblNorm = norm(targetLabel)
+        val lblRe = if (lblNorm.length >= 2) {
+            Regex("""(?:^|\s)${Regex.escape(lblNorm)}(?:\s|$)""")
+        } else null
+
+        val slice = recentHistory.takeLast(windowEntries.coerceAtLeast(2))
+        for (line in slice) {
+            if (!isActionLine(line)) continue
+            val low = line.lowercase()
+            if (!low.startsWith("tap ") && !low.startsWith("long_press ")) continue
+            if (idRe != null && idRe.containsMatchIn(low)) return true
+            if (lblRe != null && lblRe.containsMatchIn(norm(line))) return true
+        }
+        return false
+    }
+
+    fun hasOpenSearchInput(elements: List<ScreenElement>): Boolean =
+        elements.any { el ->
+            el.kind == "input" && (
+                el.state.contains("focused", ignoreCase = true) ||
+                    el.label.contains("search", ignoreCase = true) ||
+                    el.label.contains("সার্চ") ||
+                    el.resId.contains("search", ignoreCase = true)
+                )
+        }
 }
 
 /**
@@ -1634,9 +1692,14 @@ object SkydiveActionCache {
         val x: Int,
         val y: Int,
         val hitCount: Int = 1,
-        val lastUsedMs: Long = System.currentTimeMillis()
+        val lastUsedMs: Long = System.currentTimeMillis(),
+        val zone: String = "",
+        val iconHash: String = "",
+        val appVersion: Long = 0L,
+        val trust: Int = 1
     )
 
+    const val MIN_TRUST_FOR_AUTO_REPLAY = 2
     private const val MAX_ENTRIES = 250
     private val sensitiveRe = Regex(
         """(?i)\b(pay|payment|bkash|nagad|rocket|upay|send\s*money|transfer|delete|remove|uninstall|password|passcode|otp|pin|confirm\s*order|checkout|logout|sign\s*out|block|report)\b|টাকা|পেমেন্ট|ডিলিট|মুছ|আনইনস্টল|পাসওয়ার্ড|পাসওয়ার্ড|ওটিপি|পিন"""
@@ -1667,11 +1730,74 @@ object SkydiveActionCache {
     fun cacheKey(pkg: String, screenSig: String, goal: String): String =
         "${pkg.trim().lowercase()}|${screenSig.trim()}|${normalizeGoal(goal)}"
 
+    /** Secondary reusable intent-template key (e.g. "intent:search_query") when safe. */
+    fun intentCacheKey(pkg: String, screenSig: String, goal: String): String? {
+        val tmpl = ActionCacheIntentTemplate.toTemplateKey(goal) ?: return null
+        return "${pkg.trim().lowercase()}|${screenSig.trim()}|$tmpl"
+    }
+
+    private val transientNavLabelRe = Regex(
+        """(?i)^(?:back|navigate\s*up|go\s*back|previous|close|cancel|clear|clear\s*text|clear\s*query|dismiss|not\s*now|maybe\s*later|ব্যাক|পেছনে|পিছনে|বন্ধ|বন্ধ\s*করুন|বাতিল|মুছে\s*ফেলুন|এখন\s*না)$"""
+    )
+    private val transientNavResIdRe = Regex(
+        """(?i)(?:^|[/_.:])(?:back_btn|btn_back|nav_back|navigate_up|up_button|close_btn|btn_close|clear_btn|cancel_btn|btn_cancel|search_close_btn|search_clear_btn|action_bar_up_indicator|collapse_action_view)(?:$|[/_.:])"""
+    )
+
+    /** True for navigation/dismiss controls (Back, Navigate up, Close, Cancel, Clear) that must never be cached or auto-promoted. */
+    fun isTransientNavTarget(label: String, resId: String): Boolean {
+        val cleanLbl = label.trim()
+        val cleanRes = resId.trim()
+        if (cleanLbl.isNotEmpty() && transientNavLabelRe.matches(cleanLbl)) return true
+        if (cleanRes.isNotEmpty() && transientNavResIdRe.containsMatchIn(cleanRes)) return true
+        return false
+    }
+
     fun isSafeToCache(goal: String, label: String, resId: String, sensitive: Boolean): Boolean {
         if (sensitive) return false
         if (label.isBlank() && resId.isBlank()) return false
         if (sensitiveRe.containsMatchIn(goal) || sensitiveRe.containsMatchIn(label)) return false
         return true
+    }
+
+    private fun storeEntry(
+        key: String,
+        pkg: String,
+        resId: String,
+        label: String,
+        x: Int,
+        y: Int,
+        zone: String,
+        iconHash: String,
+        appVersion: Long
+    ) {
+        val prev = entries[key]
+        val sameTarget = prev != null && (
+            (resId.isNotBlank() && prev.resId.equals(resId, ignoreCase = true)) ||
+                (resId.isBlank() && prev.resId.isBlank() &&
+                    label.isNotBlank() && prev.label.equals(label, ignoreCase = true))
+            )
+        val versionChanged = prev != null && prev.appVersion > 0L && appVersion > 0L && prev.appVersion != appVersion
+        val nextTrust = when {
+            versionChanged -> 1 // App updated — require fresh re-verification
+            sameTarget -> (prev!!.trust + 1).coerceAtMost(10)
+            else -> 1
+        }
+        val cleanHash = iconHash.trim().lowercase().takeIf { it.length == 16 && it.toULongOrNull(16) != null }.orEmpty()
+        entries[key] = Entry(
+            key = key,
+            pkg = pkg.trim().lowercase(),
+            resId = resId.trim(),
+            label = label.trim().take(80),
+            x = x,
+            y = y,
+            hitCount = (prev?.hitCount ?: 0) + 1,
+            lastUsedMs = System.currentTimeMillis(),
+            zone = zone.ifBlank { ActionCacheScreenFingerprint.zoneOf(x, y) },
+            iconHash = cleanHash.ifBlank { prev?.iconHash.orEmpty() },
+            appVersion = if (appVersion > 0L) appVersion else (prev?.appVersion ?: 0L),
+            trust = nextTrust
+        )
+        dirty = true
     }
 
     @Synchronized fun recordSuccess(
@@ -1682,78 +1808,130 @@ object SkydiveActionCache {
         label: String,
         x: Int,
         y: Int,
-        sensitive: Boolean = false
+        sensitive: Boolean = false,
+        appVersion: Long = 0L,
+        iconHash: String = ""
     ): Boolean {
         if (pkg.isBlank() || screenSig.isBlank() || goal.isBlank()) return false
         if (x !in 0..1000 || y !in 0..1000) return false
+        if (isTransientNavTarget(label, resId)) return false
         if (!isSafeToCache(goal, label, resId, sensitive)) return false
-        val key = cacheKey(pkg, screenSig, goal)
-        val prev = entries[key]
-        entries[key] = Entry(
-            key = key,
-            pkg = pkg.trim().lowercase(),
-            resId = resId.trim(),
-            label = label.trim().take(80),
-            x = x,
-            y = y,
-            hitCount = (prev?.hitCount ?: 0) + 1,
-            lastUsedMs = System.currentTimeMillis()
-        )
-        dirty = true
+        val zone = ActionCacheScreenFingerprint.zoneOf(x, y)
+        val primaryKey = intentCacheKey(pkg, screenSig, goal) ?: cacheKey(pkg, screenSig, goal)
+        storeEntry(primaryKey, pkg, resId, label, x, y, zone, iconHash, appVersion)
         return true
     }
 
+    private fun resolveCandidate(
+        entry: Entry,
+        elements: List<ScreenElement>,
+        liveIconHashes: Map<String, String>
+    ): ScreenElement? {
+        val interactive = elements.filter { el ->
+            (el.kind == "button" || el.kind == "input") &&
+                !el.state.contains("disabled", ignoreCase = true) &&
+                el.cx in 0..1000 && el.cy in 0..1000
+        }
+        val entryZone = entry.zone.ifBlank { ActionCacheScreenFingerprint.zoneOf(entry.x, entry.y) }
+        fun preferZone(list: List<ScreenElement>, maxDistSq: Int): ScreenElement? {
+            if (list.isEmpty()) return null
+            if (list.size == 1) return list[0]
+            val sameZone = list.filter { ActionCacheScreenFingerprint.zoneOf(it.cx, it.cy) == entryZone }
+            val pool = sameZone.ifEmpty { list }
+            return pool.minByOrNull { dxDySq(it.cx, it.cy, entry.x, entry.y) }
+                ?.takeIf { sameZone.size == 1 || dxDySq(it.cx, it.cy, entry.x, entry.y) <= maxDistSq }
+        }
+
+        // 1) Resource-ID match (device/resolution-independent)
+        if (entry.resId.isNotBlank()) {
+            val byRes = interactive.filter { it.resId.equals(entry.resId, ignoreCase = true) }
+            preferZone(byRes, 140 * 140)?.let { return it }
+        }
+        // 2) Semantic label match with universal 3x3 zone tie-breaking
+        if (entry.label.length >= 2) {
+            val byLabel = interactive.filter { ClickPrecisionGuard.labelsCompatible(entry.label, it.label) }
+            preferZone(byLabel, 110 * 110)?.let { return it }
+        }
+        // 3) Perceptual 64-bit dHash match for unlabeled icon buttons (same zone, Hamming <= 6)
+        if (entry.iconHash.length == 16 && liveIconHashes.isNotEmpty()) {
+            val iconMatches = interactive.mapNotNull { el ->
+                val h = liveIconHashes[el.id] ?: return@mapNotNull null
+                val dist = IconHash.hammingDistance(entry.iconHash, h)
+                val zoneOk = entryZone.isBlank() || ActionCacheScreenFingerprint.zoneOf(el.cx, el.cy) == entryZone
+                if (dist <= 6 && zoneOk) el to dist else null
+            }.sortedBy { it.second }
+            if (iconMatches.isNotEmpty()) {
+                val best = iconMatches[0]
+                val runnerUpDist = iconMatches.getOrNull(1)?.second ?: Int.MAX_VALUE
+                if (runnerUpDist - best.second >= 2) return best.first
+            }
+        }
+        return null
+    }
+
     /**
-     * Resolves a cached tap against live [elements]. Returns null unless exactly one
-     * enabled live element matches cleanly by resource-id or label near the cached spot.
+     * Resolves a cached tap against live [elements]. Checks exact key first, then
+     * reusable intent-template key. Matches by resource-id -> label + zone -> icon dHash.
      */
     @Synchronized fun lookup(
         pkg: String,
         screenSig: String,
         goal: String,
         elements: List<ScreenElement>,
-        recentHistory: List<String> = emptyList()
+        recentHistory: List<String> = emptyList(),
+        appVersion: Long = 0L,
+        requireVerifiedTrust: Boolean = false,
+        liveIconHashes: Map<String, String> = emptyMap()
     ): AgentAction? {
         if (pkg.isBlank() || screenSig.isBlank() || goal.isBlank() || elements.isEmpty()) return null
-        val key = cacheKey(pkg, screenSig, goal)
-        val entry = entries[key] ?: return null
-        if (!isSafeToCache(goal, entry.label, entry.resId, sensitive = false)) {
+        val exactKey = cacheKey(pkg, screenSig, goal)
+        val tmplKey = intentCacheKey(pkg, screenSig, goal)
+        val keyPair = when {
+            entries.containsKey(exactKey) -> exactKey to entries[exactKey]!!
+            tmplKey != null && entries.containsKey(tmplKey) -> tmplKey to entries[tmplKey]!!
+            else -> return null
+        }
+        val (key, entry) = keyPair
+        if (isTransientNavTarget(entry.label, entry.resId) ||
+            !isSafeToCache(goal, entry.label, entry.resId, sensitive = false)
+        ) {
             entries.remove(key)
             dirty = true
             return null
         }
-        val interactive = elements.filter { el ->
-            (el.kind == "button" || el.kind == "input") &&
-                !el.state.contains("disabled", ignoreCase = true) &&
-                el.cx in 0..1000 && el.cy in 0..1000
+        // Require at least 2 verified outcomes before autonomous replay when requested by engine.
+        if (requireVerifiedTrust && entry.trust < MIN_TRUST_FOR_AUTO_REPLAY) return null
+        // Auto re-verify if the target app updated since this entry was learned.
+        if (appVersion > 0L && entry.appVersion > 0L && entry.appVersion != appVersion) return null
+
+        val chosen = resolveCandidate(entry, elements, liveIconHashes) ?: return null
+        if (isTransientNavTarget(chosen.label, chosen.resId)) {
+            entries.remove(key)
+            dirty = true
+            return null
         }
-        val byRes = if (entry.resId.isNotBlank()) {
-            interactive.filter { it.resId.equals(entry.resId, ignoreCase = true) }
-        } else emptyList()
-        val chosen = when {
-            byRes.size == 1 -> byRes[0]
-            byRes.size > 1 -> byRes.minByOrNull { dxDySq(it.cx, it.cy, entry.x, entry.y) }
-                ?.takeIf { dxDySq(it.cx, it.cy, entry.x, entry.y) <= 100 * 100 }
-            entry.label.length >= 2 -> {
-                val byLabel = interactive.filter { ClickPrecisionGuard.labelsCompatible(entry.label, it.label) }
-                if (byLabel.size == 1) byLabel[0]
-                else byLabel.minByOrNull { dxDySq(it.cx, it.cy, entry.x, entry.y) }
-                    ?.takeIf { dxDySq(it.cx, it.cy, entry.x, entry.y) <= 80 * 80 }
-            }
-            else -> null
-        } ?: return null
 
-        // Avoid repeating the exact same cached tap back-to-back.
-        val lastTwo = recentHistory.takeLast(2).joinToString(" ").lowercase()
-        if ("actioncache" in lastTwo && chosen.id.lowercase() in lastTwo) return null
+        // Prevent re-clicking Search icon when an active/open search input is already on screen.
+        val isSearchEntry = entry.label.contains("search", ignoreCase = true) ||
+            entry.resId.contains("search", ignoreCase = true) ||
+            chosen.label.contains("search", ignoreCase = true)
+        if (isSearchEntry && chosen.kind == "button" && ZeroLlmAntiLoop.hasOpenSearchInput(elements)) {
+            return null
+        }
 
+        // Robust multi-step anti-repeat guard (ignores reflection notes, checks both word-bounded ID and label).
+        if (ZeroLlmAntiLoop.wasRecentlyTapped(chosen.id, chosen.label.ifBlank { entry.resId }, recentHistory, windowEntries = 12)) {
+            return null
+        }
+
+        val tag = if (key == tmplKey) "ActionCache T" else "ActionCache"
         return AgentAction(
             action = "tap",
             x = chosen.cx,
             y = chosen.cy,
             targetId = chosen.id,
-            reason = "⚡ ActionCache: ${chosen.label.ifBlank { entry.resId }.take(26)}",
-            confidence = 0.94
+            reason = "⚡ $tag: ${chosen.label.ifBlank { entry.resId }.take(26)}",
+            confidence = if (entry.trust >= MIN_TRUST_FOR_AUTO_REPLAY) 0.96 else 0.92
         )
     }
 
@@ -1761,6 +1939,21 @@ object SkydiveActionCache {
         if (entries.remove(cacheKey(pkg, screenSig, goal)) != null) {
             dirty = true
         }
+        intentCacheKey(pkg, screenSig, goal)?.let { tmplKey ->
+            if (entries.remove(tmplKey) != null) dirty = true
+        }
+    }
+
+    @Synchronized fun recordFailure(pkg: String, screenSig: String, goal: String) {
+        fun penalize(k: String) {
+            val prev = entries[k] ?: return
+            val nextTrust = prev.trust - 1
+            if (nextTrust <= 0) entries.remove(k)
+            else entries[k] = prev.copy(trust = nextTrust)
+            dirty = true
+        }
+        penalize(cacheKey(pkg, screenSig, goal))
+        intentCacheKey(pkg, screenSig, goal)?.let { penalize(it) }
     }
 
     @Synchronized fun encodeJson(): String = buildString {
@@ -1774,7 +1967,11 @@ object SkydiveActionCache {
             append(",\"x\":").append(e.x)
             append(",\"y\":").append(e.y)
             append(",\"hits\":").append(e.hitCount)
-            append(",\"ts\":").append(e.lastUsedMs).append('}')
+            append(",\"ts\":").append(e.lastUsedMs)
+            if (e.zone.isNotBlank()) append(",\"zone\":\"").append(esc(e.zone)).append('"')
+            if (e.iconHash.isNotBlank()) append(",\"hash\":\"").append(esc(e.iconHash)).append('"')
+            if (e.appVersion > 0L) append(",\"ver\":").append(e.appVersion)
+            append(",\"trust\":").append(e.trust).append('}')
         }
         append("]}")
     }
@@ -1811,11 +2008,22 @@ object SkydiveActionCache {
                             val y = ActionParser.intField(obj, "y") ?: -1
                             val hits = (ActionParser.intField(obj, "hits") ?: 1).coerceAtLeast(1)
                             val ts = ActionParser.doubleField(obj, "ts")?.toLong() ?: System.currentTimeMillis()
+                            val zone = ActionParser.stringField(obj, "zone").orEmpty()
+                            val hash = ActionParser.stringField(obj, "hash").orEmpty()
+                            val ver = ActionParser.doubleField(obj, "ver")?.toLong()?.coerceAtLeast(0L) ?: 0L
+                            val trust = (ActionParser.intField(obj, "trust") ?: 1).coerceIn(1, 10)
                             val goalPart = key.substringAfterLast('|', "")
                             if (key.isNotBlank() && pkg.isNotBlank() && x in 0..1000 && y in 0..1000 &&
+                                !isTransientNavTarget(label, res) &&
                                 isSafeToCache(goalPart, label, res, sensitive = false)
                             ) {
-                                entries[key] = Entry(key, pkg, res, label.take(80), x, y, hits, ts)
+                                entries[key] = Entry(
+                                    key, pkg, res, label.take(80), x, y, hits, ts,
+                                    zone = zone.ifBlank { ActionCacheScreenFingerprint.zoneOf(x, y) },
+                                    iconHash = hash,
+                                    appVersion = ver,
+                                    trust = trust
+                                )
                                 loaded++
                             }
                             objStart = -1
@@ -2079,14 +2287,8 @@ object AutoTier0Store {
         if (sensitive) return false
         if (pkg.isBlank() || SpeculativePrefetchPolicy.isSensitivePackage(pkg)) return false
         if (resId.isBlank() && label.trim().length < 2) return false
+        if (SkydiveActionCache.isTransientNavTarget(label, resId)) return false
         return SkydiveActionCache.isSafeToCache(goal, label, resId, sensitive = false)
-    }
-
-    private fun justTappedLabel(label: String, recentHistory: List<String>): Boolean {
-        val low = label.trim().lowercase()
-        if (low.length < 2) return false
-        val last = recentHistory.lastOrNull()?.lowercase() ?: return false
-        return last.contains("tap") && last.contains(low)
     }
 
     @Synchronized fun recordSuccess(
@@ -2145,7 +2347,6 @@ object AutoTier0Store {
         val rule = entries[keyOf(pkg, normGoal(goal))] ?: return null
         if (!rule.promoted) return null
         if (!isSafeTarget(pkg, rule.goalNorm, rule.resId, rule.label, sensitive = false)) return null
-        if (justTappedLabel(rule.label, recentHistory)) return null
 
         val safeLive = liveElements.filter {
             !it.state.contains("password", ignoreCase = true) &&
@@ -2163,6 +2364,15 @@ object AutoTier0Store {
             if (byLabel.size == 1) byLabel else emptyList()
         }
         val target = matches.singleOrNull() ?: return null
+        if (SkydiveActionCache.isTransientNavTarget(target.label, target.resId)) return null
+        val isSearchRule = rule.label.contains("search", ignoreCase = true) ||
+            rule.resId.contains("search", ignoreCase = true)
+        if (isSearchRule && target.kind == "button" && ZeroLlmAntiLoop.hasOpenSearchInput(liveElements)) {
+            return null
+        }
+        if (ZeroLlmAntiLoop.wasRecentlyTapped(target.id, rule.label.ifBlank { target.label }, recentHistory, windowEntries = 12)) {
+            return null
+        }
         return AgentAction(
             action = "tap",
             x = target.cx,
