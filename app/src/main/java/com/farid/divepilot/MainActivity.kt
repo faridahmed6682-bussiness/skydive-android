@@ -205,10 +205,12 @@ class MainActivity : ComponentActivity() {
                 val (w, h) = a11y.realScreenSize()
                 val px = ClickPrecisionGuard.normToPx(x, w)
                 val py = ClickPrecisionGuard.normToPx(y, h)
-                val actualLbl = lbl.ifBlank { a11y.nodeTextAt(px, py) }
+                val screenLbl = a11y.nodeTextAt(px, py)
+                val safetyLbl = listOf(screenLbl, lbl).filter { it.isNotBlank() }.joinToString(" | ")
+                val displayLbl = screenLbl.ifBlank { lbl }
                 val block = LiveDirectActionGuard.checkTapAllowed(
                     pkg = PilotAccessibilityService.currentPackage,
-                    targetLabel = actualLbl,
+                    targetLabel = safetyLbl,
                     approveEveryTap = settings.approveEveryTap,
                     focusedIsPassword = a11y.focusedIsPassword(),
                     x = x,
@@ -219,21 +221,21 @@ class MainActivity : ComponentActivity() {
                     block
                 } else {
                     if (!settings.stealthExecution && overlay.canDraw()) {
-                        overlay.animatePointer(px, py, actualLbl.take(24), fastPath = true)
                         overlay.pointerClick(px, py)
                     }
-                    val ok = a11y.clickAt(px, py) || run {
-                        val latch = CountDownLatch(1)
-                        var tapped = false
-                        a11y.tap(px.toFloat(), py.toFloat(), longPress = false) { res ->
-                            tapped = res; latch.countDown()
+                    val ok = (lbl.length >= 2 && a11y.clickMatchingNode("", lbl, px, py, maxDistPx = 110)) ||
+                        a11y.clickAt(px, py) || run {
+                            val latch = CountDownLatch(1)
+                            var tapped = false
+                            a11y.tap(px.toFloat(), py.toFloat(), longPress = false) { res ->
+                                tapped = res; latch.countDown()
+                            }
+                            latch.await(900, TimeUnit.MILLISECONDS)
+                            tapped
                         }
-                        latch.await(900, TimeUnit.MILLISECONDS)
-                        tapped
-                    }
                     if (ok) {
                         TokenTracker.recordZeroLlmHit(800L)
-                        "ট্যাপ সম্পন্ন (${actualLbl.ifBlank { "$x,$y" }.take(24)})।"
+                        "ট্যাপ সম্পন্ন (${displayLbl.ifBlank { "$x,$y" }.take(24)})।"
                     } else {
                         "ট্যাপ কাজ করেনি — run_phone_task দিয়ে চেষ্টা করতে পারেন।"
                     }
@@ -362,6 +364,8 @@ class MainActivity : ComponentActivity() {
         }
         live?.onGoal = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলে চেষ্টা করুন" }
         live?.onStopTask = { retainedEngine?.stop() }
+        live?.onSteerTask = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলুন" }
+        live?.onRequestScreenFrame = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলুন" }
         live?.onTraining = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলুন" }
         live?.onTapScreen = { _, _, _ -> "অ্যাপটি বন্ধ আছে" }
         live?.onSwipeScreen = { "অ্যাপটি বন্ধ আছে" }
@@ -907,6 +911,11 @@ class MainActivity : ComponentActivity() {
             while (liveVisionLoopRunning.get()) {
                 val liveRef = live
                 if (liveRef == null || !liveRef.isActive() || !settings.liveVisionEnabled) break
+                if (engine.isRunning()) {
+                    // Yield CaptureService lock & frame reader to AgentEngine during automated multi-step tasks.
+                    try { Thread.sleep(400L) } catch (_: InterruptedException) { break }
+                    continue
+                }
                 try {
                     val pkg = PilotAccessibilityService.currentPackage
                     val a11y = PilotAccessibilityService.instance
@@ -920,7 +929,7 @@ class MainActivity : ComponentActivity() {
                                 isLiveActive = liveRef.isActive(),
                                 forceUserRequest = false,
                                 frameHash = frame.dHash,
-                                taskRunning = engine.isRunning()
+                                taskRunning = false
                             )
                         ) {
                             val b64 = android.util.Base64.encodeToString(frame.jpegBytes, android.util.Base64.NO_WRAP)
@@ -930,8 +939,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 } catch (_: Exception) {}
-                val waitMs = if (engine.isRunning()) 380L else 650L
-                try { Thread.sleep(waitMs) } catch (_: InterruptedException) { break }
+                try { Thread.sleep(650L) } catch (_: InterruptedException) { break }
             }
             liveVisionLoopRunning.set(false)
         }, "divepilot-live-vision").apply {
@@ -950,6 +958,11 @@ class MainActivity : ComponentActivity() {
     private fun sendLiveVisionSnapshot(reason: String, forceUserRequest: Boolean): Boolean {
         val liveRef = live ?: return false
         if (!liveVisionGovernor.shouldSend(settings.liveVisionEnabled, liveRef.isActive(), forceUserRequest)) {
+            return false
+        }
+        val pkg = PilotAccessibilityService.currentPackage
+        if (pkg.isNotBlank() && SpeculativePrefetchPolicy.isSensitivePackage(pkg)) {
+            appendLog("🔒 সংবেদনশীল অ্যাপ — Live Vision ফ্রেম পাঠানো হয়নি")
             return false
         }
         if (PilotAccessibilityService.instance?.focusedIsPassword() == true) {

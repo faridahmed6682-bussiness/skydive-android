@@ -1505,20 +1505,29 @@ class OverlayController(private val context: Context) {
             return width.coerceAtLeast(1).toFloat() to height.coerceAtLeast(1).toFloat()
         }
 
+        private val pillTextPaint = android.text.TextPaint(pillText)
+
         private fun drawCaption(canvas: Canvas, text: String, anchorX: Float, anchorY: Float) {
             if (text.isBlank()) return
             val padH = 10f * d
             val padV = 6f * d
             val maxW = (width - 24f * d).coerceAtLeast(80f * d)
-            val measured = pillText.measureText(text).coerceAtMost(maxW - padH * 2f)
+            val maxTextW = (maxW - padH * 2f).coerceAtLeast(40f * d)
+            val displayText = android.text.TextUtils.ellipsize(
+                text,
+                pillTextPaint,
+                maxTextW,
+                android.text.TextUtils.TruncateAt.END
+            ).toString()
+            val measured = pillTextPaint.measureText(displayText).coerceAtMost(maxTextW)
             val w = measured + padH * 2f
-            val h = pillText.textSize + padV * 2f
+            val h = pillTextPaint.textSize + padV * 2f
             val left = (anchorX - w / 2f).coerceIn(10f * d, (width - w - 10f * d).coerceAtLeast(10f * d))
             val top = if (anchorY - h - 12f * d >= 24f * d) anchorY - h - 12f * d
             else (anchorY + 12f * d).coerceAtMost((height - h - 16f * d).coerceAtLeast(24f * d))
             canvas.drawRoundRect(left, top, left + w, top + h, h / 2f, h / 2f, pillBg)
             canvas.drawRoundRect(left, top, left + w, top + h, h / 2f, h / 2f, pillBorder)
-            canvas.drawText(text, left + padH, top + padV + pillText.textSize * 0.85f, pillText)
+            canvas.drawText(displayText, left + padH, top + padV + pillTextPaint.textSize * 0.85f, pillTextPaint)
         }
 
         override fun onDraw(canvas: Canvas) {

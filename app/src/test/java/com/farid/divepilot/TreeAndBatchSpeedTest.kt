@@ -539,5 +539,9 @@ class TreeAndBatchSpeedTest {
         assertNotNull(
             LiveDirectActionGuard.checkTapAllowed("com.example.app", "Delete account", false, false, 500, 400)
         )
+        // Spoofed harmless model label ("Next") paired with real screen label ("Send Money") must still block
+        assertNotNull(
+            LiveDirectActionGuard.checkTapAllowed("com.example.app", "Send Money | Next", false, false, 500, 400)
+        )
     }
 }
