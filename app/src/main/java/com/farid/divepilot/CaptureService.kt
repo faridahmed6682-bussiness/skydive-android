@@ -214,6 +214,42 @@ class CaptureService : Service() {
         }
     }
 
+    data class LiveStreamFrame(
+        val jpegBytes: ByteArray,
+        val dHash: String,
+        val width: Int,
+        val height: Int
+    )
+
+    /**
+     * Fast downscaled frame (default max 512px wide, JPEG q=66) + 8x8 dHash for adaptive
+     * Skydive-style Gemini Live Vision streaming (~4-6x lighter than full 1080p frames).
+     */
+    fun captureLiveFrame(maxWidth: Int = 512, quality: Int = 66): LiveStreamFrame? {
+        val raw = captureBitmap() ?: return null
+        var scaled: Bitmap? = null
+        return try {
+            val targetW = raw.width.coerceAtMost(maxWidth.coerceAtLeast(240))
+            val targetH = ((raw.height.toLong() * targetW) / raw.width.coerceAtLeast(1))
+                .toInt().coerceAtLeast(1)
+            val frameBmp = if (raw.width > targetW) {
+                Bitmap.createScaledBitmap(raw, targetW, targetH, true).also { scaled = it }
+            } else {
+                raw
+            }
+            if (ModelClient.isNearBlack(frameBmp)) return null
+            val hash = IconHash.computeFromBitmap(frameBmp)
+            val out = java.io.ByteArrayOutputStream(24 * 1024)
+            frameBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(45, 85), out)
+            LiveStreamFrame(out.toByteArray(), hash, frameBmp.width, frameBmp.height)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { scaled?.recycle() } catch (_: Exception) {}
+            try { raw.recycle() } catch (_: Exception) {}
+        }
+    }
+
     fun stopCapture() {
         val vd: VirtualDisplay?
         val ir: ImageReader?

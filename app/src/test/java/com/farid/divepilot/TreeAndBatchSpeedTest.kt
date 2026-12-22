@@ -2,6 +2,7 @@ package com.farid.divepilot
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -317,5 +318,226 @@ class TreeAndBatchSpeedTest {
         assertTrue(SkillPackStore.isAppNameOnlyTag("youtube", "com.google.android.youtube"))
         assertFalse(SkillPackStore.isAppNameOnlyTag("search", "com.google.android.youtube"))
         assertFalse(SkillPackStore.isAppNameOnlyTag("people", "com.facebook.katana"))
+    }
+
+    @Test
+    fun pageBatchSweeper_toleratesBioChildTextInsideWideInlineRowButBlocksCancelAndDanger() {
+        val wideInlineRow = ScreenElement(
+            id = "e3",
+            kind = "button",
+            label = "Sumaiya Akther Nusrath · Add friend",
+            cx = 520, cy = 360,
+            left = 180, top = 310, right = 960, bottom = 415
+        )
+        // Child bio text hit at row center must NOT abort PageBatchSweeper
+        assertFalse(
+            PageBatchSweeper.isWrongSweepTargetCollision(
+                wideInlineRow,
+                "Islamia University College,Ctg · Lives in Anowara, Chittagong, Bangladesh",
+                PageBatchSweeper.SweepRole.ADD_FRIEND
+            )
+        )
+        // Opposite state or dangerous control MUST still abort immediately
+        assertTrue(
+            PageBatchSweeper.isWrongSweepTargetCollision(
+                wideInlineRow,
+                "Cancel request",
+                PageBatchSweeper.SweepRole.ADD_FRIEND
+            )
+        )
+        assertTrue(
+            PageBatchSweeper.isWrongSweepTargetCollision(
+                wideInlineRow,
+                "Block user",
+                PageBatchSweeper.SweepRole.ADD_FRIEND
+            )
+        )
+        // Narrow button with completely unrelated text must still abort
+        val narrowBtn = wideInlineRow.copy(label = "Add friend", left = 700, right = 920, cx = 810)
+        assertTrue(
+            PageBatchSweeper.isWrongSweepTargetCollision(
+                narrowBtn,
+                "Message",
+                PageBatchSweeper.SweepRole.ADD_FRIEND
+            )
+        )
+    }
+
+    @Test
+    fun pageBatchSweeper_prefersNarrowButtonOverWideContainerAndDetectsEndOfResults() {
+        val wideRow = ScreenElement(
+            id = "e1",
+            kind = "button",
+            label = "Nusrath Fariha (Sumaiya) · Add friend",
+            cx = 500, cy = 490,
+            left = 160, top = 450, right = 960, bottom = 530
+        )
+        val narrowBtn = ScreenElement(
+            id = "e2",
+            kind = "button",
+            label = "Add friend",
+            cx = 790, cy = 500,
+            left = 680, top = 470, right = 900, bottom = 530
+        )
+        val endBanner = ScreenElement(
+            id = "e9",
+            kind = "text",
+            label = "End of results",
+            cx = 500, cy = 920,
+            left = 300, top = 900, right = 700, bottom = 940
+        )
+        val seed = PageBatchSweeper.SweepSeed(
+            role = PageBatchSweeper.SweepRole.ADD_FRIEND,
+            pkg = "com.facebook.katana",
+            targetLabel = "Add friend"
+        )
+        val picked = PageBatchSweeper.pickNextTarget(listOf(wideRow, narrowBtn, endBanner), seed, emptySet())
+        assertEquals("e2", picked?.id)
+        assertTrue(PageBatchSweeper.hasEndOfResults(listOf(wideRow, narrowBtn, endBanner)))
+        assertFalse(PageBatchSweeper.hasEndOfResults(listOf(wideRow, narrowBtn)))
+
+        // buildSeedIfEligible unlocks even when tapped container label only has the name while nodeTextAt has "Add friend"
+        val nameOnlyContainer = ScreenElement(
+            id = "e5",
+            kind = "button",
+            label = "Sumaiya Nusrath",
+            cx = 500, cy = 280,
+            left = 160, top = 230, right = 960, bottom = 330
+        )
+        val goal = "১০ জন মেয়েকে ফ্রেন্ড রিকোয়েস্ট পাঠাও"
+        val unlocked = PageBatchSweeper.buildSeedIfEligible(
+            goal = goal,
+            pkg = "com.facebook.katana",
+            counter = TaskProgressCounter.fromGoal(goal),
+            tappedAction = AgentAction("tap", x = 760, y = 260, targetId = "e5"),
+            tappedElement = nameOnlyContainer,
+            tappedLabel = "Add friend",
+            approveEveryTap = false,
+            hasSensitiveOrPassword = false
+        )
+        assertEquals(PageBatchSweeper.SweepRole.ADD_FRIEND, unlocked?.role)
+    }
+
+    @Test
+    fun liveProtocol_setupJsonIncludesSkydiveConfigOnlyInNonMinimalMode() {
+        val full = LiveProtocol.setupJson("gemini-4-live", resumptionHandle = "", minimal = false)
+        assertTrue(full.contains(""""mediaResolution":"MEDIA_RESOLUTION_LOW""""))
+        assertTrue(full.contains(""""triggerTokens":"24000""""))
+        assertTrue(full.contains(""""targetTokens":"8000""""))
+        assertTrue(full.contains(""""name":"tap_screen""""))
+        assertTrue(full.contains(""""name":"swipe_screen""""))
+        assertTrue(full.contains(""""name":"press_nav""""))
+        assertTrue(full.contains(""""name":"annotate_screen""""))
+
+        val minimal = LiveProtocol.setupJson("gemini-4-live", resumptionHandle = "", minimal = true)
+        assertFalse(minimal.contains("MEDIA_RESOLUTION_LOW"))
+        assertFalse(minimal.contains("contextWindowCompression"))
+        assertFalse(minimal.contains("tap_screen"))
+        assertFalse(minimal.contains("annotate_screen"))
+    }
+
+    @Test
+    fun liveVisionGovernor_shouldSendAdaptiveSkipsStaticFramesAndHonorsRates() {
+        val gov = LiveVisionGovernor(
+            minIntervalMs = 2500L,
+            activeChangeIntervalMs = 900L,
+            idleChangeIntervalMs = 1800L,
+            minHashDelta = 4
+        )
+        val h0 = "0000000000000000"
+        val hDiff3 = "0000000000000007" // hamming distance 3
+        val hDiff4 = "000000000000000f" // hamming distance 4
+
+        // Disabled or inactive never sends
+        assertFalse(gov.shouldSendAdaptive(false, true, false, h0, false, 1000L))
+        assertFalse(gov.shouldSendAdaptive(true, false, false, h0, false, 1000L))
+
+        // First frame sends immediately
+        assertTrue(gov.shouldSendAdaptive(true, true, false, h0, false, 1000L))
+        gov.markSentFrame(h0, 1000L)
+
+        // Identical or near-identical frame (hammingDistance = 3 < 4) is skipped even after a long gap
+        assertFalse(gov.shouldSendAdaptive(true, true, false, h0, true, 5000L))
+        assertFalse(gov.shouldSendAdaptive(true, true, false, hDiff3, true, 5000L))
+
+        // Changed frame (hammingDistance = 4) respects active (900ms) vs idle (1800ms) cooldown
+        assertFalse(gov.shouldSendAdaptive(true, true, false, hDiff4, true, 1800L))
+        assertTrue(gov.shouldSendAdaptive(true, true, false, hDiff4, true, 1900L))
+        assertFalse(gov.shouldSendAdaptive(true, true, false, hDiff4, false, 2700L))
+        assertTrue(gov.shouldSendAdaptive(true, true, false, hDiff4, false, 2800L))
+
+        // Force user request honors 600ms floor even when frame didn't change
+        assertFalse(gov.shouldSendAdaptive(true, true, true, h0, false, 1500L))
+        assertTrue(gov.shouldSendAdaptive(true, true, true, h0, false, 1600L))
+
+        // Reset clears hash so next frame sends immediately again
+        gov.reset()
+        assertTrue(gov.shouldSendAdaptive(true, true, false, h0, false, 100L))
+    }
+
+    @Test
+    fun liveAnnotationSpec_parseValidatesAndClampsFields() {
+        val valid = LiveAnnotationSpec.parse(
+            kind = "Arrow",
+            x = 120,
+            y = 240,
+            x2 = 1500,
+            y2 = -10,
+            label = "x".repeat(120),
+            durationMs = 500L
+        )
+        assertNotNull(valid)
+        assertEquals("arrow", valid!!.kind)
+        assertEquals(120, valid.x)
+        assertEquals(240, valid.y)
+        assertEquals(1000, valid.x2)
+        assertEquals(0, valid.y2)
+        assertEquals(80, valid.label.length)
+        assertEquals(1200L, valid.durationMs)
+
+        val cappedLong = LiveAnnotationSpec.parse("circle", 500, 500, durationMs = 20000L)
+        assertEquals(6500L, cappedLong!!.durationMs)
+
+        assertNull(LiveAnnotationSpec.parse("polygon", 500, 500))
+        assertNull(LiveAnnotationSpec.parse("box", -1, 500))
+        assertNull(LiveAnnotationSpec.parse("label", 500, 1001))
+    }
+
+    @Test
+    fun liveDirectActionGuard_enforcesAllSafetyChecks() {
+        // Safe button in normal app is allowed
+        assertNull(
+            LiveDirectActionGuard.checkTapAllowed(
+                pkg = "com.android.settings",
+                targetLabel = "Display",
+                approveEveryTap = false,
+                focusedIsPassword = false,
+                x = 500,
+                y = 400
+            )
+        )
+        // Out-of-range coordinates blocked
+        assertNotNull(
+            LiveDirectActionGuard.checkTapAllowed("com.android.settings", "Display", false, false, 1001, 400)
+        )
+        // approveEveryTap blocks direct tap
+        assertNotNull(
+            LiveDirectActionGuard.checkTapAllowed("com.android.settings", "Display", true, false, 500, 400)
+        )
+        // Password field blocks direct tap
+        assertNotNull(
+            LiveDirectActionGuard.checkTapAllowed("com.android.settings", "Display", false, true, 500, 400)
+        )
+        // Sensitive package (e.g. bKash) blocks direct tap
+        assertNotNull(
+            LiveDirectActionGuard.checkTapAllowed("com.bkash.customerapp", "Next", false, false, 500, 400)
+        )
+        // Payment / destructive labels blocked
+        assertNotNull(
+            LiveDirectActionGuard.checkTapAllowed("com.example.shop", "Send Money", false, false, 500, 400)
+        )
+        assertNotNull(
+            LiveDirectActionGuard.checkTapAllowed("com.example.app", "Delete account", false, false, 500, 400)
+        )
     }
 }

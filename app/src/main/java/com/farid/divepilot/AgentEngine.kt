@@ -507,7 +507,9 @@ class AgentEngine(
                             reason = "⚡ PageSweep: ${nextTarget.label.take(22)} (${nextTarget.context.ifBlank { nextTarget.id }.take(18)})",
                             confidence = 0.97
                         )
-                    } else if (activeSweepNow.allowAutoScroll && taskCounter.remaining > 0 && emptySweepScrolls < 2) {
+                    } else if (activeSweepNow.allowAutoScroll && taskCounter.remaining > 0 && emptySweepScrolls < 2 &&
+                        !PageBatchSweeper.hasEndOfResults(screenElems)
+                    ) {
                         AgentAction(
                             action = "scroll_down",
                             reason = "⚡ PageSweep পরবর্তী পাতা স্ক্রল",
@@ -517,7 +519,11 @@ class AgentEngine(
                         activeSweepSeed = null
                         if (!taskCounter.isComplete && !PageBatchSweeper.isCurrentPageOnlyGoal(goal)) {
                             forcePlannerNext = true
-                            history.add("[PageSweep] Visible list finished after scrolling; try scroll_up/scroll_left/scroll_right, switch tabs, or search next query.")
+                            val ended = PageBatchSweeper.hasEndOfResults(screenElems)
+                            history.add(
+                                if (ended) "[PageSweep] Reached 'End of results' for this search query; search a different name or switch tabs."
+                                else "[PageSweep] Visible list finished after scrolling; try scroll_up/scroll_left/scroll_right, switch tabs, or search next query."
+                            )
                         }
                         null
                     }
@@ -1940,7 +1946,7 @@ class AgentEngine(
                         // Already-sent buttons are naturally skipped because apps flip them to Cancel/Requested/Following.
                         sweptRowKeys.clear()
                         if (PageBatchSweeper.countVisibleMatches(afterElems, seedNow, sweptRowKeys) == 0) {
-                            emptySweepScrolls++
+                            emptySweepScrolls = if (PageBatchSweeper.hasEndOfResults(afterElems)) 2 else emptySweepScrolls + 1
                         } else {
                             emptySweepScrolls = 0
                         }
@@ -1987,7 +1993,8 @@ class AgentEngine(
                         val syPx = ClickPrecisionGuard.normToPx(nextAction.y, h)
                         val sTargetText = a11y.nodeTextAt(sxPx, syPx)
                         if (SafetyGate.needsApproval(nextAction, goal, sTargetText) ||
-                            (nextEl.label.isNotBlank() && ClickPrecisionGuard.isWrongTargetCollision(nextEl.label, sTargetText))
+                            (nextEl.label.isNotBlank() &&
+                                PageBatchSweeper.isWrongSweepTargetCollision(nextEl, sTargetText, sweepRunSeed.role))
                         ) {
                             log("🛡️ PageSweep থামানো হলো (বাটন মেলেনি/সংবেদনশীল: '$sTargetText')")
                             activeSweepSeed = null
@@ -2019,7 +2026,7 @@ class AgentEngine(
                             val sPkgNow = PilotAccessibilityService.currentPackage
                             val sPkgDrifted = sPkgNow.isNotBlank() && sPkgNow != sPrevPkg
                             val sCollision = if (sSeqNow != sGlideSeq && !sPkgDrifted && nextEl.label.isNotBlank()) {
-                                ClickPrecisionGuard.isWrongTargetCollision(nextEl.label, a11y.nodeTextAt(sxPx, syPx))
+                                PageBatchSweeper.isWrongSweepTargetCollision(nextEl, a11y.nodeTextAt(sxPx, syPx), sweepRunSeed.role)
                             } else false
                             if (PointerMotion.shouldAbortBeforeClick(sGlideSeq, sSeqNow, stopRequested, packageChanged = sPkgDrifted, targetCollision = sCollision)) {
                                 log("↺ PageSweep গ্লাইডের মধ্যে স্ক্রিন বদলেছে — আবার যাচাই করছি")
@@ -2066,6 +2073,28 @@ class AgentEngine(
                         val sLabel = nextEl.label.ifBlank { sTargetText }
 
                         sweptRowKeys.add(PageBatchSweeper.rowKey(nextEl))
+                        // Also mark any overlapping parent/child matching node on the exact same row so it is never tapped twice.
+                        for (dup in sPrevElems) {
+                            if (dup.id != nextEl.id &&
+                                kotlin.math.abs(dup.cy - nextEl.cy) <= 32 &&
+                                dup.left <= nextEl.right && dup.right >= nextEl.left &&
+                                dup.top <= nextEl.bottom && dup.bottom >= nextEl.top &&
+                                PageBatchSweeper.matchesRole(dup, sweepRunSeed)
+                            ) {
+                                sweptRowKeys.add(PageBatchSweeper.rowKey(dup))
+                            }
+                        }
+                        // Also mark any overlapping parent/child matching node on the exact same row so it is never tapped twice.
+                        for (dup in sPrevElems) {
+                            if (dup.id != nextEl.id &&
+                                kotlin.math.abs(dup.cy - nextEl.cy) <= 32 &&
+                                dup.left <= nextEl.right && dup.right >= nextEl.left &&
+                                dup.top <= nextEl.bottom && dup.bottom >= nextEl.top &&
+                                PageBatchSweeper.matchesRole(dup, sweepRunSeed)
+                            ) {
+                                sweptRowKeys.add(PageBatchSweeper.rowKey(dup))
+                            }
+                        }
                         history.add("${nextAction.action} ${nextAction.reason} [sweep] -> ${if (sRes.ok) "ok" else "failed"}")
                         history.add(sReflect.note)
                         if (taskCounter.recordAttempt(

@@ -159,6 +159,8 @@ class OverlayController(private val context: Context) {
     private var approvalCard: LinearLayout? = null
     private var takeoverCard: LinearLayout? = null
     private var debugOverlayView: DebugElementsView? = null
+    private var annotationOverlayView: AnnotationOverlayView? = null
+    private var annotationClearRunnable: Runnable? = null
     private var cursorBar: LinearLayout? = null
     private var cursorBarParams: WindowManager.LayoutParams? = null
     private var floatingReplyStrip: android.widget.HorizontalScrollView? = null
@@ -277,7 +279,7 @@ class OverlayController(private val context: Context) {
             bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
             bubble = null
         }
-        hideStatus(); hideMarker(); hidePointer(); hideApproval(); hideTakeover(); hideDebugElements(); hideCursorBar()
+        hideStatus(); hideMarker(); hidePointer(); hideApproval(); hideTakeover(); hideDebugElements(); hideAnnotations(); hideCursorBar()
     }
 
     /** Synchronously hide floating chrome so screenshots never capture DivePilot's own UI. */
@@ -285,6 +287,7 @@ class OverlayController(private val context: Context) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             statusPill?.visibility = View.INVISIBLE
             debugOverlayView?.visibility = View.INVISIBLE
+            annotationOverlayView?.visibility = View.INVISIBLE
             bubble?.visibility = View.INVISIBLE
             cursorBar?.visibility = View.INVISIBLE
             floatingReplyStrip?.visibility = View.INVISIBLE
@@ -295,6 +298,7 @@ class OverlayController(private val context: Context) {
         main.post {
             statusPill?.visibility = View.INVISIBLE
             debugOverlayView?.visibility = View.INVISIBLE
+            annotationOverlayView?.visibility = View.INVISIBLE
             bubble?.visibility = View.INVISIBLE
             cursorBar?.visibility = View.INVISIBLE
             floatingReplyStrip?.visibility = View.INVISIBLE
@@ -312,6 +316,7 @@ class OverlayController(private val context: Context) {
             cursorBar?.visibility = View.VISIBLE
             floatingReplyStrip?.visibility = View.VISIBLE
             debugOverlayView?.visibility = View.VISIBLE
+            annotationOverlayView?.visibility = View.VISIBLE
             statusPill?.visibility = View.VISIBLE
             pointer?.visibility = View.VISIBLE
         }
@@ -1071,6 +1076,48 @@ class OverlayController(private val context: Context) {
     fun hideDebugElements() = main.post { hideDebugElementsNow() }
 
     /**
+     * Skydive-style click-through annotation overlay drawing glowing circles, boxes,
+     * arrows, and pill captions above the active app without intercepting user touch.
+     */
+    fun showAnnotation(spec: LiveAnnotationSpec) {
+        main.post {
+            if (!canDraw()) return@post
+            annotationClearRunnable?.let { main.removeCallbacks(it) }
+            val existing = annotationOverlayView
+            if (existing != null) {
+                existing.show(spec)
+                existing.visibility = View.VISIBLE
+            } else {
+                val view = AnnotationOverlayView(context).apply { show(spec) }
+                val p = params(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    focusable = false
+                )
+                p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                try {
+                    wm.addView(view, p)
+                    annotationOverlayView = view
+                } catch (_: Exception) {
+                    return@post
+                }
+            }
+            val r = Runnable { hideAnnotationsNow() }
+            annotationClearRunnable = r
+            main.postDelayed(r, spec.durationMs)
+        }
+    }
+
+    private fun hideAnnotationsNow() {
+        annotationClearRunnable?.let { main.removeCallbacks(it) }
+        annotationClearRunnable = null
+        annotationOverlayView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        annotationOverlayView = null
+    }
+
+    fun hideAnnotations() = main.post { hideAnnotationsNow() }
+
+    /**
      * Compact, draggable Floating Mini Cursor Bar (works with zero IME switching!).
      * Provides arrow cursor keys, backspace, enter/search, voice trigger, and close.
      */
@@ -1406,6 +1453,128 @@ class OverlayController(private val context: Context) {
                 val by = t.coerceIn(0f, (vh - 30f).coerceAtLeast(0f))
                 canvas.drawRoundRect(bx, by, bx + tw + 12f, by + 30f, 6f, 6f, tagBg)
                 canvas.drawText(el.id, bx + 6f, by + 22f, tagText)
+            }
+        }
+    }
+
+    private class AnnotationOverlayView(context: Context) : View(context) {
+        private var current: LiveAnnotationSpec? = null
+        private val winLoc = IntArray(2)
+        private val d = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        private val ringGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#5522D3EE"); style = Paint.Style.STROKE; strokeWidth = 10f * d
+        }
+        private val ringStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FF22D3EE"); style = Paint.Style.STROKE; strokeWidth = 3.2f * d
+            strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+        }
+        private val boxFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#2422D3EE"); style = Paint.Style.FILL
+        }
+        private val arrowHead = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FF22D3EE"); style = Paint.Style.FILL
+        }
+        private val pillBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#E6070D18"); style = Paint.Style.FILL
+        }
+        private val pillBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#AA22D3EE"); style = Paint.Style.STROKE; strokeWidth = 1.4f * d
+        }
+        private val pillText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textSize = 13.5f * d; isFakeBoldText = true
+        }
+        private val arrowPath = Path()
+
+        fun show(spec: LiveAnnotationSpec) {
+            current = spec
+            invalidate()
+        }
+
+        private fun realScreenBounds(): Pair<Float, Float> {
+            val wm = context.getSystemService(WindowManager::class.java)
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val b = wm.maximumWindowMetrics.bounds
+                    return b.width().coerceAtLeast(1).toFloat() to b.height().coerceAtLeast(1).toFloat()
+                } else {
+                    val metrics = android.util.DisplayMetrics()
+                    @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+                    return metrics.widthPixels.coerceAtLeast(1).toFloat() to metrics.heightPixels.coerceAtLeast(1).toFloat()
+                }
+            }
+            return width.coerceAtLeast(1).toFloat() to height.coerceAtLeast(1).toFloat()
+        }
+
+        private fun drawCaption(canvas: Canvas, text: String, anchorX: Float, anchorY: Float) {
+            if (text.isBlank()) return
+            val padH = 10f * d
+            val padV = 6f * d
+            val maxW = (width - 24f * d).coerceAtLeast(80f * d)
+            val measured = pillText.measureText(text).coerceAtMost(maxW - padH * 2f)
+            val w = measured + padH * 2f
+            val h = pillText.textSize + padV * 2f
+            val left = (anchorX - w / 2f).coerceIn(10f * d, (width - w - 10f * d).coerceAtLeast(10f * d))
+            val top = if (anchorY - h - 12f * d >= 24f * d) anchorY - h - 12f * d
+            else (anchorY + 12f * d).coerceAtMost((height - h - 16f * d).coerceAtLeast(24f * d))
+            canvas.drawRoundRect(left, top, left + w, top + h, h / 2f, h / 2f, pillBg)
+            canvas.drawRoundRect(left, top, left + w, top + h, h / 2f, h / 2f, pillBorder)
+            canvas.drawText(text, left + padH, top + padV + pillText.textSize * 0.85f, pillText)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val spec = current ?: return
+            if (width <= 0 || height <= 0) return
+            val (sw, sh) = realScreenBounds()
+            getLocationOnScreen(winLoc)
+            val ox = winLoc[0].toFloat()
+            val oy = winLoc[1].toFloat()
+            val x1 = spec.x * sw / 1000f - ox
+            val y1 = spec.y * sh / 1000f - oy
+            val x2 = spec.x2 * sw / 1000f - ox
+            val y2 = spec.y2 * sh / 1000f - oy
+
+            when (spec.kind) {
+                "circle" -> {
+                    val radius = 34f * d
+                    canvas.drawCircle(x1, y1, radius, ringGlow)
+                    canvas.drawCircle(x1, y1, radius, ringStroke)
+                    drawCaption(canvas, spec.label, x1, y1 - radius)
+                }
+                "box" -> {
+                    val l = minOf(x1, x2)
+                    val r = maxOf(x1, x2).let { if (it - l < 44f * d) l + 88f * d else it }
+                    val t = minOf(y1, y2)
+                    val b = maxOf(y1, y2).let { if (it - t < 36f * d) t + 56f * d else it }
+                    canvas.drawRoundRect(l, t, r, b, 12f * d, 12f * d, boxFill)
+                    canvas.drawRoundRect(l, t, r, b, 12f * d, 12f * d, ringGlow)
+                    canvas.drawRoundRect(l, t, r, b, 12f * d, 12f * d, ringStroke)
+                    drawCaption(canvas, spec.label, (l + r) / 2f, t)
+                }
+                "arrow" -> {
+                    canvas.drawLine(x1, y1, x2, y2, ringGlow)
+                    canvas.drawLine(x1, y1, x2, y2, ringStroke)
+                    val angle = kotlin.math.atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
+                    val headLen = 16f * d
+                    val spread = Math.toRadians(28.0)
+                    arrowPath.reset()
+                    arrowPath.moveTo(x2, y2)
+                    arrowPath.lineTo(
+                        x2 - (headLen * kotlin.math.cos(angle - spread)).toFloat(),
+                        y2 - (headLen * kotlin.math.sin(angle - spread)).toFloat()
+                    )
+                    arrowPath.lineTo(
+                        x2 - (headLen * kotlin.math.cos(angle + spread)).toFloat(),
+                        y2 - (headLen * kotlin.math.sin(angle + spread)).toFloat()
+                    )
+                    arrowPath.close()
+                    canvas.drawPath(arrowPath, arrowHead)
+                    drawCaption(canvas, spec.label, x1, y1)
+                }
+                "label" -> {
+                    canvas.drawCircle(x1, y1, 7f * d, arrowHead)
+                    drawCaption(canvas, spec.label, x1, y1)
+                }
             }
         }
     }

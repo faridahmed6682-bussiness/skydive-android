@@ -46,6 +46,8 @@ class MainActivity : ComponentActivity() {
     @Volatile private var isActivityResumed = false
     @Volatile private var serverConnectRunning = false
     private val liveVisionGovernor = LiveVisionGovernor(minIntervalMs = 2500L)
+    private val liveVisionLoopRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var liveVisionThread: Thread? = null
 
     private val uiState = mutableStateOf(DivePilotUiState())
 
@@ -133,6 +135,7 @@ class MainActivity : ComponentActivity() {
         liveClient.log = { appendLog(it) }
         liveClient.onState = { active, label ->
             if (!active) {
+                stopLiveVisionLoop()
                 LiveVoiceService.stop(appCtx)
                 maybeStopAgentServiceBackground(appCtx)
             }
@@ -193,6 +196,92 @@ class MainActivity : ComponentActivity() {
             } else {
                 "স্ক্রিন ক্যাপচার চালু নেই বা সুরক্ষিত স্ক্রিন (password/FLAG_SECURE)।"
             }
+        }
+        liveClient.onTapScreen = { x, y, lbl ->
+            val a11y = PilotAccessibilityService.instance
+            if (a11y == null) {
+                "Accessibility চালু নেই।"
+            } else {
+                val (w, h) = a11y.realScreenSize()
+                val px = ClickPrecisionGuard.normToPx(x, w)
+                val py = ClickPrecisionGuard.normToPx(y, h)
+                val actualLbl = lbl.ifBlank { a11y.nodeTextAt(px, py) }
+                val block = LiveDirectActionGuard.checkTapAllowed(
+                    pkg = PilotAccessibilityService.currentPackage,
+                    targetLabel = actualLbl,
+                    approveEveryTap = settings.approveEveryTap,
+                    focusedIsPassword = a11y.focusedIsPassword(),
+                    x = x,
+                    y = y
+                )
+                if (block != null) {
+                    appendLog("🛡️ Live 1-hop tap ব্লক: $block")
+                    block
+                } else {
+                    if (!settings.stealthExecution && overlay.canDraw()) {
+                        overlay.animatePointer(px, py, actualLbl.take(24), fastPath = true)
+                        overlay.pointerClick(px, py)
+                    }
+                    val ok = a11y.clickAt(px, py) || run {
+                        val latch = CountDownLatch(1)
+                        var tapped = false
+                        a11y.tap(px.toFloat(), py.toFloat(), longPress = false) { res ->
+                            tapped = res; latch.countDown()
+                        }
+                        latch.await(900, TimeUnit.MILLISECONDS)
+                        tapped
+                    }
+                    if (ok) {
+                        TokenTracker.recordZeroLlmHit(800L)
+                        "ট্যাপ সম্পন্ন (${actualLbl.ifBlank { "$x,$y" }.take(24)})।"
+                    } else {
+                        "ট্যাপ কাজ করেনি — run_phone_task দিয়ে চেষ্টা করতে পারেন।"
+                    }
+                }
+            }
+        }
+        liveClient.onSwipeScreen = { dir ->
+            val a11y = PilotAccessibilityService.instance
+            if (a11y == null) {
+                "Accessibility চালু নেই।"
+            } else {
+                val (w, h) = a11y.realScreenSize()
+                val (x1, y1, x2, y2) = when (dir) {
+                    "up" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f)
+                    "left" -> listOf(w * 0.80f, h * 0.5f, w * 0.20f, h * 0.5f)
+                    "right" -> listOf(w * 0.20f, h * 0.5f, w * 0.80f, h * 0.5f)
+                    else -> listOf(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.28f)
+                }
+                val latch = CountDownLatch(1)
+                var swiped = false
+                a11y.swipe(x1, y1, x2, y2) { res -> swiped = res; latch.countDown() }
+                latch.await(900, TimeUnit.MILLISECONDS)
+                if (swiped) "স্ক্রল ($dir) সম্পন্ন।" else "স্ক্রল ব্যর্থ।"
+            }
+        }
+        liveClient.onPressNav = { btn ->
+            val a11y = PilotAccessibilityService.instance
+            if (a11y == null) {
+                "Accessibility চালু নেই।"
+            } else {
+                val ok = when (btn) {
+                    "home" -> a11y.home()
+                    "recents", "recent" -> a11y.recents()
+                    else -> a11y.back()
+                }
+                if (ok) "$btn চাপা হয়েছে।" else "$btn কাজ করেনি।"
+            }
+        }
+        liveClient.onAnnotateScreen = { spec ->
+            if (!overlay.canDraw()) {
+                "Overlay অনুমতি চালু নেই।"
+            } else {
+                overlay.showAnnotation(spec)
+                "স্ক্রিনে দেখানো হয়েছে।"
+            }
+        }
+        liveClient.onSetupReady = {
+            if (settings.liveVisionEnabled) startLiveVisionLoop()
         }
         liveClient.onTraining = { start -> setTraining(start) }
         liveActive = liveClient.isActive()
@@ -274,6 +363,12 @@ class MainActivity : ComponentActivity() {
         live?.onGoal = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলে চেষ্টা করুন" }
         live?.onStopTask = { retainedEngine?.stop() }
         live?.onTraining = { "অ্যাপটি বন্ধ আছে — আগে অ্যাপটি খুলুন" }
+        live?.onTapScreen = { _, _, _ -> "অ্যাপটি বন্ধ আছে" }
+        live?.onSwipeScreen = { "অ্যাপটি বন্ধ আছে" }
+        live?.onPressNav = { "অ্যাপটি বন্ধ আছে" }
+        live?.onAnnotateScreen = { "অ্যাপটি বন্ধ আছে" }
+        live?.onSetupReady = null
+        stopLiveVisionLoop()
 
         val sessionActive = engine.isRunning() || liveActive || live?.isActive() == true || trainingActive
         if (isFinishing && !sessionActive) {
@@ -396,7 +491,12 @@ class MainActivity : ComponentActivity() {
         onLiveVisionChange = { checked ->
             settings.liveVisionEnabled = checked
             updateState { it.copy(liveVisionEnabled = checked) }
-            if (!checked) liveVisionGovernor.reset()
+            if (!checked) {
+                stopLiveVisionLoop()
+                liveVisionGovernor.reset()
+            } else if (live?.isActive() == true) {
+                startLiveVisionLoop()
+            }
             toast(if (checked) "প্রয়োজনমতো Live Vision চালু" else "Live Vision বন্ধ")
         },
         onResetTokenStats = {
@@ -800,7 +900,53 @@ class MainActivity : ComponentActivity() {
         if (!liveActive && !engine.isRunning() && !trainingActive) AgentService.stop(this)
     }
 
-    /** Sends one throttled, privacy-checked JPEG frame to active Gemini Live Vision. */
+    /** Starts adaptive 480p frame-diff streaming (~1 FPS when UI changes, 0 FPS while static). */
+    private fun startLiveVisionLoop() {
+        if (!liveVisionLoopRunning.compareAndSet(false, true)) return
+        liveVisionThread = Thread({
+            while (liveVisionLoopRunning.get()) {
+                val liveRef = live
+                if (liveRef == null || !liveRef.isActive() || !settings.liveVisionEnabled) break
+                try {
+                    val pkg = PilotAccessibilityService.currentPackage
+                    val a11y = PilotAccessibilityService.instance
+                    val safe = a11y?.focusedIsPassword() != true &&
+                        (pkg.isBlank() || !SpeculativePrefetchPolicy.isSensitivePackage(pkg))
+                    val capture = CaptureService.instance
+                    if (safe && capture != null) {
+                        val frame = capture.captureLiveFrame(maxWidth = 512, quality = 66)
+                        if (frame != null && liveVisionGovernor.shouldSendAdaptive(
+                                enabled = settings.liveVisionEnabled,
+                                isLiveActive = liveRef.isActive(),
+                                forceUserRequest = false,
+                                frameHash = frame.dHash,
+                                taskRunning = engine.isRunning()
+                            )
+                        ) {
+                            val b64 = android.util.Base64.encodeToString(frame.jpegBytes, android.util.Base64.NO_WRAP)
+                            if (liveRef.sendVisionFrame(b64, "")) {
+                                liveVisionGovernor.markSentFrame(frame.dHash)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+                val waitMs = if (engine.isRunning()) 380L else 650L
+                try { Thread.sleep(waitMs) } catch (_: InterruptedException) { break }
+            }
+            liveVisionLoopRunning.set(false)
+        }, "divepilot-live-vision").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopLiveVisionLoop() {
+        liveVisionLoopRunning.set(false)
+        liveVisionThread?.interrupt()
+        liveVisionThread = null
+    }
+
+    /** Sends one downscaled, privacy-checked JPEG frame to active Gemini Live Vision. */
     private fun sendLiveVisionSnapshot(reason: String, forceUserRequest: Boolean): Boolean {
         val liveRef = live ?: return false
         if (!liveVisionGovernor.shouldSend(settings.liveVisionEnabled, liveRef.isActive(), forceUserRequest)) {
@@ -811,20 +957,17 @@ class MainActivity : ComponentActivity() {
             return false
         }
         val capture = CaptureService.instance ?: return false
-        val bmp = try { capture.captureBitmap() } catch (_: Exception) { null } ?: return false
+        val frame = try { capture.captureLiveFrame(maxWidth = 512, quality = 68) } catch (_: Exception) { null } ?: return false
         return try {
-            if (ModelClient.isNearBlack(bmp)) return false
-            val b64 = ModelClient.compactScreenshotBase64(bmp)
+            val b64 = android.util.Base64.encodeToString(frame.jpegBytes, android.util.Base64.NO_WRAP)
             val sent = liveRef.sendVisionFrame(b64, reason)
             if (sent) {
-                liveVisionGovernor.markSent()
+                liveVisionGovernor.markSentFrame(frame.dHash)
                 appendLog("👁️ Live Vision ফ্রেম পাঠানো হয়েছে: $reason")
             }
             sent
         } catch (_: Exception) {
             false
-        } finally {
-            try { bmp.recycle() } catch (_: Exception) {}
         }
     }
 

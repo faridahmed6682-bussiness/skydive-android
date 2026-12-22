@@ -1460,6 +1460,11 @@ object SkydiveFastPath {
         """(?:\s+(?:button|tab|icon|menu|link|option|please|ক্লিক\s*করো|ট্যাপ\s*করো|চাপ\s*দাও|চাপো|খোলো|যাও|বাটনে|বাটন|ট্যাবে|ট্যাব|আইকনে|আইকন)|-(?:এ|তে|য়ে|য়)|(?:এ|তে|য়ে|য়)\s+(?:ক্লিক|ট্যাপ|চাপ|যাও|খোলো).*)$""",
         RegexOption.IGNORE_CASE
     )
+    private val endOfResultsPhrases = listOf(
+        "end of results", "no more results", "no results found", "that's all for now",
+        "আর কোনো ফলাফল নেই", "ফলাফল শেষ"
+    )
+    private val inlineSplitRe = Regex("""\s*[·•|\n—–]\s*""")
     private val nonWordRe = Regex("""[^\p{L}\p{M}\p{N}\s]+""")
     private val wsRe = Regex("""\s+""")
 
@@ -2559,6 +2564,11 @@ object PageBatchSweeper {
         "suspicious activity", "verify your identity", "security check", "captcha",
         "account suspended", "action blocked", "limit exceeded", "সীমা শেষ", "আবার চেষ্টা করুন", "যাচাই করুন"
     )
+    private val endOfResultsPhrases = listOf(
+        "end of results", "no more results", "no results found", "that's all for now",
+        "আর কোনো ফলাফল নেই", "ফলাফল শেষ"
+    )
+    private val inlineSplitRe = Regex("""\s*[·•|\n—–]\s*""")
     private val nonWordRe = Regex("""[^\p{L}\p{M}\p{N}\s]+""")
     private val wsRe = Regex("""\s+""")
 
@@ -2595,7 +2605,12 @@ object PageBatchSweeper {
         if (tappedAction.action != "tap" || tappedAction.sensitive) return null
         if (hasRowFilterCondition(goal)) return null
 
-        val effectiveLabel = (tappedElement?.label?.takeIf { it.isNotBlank() } ?: tappedLabel).trim()
+        val effectiveLabel = when {
+            tappedElement != null && tappedElement.label.isNotBlank() &&
+                hasInlineOrDirectActionToken(tappedElement.label) -> tappedElement.label.trim()
+            tappedLabel.isNotBlank() -> tappedLabel.trim()
+            else -> tappedElement?.label.orEmpty().trim()
+        }
         val effectiveResId = tappedElement?.resId.orEmpty().trim()
         val pageOnly = isCurrentPageOnlyGoal(goal) && !counter.isTracking
 
@@ -2610,12 +2625,12 @@ object PageBatchSweeper {
             pageOnly -> {
                 val low = effectiveLabel.lowercase()
                 when {
-                    "add friend" in low || "friend request" in low || "অ্যাড ফ্রেন্ড" in low -> SweepRole.ADD_FRIEND
+                    "add friend" in low || "friend request" in low || "অ্যাড ফ্রেন্ড" in low || "এ্যাড ফ্রেন্ড" in low -> SweepRole.ADD_FRIEND
                     "follow" in low && "following" !in low && "unfollow" !in low -> SweepRole.FOLLOW
                     "subscribe" in low && "subscribed" !in low -> SweepRole.SUBSCRIBE
                     "like" in low && "liked" !in low && "unlike" !in low -> SweepRole.LIKE
                     effectiveLabel.length in 2..28 &&
-                        blockedButtonWords.none { it in low } &&
+                        !hasBlockedWord(low) &&
                         !SafetyGate.needsApproval(tappedAction, goal, effectiveLabel) -> SweepRole.GENERIC_BUTTON
                     else -> return null
                 }
@@ -2624,8 +2639,13 @@ object PageBatchSweeper {
         }
 
         // Confirm the tapped button itself passes our strict role matcher before unlocking 0-LLM sweeps.
-        if (tappedElement != null && !matchesRoleInternal(tappedElement, role, effectiveLabel, effectiveResId, checkViewport = false)) {
-            return null
+        if (tappedElement != null) {
+            val checkEl = if (tappedElement.label.isBlank() || !hasInlineOrDirectActionToken(tappedElement.label)) {
+                tappedElement.copy(label = effectiveLabel)
+            } else tappedElement
+            if (!matchesRoleInternal(checkEl, role, effectiveLabel, effectiveResId, checkViewport = false)) {
+                return null
+            }
         }
         return SweepSeed(
             role = role,
@@ -2635,6 +2655,72 @@ object PageBatchSweeper {
             allowAutoScroll = !pageOnly && counter.isTracking
         )
     }
+
+    private fun extractActionLabel(rawLabel: String): String {
+        val segments = rawLabel.trim().split(inlineSplitRe).map { norm(it) }.filter { it.isNotEmpty() }
+        return if (segments.size >= 2) {
+            segments.lastOrNull { seg ->
+                seg in setOf(
+                    "add friend", "add", "friend request", "follow", "follow back",
+                    "like", "react", "subscribe", "অ্যাড ফ্রেন্ড", "এ্যাড ফ্রেন্ড",
+                    "ফ্রেন্ড রিকোয়েস্ট", "ফলো", "লাইক", "সাবস্ক্রাইব"
+                ) || seg.startsWith("add friend") || seg.startsWith("follow ")
+            } ?: segments.last()
+        } else {
+            norm(rawLabel)
+        }
+    }
+
+    private fun hasInlineOrDirectActionToken(rawLabel: String): Boolean {
+        val a = extractActionLabel(rawLabel)
+        return a == "add friend" || "add friend" in a || "friend request" in a ||
+            "অ্যাড ফ্রেন্ড" in a || "এ্যাড ফ্রেন্ড" in a || "ফ্রেন্ড রিকোয়েস্ট" in a ||
+            a == "follow" || a == "follow back" || a.startsWith("follow ") ||
+            a == "like" || a == "react" || a == "subscribe" ||
+            a == "ফলো" || a == "লাইক" || a == "সাবস্ক্রাইব" || a == "add"
+    }
+
+    private fun hasBlockedWord(raw: String): Boolean {
+        val low = norm(raw)
+        if (low.isEmpty()) return false
+        return blockedButtonWords.any { bw ->
+            if (bw.all { it.code < 128 }) Regex("""(?<![a-z])${Regex.escape(bw)}(?![a-z])""").containsMatchIn(low)
+            else bw in low
+        }
+    }
+
+    fun isInlineActionRow(el: ScreenElement, role: SweepRole): Boolean {
+        val raw = el.label.trim()
+        if (!inlineSplitRe.containsMatchIn(raw)) return false
+        return matchesRoleInternal(el, role, raw, el.resId, checkViewport = false)
+    }
+
+    /**
+     * Sweep-specific collision guard: still blocks opposite-state/destructive targets (Cancel, Block, Pay, etc.)
+     * while preventing false aborts when nodeTextAt(cx, cy) lands on a sibling name/bio text inside a wide
+     * inline social row like "Sumaiya Nusrath · Add friend".
+     */
+    fun isWrongSweepTargetCollision(
+        nextEl: ScreenElement,
+        actualNodeText: String,
+        role: SweepRole
+    ): Boolean {
+        val actualClean = actualNodeText.trim()
+        if (actualClean.isEmpty()) return false
+        if (hasBlockedWord(actualClean)) return true
+        if (!ClickPrecisionGuard.isWrongTargetCollision(nextEl.label, actualClean)) return false
+        val width = nextEl.right - nextEl.left
+        if (width >= 360 && isInlineActionRow(nextEl, role)) {
+            return false
+        }
+        return true
+    }
+
+    fun hasEndOfResults(elements: List<ScreenElement>): Boolean =
+        elements.any { el ->
+            val txt = "${el.label} ${el.context}".lowercase()
+            endOfResultsPhrases.any { it in txt }
+        }
 
     fun matchesRole(el: ScreenElement, seed: SweepSeed): Boolean =
         matchesRoleInternal(el, seed.role, seed.targetLabel, seed.targetResId, checkViewport = true)
@@ -2657,22 +2743,9 @@ object PageBatchSweeper {
         // Facebook/social rows often combine name + action in one node ("Tanvir Islam · Add friend").
         // Check the trailing action segment so names/bios containing words like "Message" or "Cancel"
         // never suppress a real Add friend / Follow / Subscribe / Like button.
-        val segments = rawLabel.split(Regex("""\s*[·•|]\s*""")).map { norm(it) }.filter { it.isNotEmpty() }
-        val actionLabel = if (segments.size >= 2) {
-            segments.lastOrNull { seg ->
-                seg in setOf("add friend", "add", "friend request", "follow", "follow back", "like", "react", "subscribe", "অ্যাড ফ্রেন্ড", "এ্যাড ফ্রেন্ড", "ফলো", "লাইক", "সাবস্ক্রাইব") ||
-                    seg.startsWith("add friend") || seg.startsWith("follow ")
-            } ?: segments.last()
-        } else {
-            norm(rawLabel)
-        }
-        val nLabel = actionLabel
+        val nLabel = extractActionLabel(rawLabel)
         if (nLabel.length < 2) return false
-        if (blockedButtonWords.any { bw ->
-                if (bw.all { it.code < 128 }) Regex("""(?<![a-z])${Regex.escape(bw)}(?![a-z])""").containsMatchIn(nLabel)
-                else bw in nLabel
-            }
-        ) {
+        if (hasBlockedWord(nLabel)) {
             return false
         }
         return when (role) {
@@ -2731,11 +2804,18 @@ object PageBatchSweeper {
         elements: List<ScreenElement>,
         seed: SweepSeed,
         clickedRowKeys: Set<String>
-    ): ScreenElement? = elements
-        .asSequence()
-        .filter { matchesRole(it, seed) && rowKey(it) !in clickedRowKeys }
-        .sortedWith(compareBy<ScreenElement> { it.cy }.thenBy { it.cx })
-        .firstOrNull()
+    ): ScreenElement? {
+        val candidates = elements
+            .filter { matchesRole(it, seed) && rowKey(it) !in clickedRowKeys }
+            .sortedWith(compareBy<ScreenElement> { it.cy }.thenBy { it.right - it.left }.thenBy { it.cx })
+        val top = candidates.firstOrNull() ?: return null
+        // Within the topmost row (within 36 norm px vertically), prefer the narrower dedicated
+        // button node over a wide row container so taps never land on bio/profile text.
+        return candidates
+            .filter { kotlin.math.abs(it.cy - top.cy) <= 36 && it.left <= top.right && it.right >= top.left }
+            .minWithOrNull(compareBy<ScreenElement> { it.right - it.left }.thenBy { it.cy }.thenBy { it.cx })
+            ?: top
+    }
 
     fun countVisibleMatches(
         elements: List<ScreenElement>,

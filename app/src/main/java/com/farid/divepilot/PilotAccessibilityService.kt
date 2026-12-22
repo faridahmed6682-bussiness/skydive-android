@@ -738,7 +738,7 @@ class PilotAccessibilityService : AccessibilityService() {
             clean.add(part)
         }
         if (clean.isEmpty()) return ""
-        return clean.joinToString(" · ").take(84)
+        return clean.joinToString(" · ").take(110)
     }
 
     private fun firstDescendantLabel(node: AccessibilityNodeInfo, depth: Int = 0): String {
