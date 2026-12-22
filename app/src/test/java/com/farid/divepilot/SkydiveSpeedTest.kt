@@ -1092,6 +1092,150 @@ class SkydiveSpeedTest {
         assertFalse(AppExperienceMemory.recordScrollTip("com.dutchbangla.bank", "sig_acc", "scroll_down"))
         AppExperienceMemory.clear()
     }
+
+    @Test fun openRouterCreditParserAndRateLimitClassifierHandlePaidEmptyDailyAnd413() {
+        val paidJson = """{"data":{"limit":10.0,"limit_remaining":4.25,"usage":5.75,"usage_daily":0.18,"is_free_tier":false}}"""
+        val paidInfo = OpenRouterCreditParser.parse(paidJson, nowMs = 1000L)
+        assertNotNull(paidInfo)
+        assertTrue(paidInfo!!.hasPaidCredits)
+        assertFalse(paidInfo.isPaidCreditExhausted)
+        assertEquals("$4.25 left", paidInfo.formatCompact())
+        assertEquals(0, FailoverPolicy.openRouterCreditRank(paidInfo))
+
+        val emptyJson = """{"data":{"limit":5.0,"limit_remaining":0.0,"usage":5.0,"is_free_tier":false,"free_model_daily_requests":{"limit":50,"remaining":12}}}"""
+        val emptyInfo = OpenRouterCreditParser.parse(emptyJson, nowMs = 1000L)
+        assertNotNull(emptyInfo)
+        assertFalse(emptyInfo!!.hasPaidCredits)
+        assertTrue(emptyInfo.isPaidCreditExhausted)
+        assertEquals("$0.00 left · Free 12/d", emptyInfo.formatCompact())
+
+        val freeExhausted = OpenRouterKeyInfo(limitUsd = 5.0, limitRemainingUsd = 0.0, isFreeTier = false, freeDailyRemaining = 0)
+        assertEquals(2, FailoverPolicy.openRouterCreditRank(freeExhausted))
+        assertNull(OpenRouterCreditParser.parse("not json"))
+
+        // RateLimitClassifier distinguishes 402, daily 429 vs burst 429, 413 payload, and 401/403
+        assertEquals(RateLimitKind.CREDIT_EMPTY, RateLimitClassifier.classify(402, "Insufficient credits"))
+        assertEquals(RateLimitKind.DAILY_QUOTA, RateLimitClassifier.classify(429, "Rate limit reached: Tokens per day (TPD)"))
+        assertEquals(RateLimitKind.BURST_RATE_LIMIT, RateLimitClassifier.classify(429, "Too many requests per minute (RPM)"))
+        assertEquals(RateLimitKind.PAYLOAD_TOO_LARGE, RateLimitClassifier.classify(413, "Request Entity Too Large"))
+        assertEquals(RateLimitKind.AUTH_KEY, RateLimitClassifier.classify(401, "Invalid API Key"))
+        assertTrue(FailoverPolicy.smartCooldownMs(RateLimitKind.DAILY_QUOTA, null) > FailoverPolicy.smartCooldownMs(RateLimitKind.BURST_RATE_LIMIT, null))
+        assertEquals(15_000L, FailoverPolicy.smartCooldownMs(RateLimitKind.PAYLOAD_TOO_LARGE, null))
+    }
+
+    @Test fun preRequestBudgetAndQuotaAwareHedgingProtectTokensAndPaidCredits() {
+        val gemBase = "https://generativelanguage.googleapis.com/v1beta/openai"
+        assertTrue(
+            PreRequestBudgetGuard.shouldDefer(
+                model = "gemma-4-31b-it",
+                baseUrl = gemBase,
+                quota = null,
+                estInputTokens = 8_200,
+                hasImage = true
+            )
+        )
+        assertFalse(
+            PreRequestBudgetGuard.shouldDefer(
+                model = "gemini-3.5-flash-lite",
+                baseUrl = gemBase,
+                quota = QuotaInfo(remainingRequests = 20, remainingTokens = 50_000, updatedAtMs = 1_000L),
+                estInputTokens = 2_000,
+                hasImage = false,
+                nowMs = 5_000L
+            )
+        )
+        assertTrue(
+            PreRequestBudgetGuard.shouldDefer(
+                model = "qwen/qwen3.8-27b",
+                baseUrl = "https://api.groq.com/openai/v1",
+                quota = QuotaInfo(remainingRequests = 20, remainingTokens = 900, updatedAtMs = 1_000L),
+                estInputTokens = 1_200,
+                hasImage = false,
+                nowMs = 5_000L
+            )
+        )
+
+        // Never 2x-hedge fast paid OpenRouter lanes or near-empty quota buckets
+        assertFalse(FailoverPolicy.shouldHedge(primaryQuota = null, isPaidOrFunded = true, primaryLatencyMs = 650.0, isRetryOrStuck = false))
+        assertTrue(FailoverPolicy.shouldHedge(primaryQuota = null, isPaidOrFunded = true, primaryLatencyMs = 1600.0, isRetryOrStuck = false))
+        assertFalse(
+            FailoverPolicy.shouldHedge(
+                primaryQuota = QuotaInfo(remainingRequests = 2, remainingTokens = 20_000, updatedAtMs = 1_000L),
+                isPaidOrFunded = false,
+                primaryLatencyMs = 500.0,
+                nowMs = 5_000L
+            )
+        )
+        assertEquals(1250L, FailoverPolicy.effectiveHedgeDelayMs(450.0, isPaidOrFunded = true))
+    }
+
+    @Test fun subSecondAccuracyImprovementsReasoningGroundingContainerSnapAndFastGroqText() {
+        val gemBase = "https://generativelanguage.googleapis.com/v1beta/openai"
+        val groqBase = "https://api.groq.com/openai/v1"
+        val orBase = "https://openrouter.ai/api/v1"
+
+        // Thinking disabled on newer Flash/Helium/Qwen3, preserved on Pro/Llama-4
+        assertEquals("none", SkydiveLatencyPolicy.fastReasoningEffort(gemBase, "gemini-helium"))
+        assertEquals("none", SkydiveLatencyPolicy.fastReasoningEffort(gemBase, "gemini-3.8-flash"))
+        assertEquals("none", SkydiveLatencyPolicy.fastReasoningEffort(groqBase, "qwen/qwen3.8-27b"))
+        assertEquals("none", SkydiveLatencyPolicy.fastReasoningEffort(orBase, "google/gemini-2.5-flash"))
+        assertNull(SkydiveLatencyPolicy.fastReasoningEffort(gemBase, "gemini-2.5-pro"))
+        assertNull(SkydiveLatencyPolicy.fastReasoningEffort(groqBase, "meta-llama/llama-4-maverick-17b-128e-instruct"))
+
+        // Skip redundant 2nd cloud grounding when Vision Worker already gave confident coordinates
+        assertFalse(
+            GroundingClient.shouldGroundFast(
+                AgentAction("tap", 500, 420, confidence = 0.85),
+                lastNoChange = false,
+                workerWasVision = true,
+                dedicatedGroundingConfigured = false
+            )
+        )
+        assertTrue(
+            GroundingClient.shouldGroundFast(
+                AgentAction("tap", 500, 420, confidence = 0.85),
+                lastNoChange = true,
+                workerWasVision = true,
+                dedicatedGroundingConfigured = false
+            )
+        )
+        assertTrue(
+            GroundingClient.shouldGroundFast(
+                AgentAction("tap", 500, 420),
+                lastNoChange = false,
+                workerWasVision = false,
+                dedicatedGroundingConfigured = false
+            )
+        )
+
+        // Container-child refinement: oversized row wrapper -> inner compatible button
+        val container = ScreenElement("e1", "button", "Subscribe", 500, 300, 20, 200, 980, 420, "row_card")
+        val innerSubscribe = ScreenElement("e2", "button", "Subscribe", 860, 310, 740, 275, 960, 345, "btn_sub")
+        val snap = ClickPrecisionGuard.snapToExactLiveElement(
+            AgentAction("tap", 500, 300, targetId = "e1"),
+            expectedElement = container,
+            liveElems = listOf(container, innerSubscribe)
+        )
+        assertTrue(snap.snapped)
+        assertEquals("e2", snap.action.targetId)
+        assertEquals(860, snap.action.x)
+        assertEquals(310, snap.action.y)
+
+        // Compact text worker mode prioritizes Groq Qwen3 / Scout alongside Gemini 3.5 Flash-Lite
+        val groqQwen = ModelLane("Groq Qwen3", groqBase, "qwen/qwen3.8-27b", "g1", vision = true, priority = 15)
+        val gemLite = ModelLane("Gemini 3.5 Lite", gemBase, "gemini-3.5-flash-lite", "k1", vision = true, priority = 5)
+        val orPaidFlash = ModelLane("OR Paid Flash", orBase, "google/gemini-2.5-flash-lite", "o1", vision = true, priority = 8)
+        val fastTextLanes = TierLaneSelector.selectWorkerLanes(
+            listOf(orPaidFlash, gemLite, groqQwen),
+            requireVision = false,
+            hasImage = false,
+            estimatedChars = 1_200,
+            preferFastGroqForText = true
+        )
+        assertEquals("qwen/qwen3.8-27b", fastTextLanes.first().model)
+        assertTrue(TierLaneSelector.isPaidOpenRouter(orBase, "google/gemini-2.5-flash-lite"))
+        assertFalse(TierLaneSelector.isPaidOpenRouter(orBase, "google/gemma-4-31b-it:free"))
+    }
 }
 
 

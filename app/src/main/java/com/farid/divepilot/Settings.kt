@@ -182,6 +182,13 @@ object TierLaneSelector {
         }
     }
 
+    fun isPaidOpenRouter(baseUrl: String, model: String): Boolean {
+        val m = model.trim()
+        return baseUrl.contains("openrouter.ai", ignoreCase = true) &&
+            !m.endsWith(":free", ignoreCase = true) &&
+            !m.equals("openrouter/free", ignoreCase = true)
+    }
+
     fun selectPlannerLanes(
         allLanes: List<ModelLane>,
         preferredModel: String = "",
@@ -193,7 +200,13 @@ object TierLaneSelector {
             compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
                 .thenBy { if (it.vision) 0 else 1 }
                 .thenBy { if (it.priority >= 200) 1 else 0 }
-                .thenBy { if (isGeminiDirect(it.baseUrl)) 0 else 1 }
+                .thenBy {
+                    when {
+                        isGeminiDirect(it.baseUrl) -> 0
+                        isPaidOpenRouter(it.baseUrl, it.model) -> 1
+                        else -> 2
+                    }
+                }
                 .thenBy { plannerStrengthRank(it.model) }
                 .thenBy { it.priority }
         )
@@ -240,25 +253,58 @@ object TierLaneSelector {
         }
     }
 
+    /** Ultra-fast ranking when Groq LPU & funded OpenRouter Flash/Lite are preferred on tiny text-only trees. */
+    fun fastTextSpeedRank(lane: ModelLane): Int {
+        val m = lane.model.lowercase()
+        return when {
+            isFastGroqLane(lane.baseUrl) && ("qwen3" in m || "scout" in m) -> 0
+            "gemini-3.5-flash-lite" in m -> 1
+            isFastGroqLane(lane.baseUrl) -> 2
+            isPaidOpenRouter(lane.baseUrl, lane.model) && ("flash-lite" in m || "flash" in m || "scout" in m) -> 3
+            else -> 4 + fastAccurateWorkerRank(lane.model)
+        }
+    }
+
     fun selectWorkerLanes(
         allLanes: List<ModelLane>,
         preferredModel: String = "",
         requireVision: Boolean = false,
         strictVision: Boolean = true,
         hasImage: Boolean = requireVision,
-        estimatedChars: Int = 0
+        estimatedChars: Int = 0,
+        preferFastGroqForText: Boolean = false
     ): List<ModelLane> {
         val pool = if (requireVision && strictVision) {
             allLanes.filter { it.vision }.ifEmpty { allLanes }
         } else allLanes
         val pref = preferredModel.trim().lowercase()
         val heavyPayload = hasImage || estimatedChars > 10_000
+        val useGroqFastText = preferFastGroqForText && !heavyPayload && !requireVision
         return pool.sortedWith(
             compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
                 .thenBy { if (requireVision && !it.vision) 1 else 0 }
                 .thenBy { if (it.priority >= 200) 1 else 0 }
-                .thenBy { if (isGeminiDirect(it.baseUrl)) 0 else 1 }
-                .thenBy { if (heavyPayload) plannerStrengthRank(it.model) else fastAccurateWorkerRank(it.model) }
+                .thenBy {
+                    if (useGroqFastText) {
+                        when {
+                            isFastGroqLane(it.baseUrl) || isGeminiDirect(it.baseUrl) || isPaidOpenRouter(it.baseUrl, it.model) -> 0
+                            else -> 1
+                        }
+                    } else {
+                        when {
+                            isGeminiDirect(it.baseUrl) -> 0
+                            isPaidOpenRouter(it.baseUrl, it.model) -> 1
+                            else -> 2
+                        }
+                    }
+                }
+                .thenBy {
+                    when {
+                        heavyPayload -> plannerStrengthRank(it.model)
+                        useGroqFastText -> fastTextSpeedRank(it)
+                        else -> fastAccurateWorkerRank(it.model)
+                    }
+                }
                 .thenBy { it.priority }
         )
     }
@@ -309,7 +355,10 @@ object FreeProviders {
             "OpenRouter Free Auto" to "openrouter/free",
             "OpenRouter Gemma 4 31B" to "google/gemma-4-31b-it:free",
             "OpenRouter Gemma 4 26B" to "google/gemma-4-26b-a4b-it:free",
-            "OpenRouter Nemotron VL" to "nvidia/nemotron-3.5-super-vl:free"), 18, vision = true, visionModels = setOf("google/gemma-4-31b-it:free","google/gemma-4-26b-a4b-it:free","nvidia/nemotron-3.5-super-vl:free")),
+            "OpenRouter Nemotron VL" to "nvidia/nemotron-3.5-super-vl:free"), 18, vision = true, visionModels = setOf(
+                "google/gemma-4-31b-it:free","google/gemma-4-26b-a4b-it:free","nvidia/nemotron-3.5-super-vl:free",
+                "google/gemini-2.5-flash","google/gemini-2.5-flash-lite","qwen/qwen2.5-vl-72b-instruct","meta-llama/llama-4-scout"
+            )),
         FreeProvider("freeai", "FreeAI", "https://www.freeai.com/api/v1", listOf(
             "FreeAI Nemotron Lightning" to "nemotron-3.5-lightning-free"), 20),
         FreeProvider("sambanova", "SambaNova", "https://api.sambanova.ai/v1", listOf(
@@ -466,7 +515,25 @@ object Presets {
             "qwen/qwen3.8-omni-flash:free", "xkiro:KEY; সতর্ক lane।"),
         ModelPreset("Open-AutoGLM (AutoGLM-Phone-9B)", "",
             "autoglm-phone-9b", "নিজের Open-AutoGLM / vLLM endpoint URL বসান।"),
-        ModelPreset("Custom (OpenAI-compatible)", "", "", "নিজের base URL + model বসান।")
+        ModelPreset("Custom (OpenAI-compatible)", "", "", "নিজের base URL + model বসান।"),
+        ModelPreset(
+            "OpenRouter • Gemini 2.5 Flash (paid)",
+            "https://openrouter.ai/api/v1",
+            "google/gemini-2.5-flash",
+            "OpenRouter ক্রেডিট থাকলে দ্রুত ও নির্ভুল ভিশন + থিংকিং অফ।"
+        ),
+        ModelPreset(
+            "OpenRouter • Gemini 2.5 Lite (paid)",
+            "https://openrouter.ai/api/v1",
+            "google/gemini-2.5-flash-lite",
+            "সবচেয়ে সাশ্রয়ী ও দ্রুত OpenRouter ক্রেডিট মডেল (~0.5s)।"
+        ),
+        ModelPreset(
+            "OpenRouter • Qwen 2.5 VL 72B (paid)",
+            "https://openrouter.ai/api/v1",
+            "qwen/qwen2.5-vl-72b-instruct",
+            "OpenRouter ক্রেডিট থাকলে GUI কো-অর্ডিনেট গ্রাউন্ডিং-এ সেরা Qwen VL।"
+        )
     )
 }
 
@@ -747,6 +814,20 @@ class Settings(context: Context) {
                     // non-secret placeholder bearer; Pollinations needs none.
                     val anon = if (p.id == "pollinations") "" else "divepilot-free"
                     add(label, p.baseUrl, m, anon, p.priority, m in p.visionModels, keyless = true)
+                }
+            }
+            if (p.id == "openrouter") {
+                val paidModels = listOf(
+                    "OpenRouter Gemini 2.5 Flash" to "google/gemini-2.5-flash",
+                    "OpenRouter Gemini 2.5 Lite" to "google/gemini-2.5-flash-lite",
+                    "OpenRouter Qwen 2.5 VL 72B" to "qwen/qwen2.5-vl-72b-instruct"
+                )
+                for ((i, rawKey) in keys.withIndex()) {
+                    if (ModelClient.isOpenRouterPaidCapable(rawKey)) {
+                        for ((label, m) in paidModels) {
+                            add(if (keys.size > 1) "$label #${i + 1}" else label, p.baseUrl, m, rawKey, priority = 8, vision = true)
+                        }
+                    }
                 }
             }
             for ((label, m) in p.models) {

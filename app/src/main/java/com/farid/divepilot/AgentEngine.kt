@@ -476,6 +476,7 @@ class AgentEngine(
                 var h: Int
                 var b64: String? = null
                 var cleanJpegForGrounding: String? = null
+                var deferredGroundingBitmap: android.graphics.Bitmap? = null
                 var blackFrame = false
                 var combinedElems: List<ScreenElement> = screenElems
                 var usedLane = ""
@@ -799,14 +800,8 @@ class AgentEngine(
                         w = realSize.first; h = realSize.second
                         blackFrame = isNearBlack(bitmap)
                         val effGroundingUrl = settings.effectiveGroundingBaseUrl()
-                        val needCleanShot = !blackFrame && (
-                            (!richTree && settings.omniParserUrl.isNotBlank()) ||
-                                (settings.groundingEnabled && effGroundingUrl.isNotBlank())
-                            )
-                        val rawJpeg = if (needCleanShot) ModelClient.screenshotBase64(bitmap, emptyList()) else null
-                        if (settings.groundingEnabled && effGroundingUrl.isNotBlank() && !blackFrame) {
-                            cleanJpegForGrounding = rawJpeg
-                        }
+                        val wantOmniShot = !blackFrame && !richTree && settings.omniParserUrl.isNotBlank()
+                        val rawJpeg = if (wantOmniShot) ModelClient.screenshotBase64(bitmap, emptyList()) else null
                         if (!blackFrame && !richTree) {
                             var extraElems: List<ScreenElement> = emptyList()
                             if (settings.omniParserUrl.isNotBlank() && rawJpeg != null) {
@@ -871,7 +866,13 @@ class AgentEngine(
                             maxDetail = maxDetailShot,
                             goal = fastCacheGoal
                         )
-                        bitmap.recycle()
+                        // Lazy-grounding optimization: keep bitmap only if needed for fallback grounding,
+                        // avoiding eager double-JPEG compression on every step.
+                        if (!blackFrame && settings.groundingEnabled && effGroundingUrl.isNotBlank()) {
+                            deferredGroundingBitmap = bitmap
+                        } else {
+                            bitmap.recycle()
+                        }
                         shotMs = (System.currentTimeMillis() - tShotStart).coerceAtLeast(0L)
                         if (blackFrame && combinedElems.isEmpty()) {
                             fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
@@ -962,12 +963,14 @@ class AgentEngine(
                             settings.lanes(), settings.plannerModel, settings.strictVisionRouting
                         )
                     } else {
+                        val fastGroqOk = b64 == null && stepEstimatedChars <= 4_500 && !lastNoChange && !loopGuard.isStuck
                         TierLaneSelector.selectWorkerLanes(
                             settings.lanes(), settings.workerModel,
                             requireVision = b64 != null,
                             strictVision = settings.strictVisionRouting,
                             hasImage = b64 != null,
-                            estimatedChars = stepEstimatedChars
+                            estimatedChars = stepEstimatedChars,
+                            preferFastGroqForText = fastGroqOk
                         )
                     }
                     val specBatch = prefetchedPrep?.workerBatch
@@ -1031,13 +1034,21 @@ class AgentEngine(
                                 }
                             )
                         } catch (e: ModelException) {
+                            deferredGroundingBitmap?.let { if (!it.isRecycled) it.recycle() }
+                            deferredGroundingBitmap = null
                             fail("❌ ${e.message}"); return
                         } catch (e: Exception) {
+                            deferredGroundingBitmap?.let { if (!it.isRecycled) it.recycle() }
+                            deferredGroundingBitmap = null
                             fail("❌ Network/model error: ${e.message}"); return
                         }
                     }
                 }
-                if (stopRequested) return
+                if (stopRequested) {
+                    deferredGroundingBitmap?.let { if (!it.isRecycled) it.recycle() }
+                    deferredGroundingBitmap = null
+                    return
+                }
                 val rawAction = rawBatch.first()
                 val queuedFollowUps = if (settings.actionChunkingEnabled && rawBatch.size > 1) {
                     rawBatch.drop(1).map { ActionParser.resolveTarget(it, combinedElems) }
@@ -1049,29 +1060,40 @@ class AgentEngine(
                 val groundingUrl = settings.effectiveGroundingBaseUrl()
                 val groundingModelName = settings.effectiveGroundingModel()
                 if (settings.groundingEnabled && groundingUrl.isNotBlank() &&
-                    GroundingClient.shouldGround(action, lastNoChange)
+                    GroundingClient.shouldGroundFast(
+                        action = action,
+                        lastNoChange = lastNoChange,
+                        workerWasVision = b64 != null,
+                        dedicatedGroundingConfigured = settings.groundingBaseUrl.isNotBlank()
+                    )
                 ) {
                     val useZoomCrop = lastNoChange && action.x in 0..1000 && action.y in 0..1000
                     val cap = CaptureService.instance
                     var zoomCropInfo: ZoomCropRect? = null
                     var zoomImgW = 0
                     var zoomImgH = 0
-                    val shot = if (useZoomCrop && cap != null && !blackFrame) {
-                        val needHide = !stealth() || settings.showBubble
-                        if (needHide) overlay.prepareForCapture()
-                        val bmp = cap.captureBitmap()
-                        if (needHide) overlay.restoreAfterCapture()
+                    val shot = if (useZoomCrop && !blackFrame) {
+                        val cachedBmp = deferredGroundingBitmap?.takeIf { !it.isRecycled }
+                        val bmp = cachedBmp ?: if (cap != null) {
+                            val needHide = !stealth() || settings.showBubble
+                            if (needHide) overlay.prepareForCapture()
+                            val captured = cap.captureBitmap()
+                            if (needHide) overlay.restoreAfterCapture()
+                            captured
+                        } else null
                         if (bmp != null) {
                             zoomImgW = bmp.width
                             zoomImgH = bmp.height
                             val cropped = ModelClient.croppedZoomBase64(bmp, action.x, action.y)
-                            bmp.recycle()
+                            if (bmp !== deferredGroundingBitmap) bmp.recycle()
                             if (cropped != null) {
                                 zoomCropInfo = cropped.first
                                 cropped.second
                             } else null
                         } else null
-                    } else cleanJpegForGrounding ?: run {
+                    } else cleanJpegForGrounding ?: deferredGroundingBitmap?.takeIf { !it.isRecycled }?.let {
+                        ModelClient.screenshotBase64(it, emptyList(), maxDetail = true)
+                    } ?: run {
                         if (cap != null && !blackFrame) {
                             val needHide = !stealth() || settings.showBubble
                             if (needHide) overlay.prepareForCapture()
@@ -1106,6 +1128,8 @@ class AgentEngine(
                         }
                     }
                 }
+                deferredGroundingBitmap?.let { if (!it.isRecycled) it.recycle() }
+                deferredGroundingBitmap = null
                 if (action.subgoal.isNotBlank()) {
                     notifyStep(step, 0, goal, action.subgoal.take(30))
                 }
@@ -1370,11 +1394,13 @@ class AgentEngine(
                 var liveElemsNow: List<ScreenElement> = emptyList()
                 val snapshotTargetElem = SmartBoundRetryPlanner.resolveElementForAction(action, combinedElems)
                 val isFreshZeroLlm = plannerTier in setOf("Skydive", "ActionCache", "SkillExec", "AutoTier0", "PageSweep", "RankFast")
+                val seqUnchangedBeforeClick = isFreshZeroLlm ||
+                    (a11y.currentUiSeq() == liveSeqNow && combinedElems.isNotEmpty())
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
-                    liveElemsNow = if (isFreshZeroLlm) screenElems else a11y.screenElements()
-                    if (!visuallyGrounded && !isFreshZeroLlm) {
+                    liveElemsNow = if (seqUnchangedBeforeClick) combinedElems else a11y.screenElements()
+                    if (!visuallyGrounded && !seqUnchangedBeforeClick) {
                         val regrounded = LiveRegrounder.reground(action, screenElems, liveElemsNow)
                         if (regrounded.moved) {
                             log("🎯 Live re-ground: ${regrounded.matchedLabel.ifBlank { "element" }} (${action.x},${action.y}) → (${regrounded.action.x},${regrounded.action.y})")
@@ -1391,7 +1417,7 @@ class AgentEngine(
                 // dismiss the keyboard cleanly first and re-ground onto the newly revealed button bounds.
                 var targetElemPre = SmartBoundRetryPlanner.resolveElementForAction(execAction, liveElemsNow.ifEmpty { combinedElems })
                     ?: snapshotTargetElem
-                val (kbOpenPre, kbTopPre) = a11y.keyboardBoundsNorm()
+                val (kbOpenPre, kbTopPre) = if (seqUnchangedBeforeClick) (kbOpenThisStep to kbTopThisStep) else a11y.keyboardBoundsNorm()
                 if (execAction.action in setOf("tap", "long_press") &&
                     InputAndKeyboardPolicy.needsKeyboardDismissForTap(
                         tapX = execAction.x,
@@ -1415,10 +1441,14 @@ class AgentEngine(
                     execAction = postKb.action
                     targetElemPre = SmartBoundRetryPlanner.resolveElementForAction(execAction, afterKbElems) ?: targetElemPre
                 }
-                // Approval gate & Wrong-Target Guard — hit-test the REAL element label under the exact target pixel.
+                // Approval gate & Wrong-Target Guard — reuse pre-matched label when uiSeq never moved, else live IPC hit-test.
                 val targetPxX = if (execAction.x in 0..1000) ClickPrecisionGuard.normToPx(execAction.x, w) else -1
                 val targetPxY = if (execAction.y in 0..1000) ClickPrecisionGuard.normToPx(execAction.y, h) else -1
-                var targetText = if (targetPxX >= 0 && targetPxY >= 0) a11y.nodeTextAt(targetPxX, targetPxY) else ""
+                var targetText = if (seqUnchangedBeforeClick && targetElemPre != null && targetElemPre.label.isNotBlank()) {
+                    targetElemPre.label
+                } else if (targetPxX >= 0 && targetPxY >= 0) {
+                    a11y.nodeTextAt(targetPxX, targetPxY)
+                } else ""
                 val expectedClickLabel = snapshotTargetElem?.label.orEmpty()
                 if (execAction.action in setOf("tap", "long_press") &&
                     expectedClickLabel.isNotBlank() &&
@@ -1544,6 +1574,7 @@ class AgentEngine(
                     val sweepMs = overlay.animatePointer(ex, ey, fastPath = true)
                     if (sweepMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(sweepMs, 0L, fastPath = true))
                 }
+                val seqBeforeExec = a11y.currentUiSeq()
                 val res = execute(execAction, a11y, w, h, targetElemPre, combinedElems)
                 val ok = res.ok
                 val dispatchMs = (System.currentTimeMillis() - tDispatchStart).coerceAtLeast(0L)
@@ -1552,25 +1583,34 @@ class AgentEngine(
                 var usedTapRetry = false
                 val isBrowserNow = TapStrategy.isBrowserPackage(beforePkg)
                 val settleBudgetMs = when {
-                    execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 1250L
-                    ScrollGeometry.isScrollAction(execAction.action) -> 850L
-                    execAction.action == "type" -> 420L
-                    else -> 720L
+                    execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 1100L
+                    ScrollGeometry.isScrollAction(execAction.action) -> 620L
+                    execAction.action == "type" -> 320L
+                    isFastTier || execAction.targetId.isNotBlank() -> 440L
+                    else -> 560L
                 }
                 var tapFinalChanged = false
                 var learnedTouchFallback = false
-                var settleOutcome = SettleOutcome(false, null)
+                var settleOutcome = SettleOutcome(changed = false, reacted = false, frame = null)
                 if (ok && execAction.action in setOf("tap", "long_press")) {
-                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = isFastTier, beforePkg = beforePkg)
+                    settleOutcome = waitForScreenSettle(
+                        a11y,
+                        beforeSnap,
+                        settleBudgetMs,
+                        fastMode = isFastTier,
+                        beforePkg = beforePkg,
+                        initialSeq = seqBeforeExec
+                    )
                     var finalChanged = settleOutcome.changed
-                    if (!finalChanged && beforeSnap.isNotBlank()) {
+                    // Skip risky blind double-tap when native ACTION_CLICK already triggered an Accessibility UI reaction.
+                    if (!finalChanged && beforeSnap.isNotBlank() && !(res.viaNodeClick && settleOutcome.reacted)) {
                         usedTapRetry = true
                         if (!res.viaNodeClick) {
                             val clicked = a11y.clickAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
                             if (clicked) {
-                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 480L, fastMode = true, beforePkg = beforePkg)
+                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 420L, fastMode = true, beforePkg = beforePkg, initialSeq = seqBeforeExec)
                                 finalChanged = settleOutcome.changed
                             }
                         } else if (!needsGate && !SafetyGate.needsApproval(execAction, goal, targetText)) {
@@ -1585,7 +1625,7 @@ class AgentEngine(
                             log(if (tapped) "🔁 Node click-এ বদলায়নি — touch gesture দিয়ে আবার চেষ্টা"
                                 else "⚠️ Tap-এ screen বদলায়নি")
                             if (tapped) {
-                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 480L, fastMode = true, beforePkg = beforePkg)
+                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 420L, fastMode = true, beforePkg = beforePkg, initialSeq = seqBeforeExec)
                                 finalChanged = settleOutcome.changed
                                 if (finalChanged) learnedTouchFallback = true
                             }
@@ -1597,7 +1637,7 @@ class AgentEngine(
                             val ancestorClicked = a11y.clickAncestorAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             if (ancestorClicked) {
                                 log("🔁 ক্লিকেবল প্যারেন্ট কন্টেইনার দিয়ে আবার চেষ্টা")
-                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 420L, fastMode = true, beforePkg = beforePkg)
+                                settleOutcome = waitForScreenSettle(a11y, beforeSnap, 380L, fastMode = true, beforePkg = beforePkg, initialSeq = seqBeforeExec)
                                 finalChanged = settleOutcome.changed
                             }
                         }
@@ -1606,11 +1646,15 @@ class AgentEngine(
                                 ?: a11y.screenElements().ifEmpty { combinedElems }
                             val ownerEl = SmartBoundRetryPlanner.resolveElementForAction(execAction, retryElems)
                                 ?: targetElemPre
+                            val retryCap = if (ownerEl != null &&
+                                (ownerEl.right - ownerEl.left) <= 260 &&
+                                (ownerEl.bottom - ownerEl.top) <= 120
+                            ) 1 else 2
                             val candidates = SmartBoundRetryPlanner.generateCandidates(
                                 action = execAction,
                                 targetElement = ownerEl,
                                 allElements = retryElems,
-                                maxCandidates = 2
+                                maxCandidates = retryCap
                             )
                             for (cand in candidates) {
                                 if (stopRequested) break
@@ -1633,7 +1677,7 @@ class AgentEngine(
                                     )
                                 }
                                 if (retried) {
-                                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, 700L, fastMode = true, beforePkg = beforePkg)
+                                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, 540L, fastMode = true, beforePkg = beforePkg, initialSeq = seqBeforeExec)
                                     finalChanged = settleOutcome.changed
                                     if (finalChanged) {
                                         execAction = execAction.copy(x = cand.x, y = cand.y)
@@ -2128,7 +2172,7 @@ class AgentEngine(
                         val sSettle = if (sRes.ok) {
                             waitForScreenSettle(a11y, sSnapBefore, 300L, fastMode = true, beforePkg = sPrevPkg)
                         } else {
-                            SettleOutcome(false, null)
+                            SettleOutcome(changed = false, reacted = false, frame = null)
                         }
                         val sSettleMs = (System.currentTimeMillis() - sSettleStart).coerceAtLeast(0L)
                         // Safe minimum pacing so rapid social taps aren't dropped by the target app.
@@ -2338,7 +2382,7 @@ class AgentEngine(
                         val bSettle = if (bRes.ok) {
                             waitForScreenSettle(a11y, snapBefore, bWaitMs, fastMode = regroundedNext.action != "enter", beforePkg = prevPkgForBatch)
                         } else {
-                            SettleOutcome(false, null)
+                            SettleOutcome(changed = false, reacted = false, frame = null)
                         }
                         val bSettleMs = (System.currentTimeMillis() - bSettleStart).coerceAtLeast(0L)
                         val bChanged = bSettle.changed
@@ -2516,6 +2560,7 @@ class AgentEngine(
      */
     private data class SettleOutcome(
         val changed: Boolean,
+        val reacted: Boolean = changed,
         val frame: PilotAccessibilityService.ScreenFrame?
     )
 
@@ -2524,33 +2569,37 @@ class AgentEngine(
         beforeSnap: String,
         maxWaitMs: Long,
         fastMode: Boolean = false,
-        beforePkg: String = ""
+        beforePkg: String = "",
+        initialSeq: Long = -1L
     ): SettleOutcome {
         val deadline = System.currentTimeMillis() + maxWaitMs
         var sawChange = false
         var lastSnap = beforeSnap
         var lastFrame: PilotAccessibilityService.ScreenFrame? = null
         var stableCount = 0
-        var lastSeq = a11y.currentUiSeq()
-        val confirmSliceMs = if (fastMode) 48L else 65L
+        val baseSeq = if (initialSeq >= 0L) initialSeq else a11y.currentUiSeq()
+        var lastSeq = baseSeq
+        var sawSeqMove = false
+        val confirmSliceMs = if (fastMode) 30L else 44L
         while (!stopRequested) {
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0L) break
             // Wake instantly on Accessibility UI events; use tighter confirm slice after change for snappier steps.
-            val waitSlice = if (sawChange) remaining.coerceAtMost(confirmSliceMs) else remaining.coerceAtMost(120L)
+            val waitSlice = if (sawChange) remaining.coerceAtMost(confirmSliceMs) else remaining.coerceAtMost(95L)
             val gotEvent = a11y.awaitUiEvent(lastSeq, waitSlice)
             val frame = a11y.screenFrame()
+            if (frame.seq != baseSeq) sawSeqMove = true
             lastSeq = frame.seq
             lastFrame = frame
             val pkgSwitched = beforePkg.isNotBlank() && frame.pkg.isNotBlank() && frame.pkg != beforePkg
             if (frame.snapshot != beforeSnap) {
                 sawChange = true
-                if (pkgSwitched && frame.elements.isNotEmpty() && frame.snapshot == lastSnap) {
-                    return SettleOutcome(true, frame)
+                if (pkgSwitched && frame.elements.isNotEmpty()) {
+                    return SettleOutcome(changed = true, reacted = true, frame = frame)
                 }
                 if (frame.snapshot == lastSnap) {
                     stableCount++
-                    if (stableCount >= 1) return SettleOutcome(true, frame)
+                    if (stableCount >= 1) return SettleOutcome(changed = true, reacted = true, frame = frame)
                 } else {
                     stableCount = 0
                     lastSnap = frame.snapshot
@@ -2559,7 +2608,7 @@ class AgentEngine(
                 break
             }
         }
-        return SettleOutcome(sawChange, lastFrame)
+        return SettleOutcome(changed = sawChange, reacted = sawChange || sawSeqMove, frame = lastFrame)
     }
 
     /** Event-driven change detector for macro replay (replaces fixed 45ms polling + screenText scans). */

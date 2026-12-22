@@ -1362,18 +1362,48 @@ object ClickPrecisionGuard {
                         else -> labelOk
                     }
                 }
-                val best = matches.minByOrNull { el ->
+                val bestRaw = matches.minByOrNull { el ->
                     val dx = el.cx - action.x
                     val dy = el.cy - action.y
                     dx * dx + dy * dy
                 }
-                if (best != null) {
+                if (bestRaw != null) {
+                    val bestW = (bestRaw.right - bestRaw.left).coerceAtLeast(1)
+                    val bestH = (bestRaw.bottom - bestRaw.top).coerceAtLeast(1)
+                    val bestArea = bestW.toLong() * bestH.toLong()
+                    // Container-child refinement: if matched node is a giant row/card wrapper, snap to exact inner clickable button.
+                    val refinedChild = if (bestArea > 120_000L || (bestW > 650 && bestH > 130)) {
+                        interactive.filter { c ->
+                            c.id != bestRaw.id &&
+                                c.left >= bestRaw.left - 12 && c.right <= bestRaw.right + 12 &&
+                                c.top >= bestRaw.top - 12 && c.bottom <= bestRaw.bottom + 12 &&
+                                run {
+                                    val cw = (c.right - c.left).coerceAtLeast(1)
+                                    val ch = (c.bottom - c.top).coerceAtLeast(1)
+                                    val cArea = cw.toLong() * ch.toLong()
+                                    cArea in 100L until (bestArea * 45L / 100L)
+                                } &&
+                                (
+                                    (expLabel.length >= 2 && hasMeaningfulText(c.label) && labelsCompatible(expLabel, c.label)) ||
+                                        (action.x in c.left..c.right && action.y in c.top..c.bottom && hasMeaningfulText(c.label))
+                                    )
+                        }.minByOrNull { c ->
+                            val dx = c.cx - action.x
+                            val dy = c.cy - action.y
+                            dx * dx + dy * dy
+                        }
+                    } else null
+                    val best = refinedChild ?: bestRaw
                     val dx = best.cx - action.x
                     val dy = best.cy - action.y
-                    if (dx * dx + dy * dy <= maxShiftSq) {
-                        val moved = dx * dx + dy * dy > 16
+                    if (dx * dx + dy * dy <= maxShiftSq || refinedChild != null) {
+                        val insetX = if (best.right - best.left >= 8) 2 else 0
+                        val insetY = if (best.bottom - best.top >= 8) 2 else 0
+                        val safeX = best.cx.coerceIn(best.left + insetX, (best.right - insetX).coerceAtLeast(best.left))
+                        val safeY = best.cy.coerceIn(best.top + insetY, (best.bottom - insetY).coerceAtLeast(best.top))
+                        val moved = (safeX - action.x) * (safeX - action.x) + (safeY - action.y) * (safeY - action.y) > 16 || best.id != bestRaw.id
                         return SnapResult(
-                            action = action.copy(x = best.cx, y = best.cy, targetId = best.id),
+                            action = action.copy(x = safeX, y = safeY, targetId = best.id),
                             snapped = moved,
                             reason = best.label.ifBlank { best.resId },
                             matchedElement = best
@@ -2081,9 +2111,26 @@ object SkydiveLatencyPolicy {
     fun fastReasoningEffort(baseUrl: String, model: String): String? {
         val urlLow = baseUrl.trim().lowercase()
         val modelLow = model.trim().lowercase()
-        if ("generativelanguage.googleapis.com" !in urlLow) return null
-        if ("2.5-flash" in modelLow || "flash-lite" in modelLow) return "none"
-        return null
+        val isExplicitDeep = "deep-think" in modelLow || "extended-thinking" in modelLow ||
+            Regex("""(^|[-/])pro($|[-:])""").containsMatchIn(modelLow)
+        if (isExplicitDeep) return null
+        return when {
+            "generativelanguage.googleapis.com" in urlLow -> {
+                if ("2.5-flash" in modelLow || "flash-lite" in modelLow ||
+                    "gemini-3" in modelLow || "gemini-4" in modelLow ||
+                    "helium" in modelLow || "robotics-er" in modelLow
+                ) "none" else null
+            }
+            "api.groq.com" in urlLow -> {
+                if ("qwen3" in modelLow) "none" else null
+            }
+            "openrouter.ai" in urlLow -> {
+                if ("gemini-2.5-flash" in modelLow || "flash-lite" in modelLow ||
+                    "gemini-3" in modelLow || "qwen3" in modelLow
+                ) "none" else null
+            }
+            else -> null
+        }
     }
 
     /** Extract distinct HTTPS origins to pre-warm DNS/TCP/TLS before step 1. */

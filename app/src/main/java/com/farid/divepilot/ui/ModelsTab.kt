@@ -898,14 +898,19 @@ fun ModelsTab(
                     cooling -> PilotCoral
                     lane.latencyMs != null && lane.latencyMs < 1100 -> PilotEmerald
                     lane.latencyMs != null -> PilotAmber
+                    lane.quotaNote.isNotBlank() -> PilotCyan
                     else -> PilotMuted
                 }
                 val badgeText = when {
+                    cooling && lane.statusNote.isNotBlank() ->
+                        "${lane.statusNote} · ${lane.cooldownSec}s"
                     cooling -> "Cooldown ${lane.cooldownSec}s"
                     lane.latencyMs != null && lane.quotaNote.isNotBlank() ->
                         "${if (lane.verified) "✓ " else ""}${lane.latencyMs}ms · ${lane.quotaNote}"
                     lane.latencyMs != null ->
                         "${if (lane.verified) "✓ " else ""}${lane.latencyMs}ms"
+                    lane.quotaNote.isNotBlank() ->
+                        "${if (lane.verified) "✓ " else ""}${lane.quotaNote}"
                     else -> "Untested"
                 }
                 Card(

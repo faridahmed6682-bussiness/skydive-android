@@ -69,6 +69,27 @@ object GroundingClient {
         return action.confidence > 0.0 && action.confidence < 0.65
     }
 
+    /**
+     * Sub-second click gate: when the primary Vision Worker already saw the screenshot and returned
+     * a confident tap (or targetId), skip the extra ~700ms 2nd grounding round-trip unless [lastNoChange]
+     * triggered zoom-crop recovery or the user explicitly configured a dedicated grounding endpoint.
+     */
+    fun shouldGroundFast(
+        action: AgentAction,
+        lastNoChange: Boolean,
+        workerWasVision: Boolean,
+        dedicatedGroundingConfigured: Boolean
+    ): Boolean {
+        if (!shouldGround(action, lastNoChange)) return false
+        if (lastNoChange) return true
+        if (workerWasVision && !dedicatedGroundingConfigured &&
+            (action.confidence <= 0.0 || action.confidence >= 0.78)
+        ) {
+            return false
+        }
+        return true
+    }
+
     fun refineCoordinate(
         baseUrl: String,
         apiKey: String,

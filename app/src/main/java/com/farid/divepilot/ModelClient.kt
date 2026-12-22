@@ -29,7 +29,8 @@ data class LaneHealth(
     val latencyMs: Long?,
     val cooldownSec: Long,
     val verified: Boolean = false,
-    val quotaNote: String = ""
+    val quotaNote: String = "",
+    val statusNote: String = ""
 )
 
 data class QuotaInfo(
@@ -39,6 +40,176 @@ data class QuotaInfo(
     val retryAfterMs: Long? = null,
     val updatedAtMs: Long = 0L
 )
+
+data class OpenRouterKeyInfo(
+    val limitUsd: Double? = null,
+    val limitRemainingUsd: Double? = null,
+    val usageUsd: Double = 0.0,
+    val usageDailyUsd: Double = 0.0,
+    val isFreeTier: Boolean = true,
+    val freeDailyLimit: Int? = null,
+    val freeDailyRemaining: Int? = null,
+    val updatedAtMs: Long = 0L
+) {
+    val hasPaidCredits: Boolean
+        get() = !isFreeTier && (limitRemainingUsd == null || limitRemainingUsd > 0.005)
+
+    val isPaidCreditExhausted: Boolean
+        get() = limitRemainingUsd != null && limitRemainingUsd <= 0.0005
+
+    fun formatCompact(): String {
+        limitRemainingUsd?.let { rem ->
+            val fmt = java.lang.String.format(java.util.Locale.US, "$%.2f left", rem.coerceAtLeast(0.0))
+            return if (freeDailyRemaining != null && rem <= 0.0005) {
+                "$fmt · Free ${freeDailyRemaining}/d"
+            } else fmt
+        }
+        if (!isFreeTier) return "Paid"
+        if (freeDailyRemaining != null) {
+            return if (freeDailyLimit != null) "Free ${freeDailyRemaining}/${freeDailyLimit}/d"
+            else "Free ${freeDailyRemaining}/d"
+        }
+        return "Free tier"
+    }
+}
+
+/** Pure JVM-testable parser for OpenRouter GET /api/v1/auth/key responses. */
+object OpenRouterCreditParser {
+    private fun numField(json: String, key: String): Double? {
+        val m = Regex(""""$key"\s*:\s*(-?\d+(?:\.\d+)?)""").find(json) ?: return null
+        return m.groupValues[1].toDoubleOrNull()
+    }
+
+    private fun intField(json: String, key: String): Int? {
+        val m = Regex(""""$key"\s*:\s*(\d+)""").find(json) ?: return null
+        return m.groupValues[1].toIntOrNull()
+    }
+
+    private fun boolField(json: String, key: String): Boolean? {
+        val m = Regex(""""$key"\s*:\s*(true|false)\b""", RegexOption.IGNORE_CASE).find(json) ?: return null
+        return m.groupValues[1].equals("true", ignoreCase = true)
+    }
+
+    fun parse(rawJson: String, nowMs: Long = System.currentTimeMillis()): OpenRouterKeyInfo? {
+        val trimmed = rawJson.trim()
+        if (!trimmed.startsWith("{")) return null
+        if (!trimmed.contains("\"data\"") && !trimmed.contains("\"is_free_tier\"") && !trimmed.contains("\"limit_remaining\"")) {
+            return null
+        }
+        val limit = numField(trimmed, "limit")
+        val limitRem = numField(trimmed, "limit_remaining")
+        val usage = numField(trimmed, "usage") ?: 0.0
+        val usageDaily = numField(trimmed, "usage_daily") ?: 0.0
+        val isFree = boolField(trimmed, "is_free_tier") ?: (limitRem == null)
+        val freeBlockIdx = trimmed.indexOf("\"free_model_daily_requests\"")
+        var freeLimit: Int? = null
+        var freeRem: Int? = null
+        if (freeBlockIdx >= 0) {
+            val end = (freeBlockIdx + 160).coerceAtMost(trimmed.length)
+            val slice = trimmed.substring(freeBlockIdx, end)
+            freeLimit = intField(slice, "limit")
+            freeRem = intField(slice, "remaining")
+        }
+        return OpenRouterKeyInfo(
+            limitUsd = limit,
+            limitRemainingUsd = limitRem,
+            usageUsd = usage,
+            usageDailyUsd = usageDaily,
+            isFreeTier = isFree,
+            freeDailyLimit = freeLimit,
+            freeDailyRemaining = freeRem,
+            updatedAtMs = nowMs
+        )
+    }
+}
+
+enum class RateLimitKind {
+    AUTH_KEY,
+    MODEL_MISSING,
+    CREDIT_EMPTY,
+    DAILY_QUOTA,
+    BURST_RATE_LIMIT,
+    PAYLOAD_TOO_LARGE,
+    SERVER_ERROR,
+    BAD_REQUEST,
+    NETWORK
+}
+
+/** Classifies HTTP error codes and JSON bodies to avoid mis-banning healthy keys on 413/429 bursts. */
+object RateLimitClassifier {
+    private val dailyQuotaRe = Regex(
+        """(?i)(per\s*day|perday|tokens per day|requests per day|\btpd\b|\brpd\b|daily[_ ]limit|free-models-per-day|generativelanguage\.googleapis\.com/generate_content_free_tier_requests)"""
+    )
+    private val creditEmptyRe = Regex(
+        """(?i)(insufficient credits|credit balance|more credits|payment required|afford|top up)"""
+    )
+    private val payloadLargeRe = Regex(
+        """(?i)(payload too large|request too large|context_length_exceeded|maximum context length|tokens? exceed|input too long|request entity too large)"""
+    )
+
+    fun classify(httpCode: Int, bodyText: String = ""): RateLimitKind {
+        val body = bodyText.take(800)
+        return when {
+            httpCode == 401 || httpCode == 403 -> RateLimitKind.AUTH_KEY
+            httpCode == 402 || creditEmptyRe.containsMatchIn(body) -> RateLimitKind.CREDIT_EMPTY
+            httpCode == 404 -> RateLimitKind.MODEL_MISSING
+            httpCode == 413 || payloadLargeRe.containsMatchIn(body) -> RateLimitKind.PAYLOAD_TOO_LARGE
+            httpCode == 429 -> if (dailyQuotaRe.containsMatchIn(body)) RateLimitKind.DAILY_QUOTA else RateLimitKind.BURST_RATE_LIMIT
+            httpCode in 500..599 -> RateLimitKind.SERVER_ERROR
+            httpCode == 400 -> RateLimitKind.BAD_REQUEST
+            httpCode == 0 -> RateLimitKind.NETWORK
+            else -> RateLimitKind.SERVER_ERROR
+        }
+    }
+
+    fun statusBadgeBn(kind: RateLimitKind): String = when (kind) {
+        RateLimitKind.CREDIT_EMPTY -> "402 Credit Empty"
+        RateLimitKind.DAILY_QUOTA -> "Daily Limit"
+        RateLimitKind.BURST_RATE_LIMIT -> "Rate Limit"
+        RateLimitKind.PAYLOAD_TOO_LARGE -> "Payload Too Large"
+        RateLimitKind.AUTH_KEY -> "Key Invalid"
+        RateLimitKind.MODEL_MISSING -> "404 Missing"
+        RateLimitKind.SERVER_ERROR -> "Server Busy"
+        RateLimitKind.BAD_REQUEST -> "400 Error"
+        RateLimitKind.NETWORK -> "Network Error"
+    }
+}
+
+/** Prevents wasting 500ms+ HTTP calls against low-TPM or nearly empty lanes when payload won't fit. */
+object PreRequestBudgetGuard {
+    fun estimateInputTokens(
+        goal: String,
+        history: List<String>,
+        screenText: String,
+        hasImage: Boolean
+    ): Int {
+        val chars = goal.length + history.sumOf { it.length } + screenText.length + 520
+        val textTok = (chars / 3.5).toInt()
+        val imgTok = if (hasImage) 280 else 0
+        return textTok + imgTok
+    }
+
+    fun shouldDefer(
+        model: String,
+        baseUrl: String,
+        quota: QuotaInfo?,
+        estInputTokens: Int,
+        hasImage: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (TierLaneSelector.isLowTpmModel(model, baseUrl)) {
+            if (hasImage && estInputTokens > 7_500) return true
+            if (estInputTokens > 12_000) return true
+        }
+        if (quota != null && (nowMs - quota.updatedAtMs) <= 60_000L) {
+            val remTok = quota.remainingTokens
+            if (remTok != null && remTok > 0 && remTok < (estInputTokens + 120)) {
+                return true
+            }
+        }
+        return false
+    }
+}
 
 data class KeyScanSummary(
     val total: Int,
@@ -111,9 +282,36 @@ object FailoverPolicy {
         return kotlin.math.round(primaryLatencyMs * 1.15).toLong().coerceIn(380L, 680L)
     }
 
+    /**
+     * Quota & tier-aware hedge gate: never burn 2x paid credits or scarce remaining quota on
+     * speculative 2nd requests when the primary lane is already fast or paid/funded.
+     */
+    fun shouldHedge(
+        primaryQuota: QuotaInfo?,
+        isPaidOrFunded: Boolean,
+        primaryLatencyMs: Double?,
+        isRetryOrStuck: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (primaryQuota != null && (nowMs - primaryQuota.updatedAtMs) <= 5 * 60_000L) {
+            if (primaryQuota.remainingRequests != null && primaryQuota.remainingRequests in 1..4) return false
+            if (primaryQuota.remainingTokens != null && primaryQuota.remainingTokens in 1..1500) return false
+        }
+        if (isPaidOrFunded && !isRetryOrStuck) {
+            // Fast verified paid lanes run single-shot; only hedge if untested or slow (> 1.1s).
+            if (primaryLatencyMs == null || primaryLatencyMs <= 1100.0) return false
+        }
+        return true
+    }
+
+    fun effectiveHedgeDelayMs(primaryLatencyMs: Double?, isPaidOrFunded: Boolean): Long =
+        if (isPaidOrFunded) maxOf(1250L, dynamicHedgeDelayMs(primaryLatencyMs))
+        else dynamicHedgeDelayMs(primaryLatencyMs)
+
     /** Cooldown after a lane failure; 0 = do not retry other lanes for this error. */
     fun cooldownMs(httpCode: Int): Long = when (httpCode) {
         429 -> 10 * 60_000L
+        402 -> 6 * 60 * 60_000L
         401, 403, 404 -> 60 * 60_000L
         in 500..599 -> 2 * 60_000L
         0 -> 60_000L // network / unparseable reply
@@ -129,6 +327,18 @@ object FailoverPolicy {
             retryAfterMs.coerceIn(5_000L, 30 * 60_000L)
         } else cooldownMs(httpCode)
 
+    /** Smart cooldown accounting for 402 credit exhaustion, daily vs burst 429s, and 413 payload size. */
+    fun smartCooldownMs(kind: RateLimitKind, retryAfterMs: Long?): Long = when (kind) {
+        RateLimitKind.CREDIT_EMPTY -> 6 * 60 * 60_000L
+        RateLimitKind.AUTH_KEY, RateLimitKind.MODEL_MISSING -> 60 * 60_000L
+        RateLimitKind.DAILY_QUOTA -> retryAfterMs?.coerceIn(15 * 60_000L, 6 * 60 * 60_000L) ?: (45 * 60_000L)
+        RateLimitKind.BURST_RATE_LIMIT -> retryAfterMs?.coerceIn(5_000L, 10 * 60_000L) ?: 25_000L
+        RateLimitKind.PAYLOAD_TOO_LARGE -> 15_000L // never poison key on small steps
+        RateLimitKind.SERVER_ERROR -> retryAfterMs?.coerceIn(5_000L, 5 * 60_000L) ?: 90_000L
+        RateLimitKind.BAD_REQUEST -> 60_000L
+        RateLimitKind.NETWORK -> 45_000L
+    }
+
     /** 0 = verified working by Test/live call, 1 = untested (fallback behind verified keys). */
     fun verifiedRank(isVerified: Boolean): Int = if (isVerified) 0 else 1
 
@@ -140,9 +350,23 @@ object FailoverPolicy {
         return if (lowReq || lowTok) 1 else 0
     }
 
+    /** 0 = OpenRouter paid/funded credit key, 1 = standard/unknown, 2 = OpenRouter exhausted key. */
+    fun openRouterCreditRank(info: OpenRouterKeyInfo?): Int {
+        if (info == null) return 1
+        return when {
+            info.hasPaidCredits -> 0
+            info.isPaidCreditExhausted && (info.freeDailyRemaining == null || info.freeDailyRemaining <= 0) -> 2
+            else -> 1
+        }
+    }
+
     fun isKeyAuthError(httpCode: Int): Boolean = httpCode == 401 || httpCode == 403
     fun isModelMissingError(httpCode: Int): Boolean = httpCode == 404
     fun isRateLimitError(httpCode: Int): Boolean = httpCode == 429
+    fun isCreditExhaustedError(httpCode: Int, bodyText: String = ""): Boolean =
+        RateLimitClassifier.classify(httpCode, bodyText) == RateLimitKind.CREDIT_EMPTY
+    fun isPayloadTooLargeError(httpCode: Int, bodyText: String = ""): Boolean =
+        RateLimitClassifier.classify(httpCode, bodyText) == RateLimitKind.PAYLOAD_TOO_LARGE
 
     fun shouldFailover(httpCode: Int): Boolean = true // 400 is often provider/model-specific
 
@@ -274,13 +498,16 @@ object ModelClient {
     private val verifiedLanes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val verifiedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val keyQuotaMap = java.util.concurrent.ConcurrentHashMap<String, QuotaInfo>()
+    private val openRouterKeyInfoMap = java.util.concurrent.ConcurrentHashMap<String, OpenRouterKeyInfo>()
+    private val paidCreditEmptyKeys = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val laneStatusNotes = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val keyScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val prewarmedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var lastKeyScanMs = 0L
 
-    /** Non-blocking DNS/TCP/TLS warm-up so step 1 skips cold handshake latency (~250-600ms). */
+    /** Non-blocking concurrent DNS/TCP/TLS warm-up so step 1 skips cold handshake latency (~250-600ms). */
     fun prewarmEndpoints(baseUrls: Collection<String>) {
-        val origins = SkydiveLatencyPolicy.prewarmOrigins(baseUrls, maxOrigins = 3)
+        val origins = SkydiveLatencyPolicy.prewarmOrigins(baseUrls, maxOrigins = 4)
         if (origins.isEmpty()) return
         val now = System.currentTimeMillis()
         val due = origins.filter { origin ->
@@ -289,19 +516,38 @@ object ModelClient {
         }
         if (due.isEmpty()) return
         due.forEach { prewarmedAtMs[it] = now }
-        Thread({
-            for (origin in due) {
+        for (origin in due) {
+            Thread({
                 try {
                     val req = Request.Builder().url(origin).head().build()
                     probeHttpClient.newCall(req).execute().use { it.body?.close() }
                 } catch (_: Exception) {
                     // Best-effort warm-up only; never blocks or fails agent tasks.
                 }
+            }, "DivePilot-Prewarm-$origin").apply {
+                isDaemon = true
+                start()
             }
-        }, "DivePilot-Prewarm").apply {
-            isDaemon = true
-            start()
         }
+    }
+
+    /** True when this OpenRouter key has verified paid tier / positive USD balance and hasn't returned 402. */
+    fun isOpenRouterPaidCapable(apiKey: String): Boolean {
+        if (apiKey.isBlank()) return false
+        val fp = keyFingerprint(apiKey)
+        val kid = "openrouter|$fp"
+        val emptyUntil = paidCreditEmptyKeys[kid] ?: 0L
+        if (emptyUntil > System.currentTimeMillis()) return false
+        val info = openRouterKeyInfoMap[kid] ?: return false
+        return info.hasPaidCredits
+    }
+
+    fun openRouterCreditBadge(apiKey: String): String {
+        if (apiKey.isBlank()) return ""
+        val kid = "openrouter|${keyFingerprint(apiKey)}"
+        val emptyUntil = paidCreditEmptyKeys[kid] ?: 0L
+        if (emptyUntil > System.currentTimeMillis()) return "402 Credit Empty"
+        return openRouterKeyInfoMap[kid]?.formatCompact().orEmpty()
     }
 
     fun resetCooldowns() {
@@ -312,6 +558,9 @@ object ModelClient {
         verifiedLanes.clear()
         verifiedKeys.clear()
         keyQuotaMap.clear()
+        openRouterKeyInfoMap.clear()
+        paidCreditEmptyKeys.clear()
+        laneStatusNotes.clear()
         lastKeyScanMs = 0L
     }
 
@@ -345,15 +594,33 @@ object ModelClient {
         return parsed
     }
 
+    private fun isPaidOrFundedLane(lane: ModelLane): Boolean {
+        val provider = FailoverPolicy.providerKeyOf(lane.baseUrl)
+        if (provider == "openrouter" && !lane.model.endsWith(":free", ignoreCase = true) && lane.model != "openrouter/free") {
+            return true
+        }
+        val kid = keyId(lane)
+        return openRouterKeyInfoMap[kid]?.hasPaidCredits == true &&
+            !lane.model.endsWith(":free", ignoreCase = true) &&
+            lane.model != "openrouter/free"
+    }
+
     private fun effectiveCooldownUntil(lane: ModelLane): Long {
         val lid = laneId(lane)
         val kid = keyId(lane)
         val mid = modelId(lane)
-        return maxOf(
+        var maxCool = maxOf(
             cooldownUntil[lid] ?: 0L,
             keyCooldownUntil[kid] ?: 0L,
             modelCooldownUntil[mid] ?: 0L
         )
+        if (FailoverPolicy.providerKeyOf(lane.baseUrl) == "openrouter" &&
+            !lane.model.endsWith(":free", ignoreCase = true) &&
+            lane.model != "openrouter/free"
+        ) {
+            maxCool = maxOf(maxCool, paidCreditEmptyKeys[kid] ?: 0L)
+        }
+        return maxCool
     }
 
     fun laneSnapshot(lanes: List<ModelLane>): List<LaneHealth> {
@@ -364,6 +631,12 @@ object ModelClient {
             val measured = laneLatencyMs[id]?.toLong()
             val coolRem = (effectiveCooldownUntil(lane) - now).coerceAtLeast(0L) / 1000L
             val q = keyQuotaMap[kid]?.takeIf { now - it.updatedAtMs <= 10 * 60_000L }
+            val orInfo = openRouterKeyInfoMap[kid]
+            val qNote = buildList {
+                orInfo?.formatCompact()?.takeIf { it.isNotBlank() }?.let { add(it) }
+                RateLimitParser.formatCompact(q).takeIf { it.isNotBlank() }?.let { add(it) }
+            }.joinToString(" · ")
+            val sNote = if (coolRem > 0L) laneStatusNotes[id].orEmpty() else ""
             LaneHealth(
                 label = lane.label,
                 model = lane.model,
@@ -371,7 +644,8 @@ object ModelClient {
                 latencyMs = measured,
                 cooldownSec = coolRem,
                 verified = (id in verifiedLanes || (lane.apiKey.isNotBlank() && kid in verifiedKeys)) && coolRem == 0L,
-                quotaNote = RateLimitParser.formatCompact(q)
+                quotaNote = qNote,
+                statusNote = sNote
             )
         }.sortedWith(
             compareBy<LaneHealth> { if (it.cooldownSec > 0L) 1 else 0 }
@@ -407,28 +681,48 @@ object ModelClient {
     private fun modelId(lane: ModelLane) =
         "${FailoverPolicy.providerKeyOf(lane.baseUrl)}|${lane.model}"
 
-    private fun recordFailure(lane: ModelLane, httpCode: Int, retryAfterMs: Long? = null) {
+    private fun recordFailure(
+        lane: ModelLane,
+        httpCode: Int,
+        retryAfterMs: Long? = null,
+        bodyText: String = ""
+    ) {
         val now = System.currentTimeMillis()
         val lid = laneId(lane)
         val kid = keyId(lane)
         val mid = modelId(lane)
         verifiedLanes.remove(lid)
-        when {
-            FailoverPolicy.isKeyAuthError(httpCode) -> {
+        val kind = RateLimitClassifier.classify(httpCode, bodyText)
+        val badge = RateLimitClassifier.statusBadgeBn(kind)
+        laneStatusNotes[lid] = badge
+        when (kind) {
+            RateLimitKind.AUTH_KEY -> {
                 verifiedKeys.remove(kid)
-                keyCooldownUntil[kid] = now + FailoverPolicy.cooldownMs(httpCode)
+                keyCooldownUntil[kid] = now + FailoverPolicy.smartCooldownMs(kind, retryAfterMs)
             }
-            FailoverPolicy.isModelMissingError(httpCode) -> {
-                modelCooldownUntil[mid] = now + FailoverPolicy.cooldownMs(httpCode)
+            RateLimitKind.MODEL_MISSING -> {
+                modelCooldownUntil[mid] = now + FailoverPolicy.smartCooldownMs(kind, retryAfterMs)
             }
-            FailoverPolicy.isRateLimitError(httpCode) -> {
-                cooldownUntil[lid] = now + FailoverPolicy.effectiveCooldownMs(httpCode, retryAfterMs)
-                val softMs = retryAfterMs?.coerceIn(5_000L, 10 * 60_000L)
-                    ?: FailoverPolicy.softKeyCooldownMs(httpCode)
-                keySoftCooldownUntil[kid] = now + softMs
+            RateLimitKind.CREDIT_EMPTY -> {
+                val cd = FailoverPolicy.smartCooldownMs(kind, retryAfterMs)
+                paidCreditEmptyKeys[kid] = now + cd
+                cooldownUntil[lid] = now + cd
+            }
+            RateLimitKind.PAYLOAD_TOO_LARGE -> {
+                // Context/TPM size error for this large prompt only; NEVER poison the key for smaller steps.
+                cooldownUntil[lid] = now + FailoverPolicy.smartCooldownMs(kind, retryAfterMs)
+            }
+            RateLimitKind.DAILY_QUOTA -> {
+                cooldownUntil[lid] = now + FailoverPolicy.smartCooldownMs(kind, retryAfterMs)
+                keySoftCooldownUntil[kid] = now + minOf(FailoverPolicy.smartCooldownMs(kind, retryAfterMs), 5 * 60_000L)
+            }
+            RateLimitKind.BURST_RATE_LIMIT -> {
+                val waitMs = FailoverPolicy.smartCooldownMs(kind, retryAfterMs)
+                cooldownUntil[lid] = now + waitMs
+                keySoftCooldownUntil[kid] = now + waitMs.coerceAtMost(45_000L)
             }
             else -> {
-                cooldownUntil[lid] = now + FailoverPolicy.effectiveCooldownMs(httpCode, retryAfterMs)
+                cooldownUntil[lid] = now + FailoverPolicy.smartCooldownMs(kind, retryAfterMs)
             }
         }
     }
@@ -441,6 +735,8 @@ object ModelClient {
         keyCooldownUntil.remove(kid)
         keySoftCooldownUntil.remove(kid)
         modelCooldownUntil.remove(mid)
+        laneStatusNotes.remove(lid)
+        if (isPaidOrFundedLane(lane)) paidCreditEmptyKeys.remove(kid)
         verifiedLanes.add(lid)
         if (lane.apiKey.isNotBlank()) verifiedKeys.add(kid)
     }
@@ -522,11 +818,26 @@ object ModelClient {
                         val trimmed = body.trimStart()
                         val looksJson = trimmed.startsWith("{") || trimmed.startsWith("[")
                         if (!looksJson) return 0
+                        if (FailoverPolicy.providerKeyOf(lane.baseUrl) == "openrouter") {
+                            OpenRouterCreditParser.parse(trimmed)?.let { info ->
+                                openRouterKeyInfoMap[kid] = info
+                                if (info.isPaidCreditExhausted && (info.freeDailyRemaining == null || info.freeDailyRemaining <= 0)) {
+                                    paidCreditEmptyKeys[kid] = System.currentTimeMillis() + 30 * 60_000L
+                                } else if (info.hasPaidCredits) {
+                                    paidCreditEmptyKeys.remove(kid)
+                                }
+                            }
+                        }
                         verifiedKeys.add(kid)
                         keyCooldownUntil.remove(kid)
                         keySoftCooldownUntil.remove(kid)
                         recordLatency(laneId(lane), elapsed)
                         1
+                    }
+                    FailoverPolicy.isCreditExhaustedError(code, body) -> {
+                        paidCreditEmptyKeys[kid] = System.currentTimeMillis() + FailoverPolicy.smartCooldownMs(RateLimitKind.CREDIT_EMPTY, null)
+                        laneStatusNotes[laneId(lane)] = "402 Credit Empty"
+                        -2
                     }
                     FailoverPolicy.isKeyAuthError(code) -> {
                         verifiedKeys.remove(kid)
@@ -599,9 +910,13 @@ object ModelClient {
             }
             map
         } else emptyMap()
+        val estTokens = PreRequestBudgetGuard.estimateInputTokens(goal, history, screenText, jpegBase64 != null)
         val ordered = eligible.sortedWith(
             compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
                 .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
+                .thenBy {
+                    if (PreRequestBudgetGuard.shouldDefer(it.model, it.baseUrl, keyQuotaMap[keyId(it)], estTokens, jpegBase64 != null, now)) 1 else 0
+                }
                 .thenBy { if (respectTierOrder) modelOrderMap["${it.baseUrl}|${it.model}"] ?: Int.MAX_VALUE else it.priority }
                 .thenBy {
                     val kid = keyId(it)
@@ -609,6 +924,7 @@ object ModelClient {
                     FailoverPolicy.verifiedRank(verified)
                 }
                 .thenBy { FailoverPolicy.quotaRank(keyQuotaMap[keyId(it)], now) }
+                .thenBy { FailoverPolicy.openRouterCreditRank(openRouterKeyInfoMap[keyId(it)]) }
                 .thenBy { keyLastUsedSeq[keyId(it)] ?: 0L }
                 .thenBy { if (respectTierOrder) 0.0 else laneScore(laneId(it)) }
         )
@@ -629,18 +945,31 @@ object ModelClient {
             if (e is ModelException) {
                 synchronized(failoverLock) { lastError = e }
                 if (!FailoverPolicy.shouldFailover(e.httpCode)) throw e
-                recordFailure(lane, e.httpCode, e.retryAfterMs)
+                val errBody = e.message.orEmpty()
+                recordFailure(lane, e.httpCode, e.retryAfterMs, errBody)
+                val kind = RateLimitClassifier.classify(e.httpCode, errBody)
                 synchronized(failoverLock) {
-                    when {
-                        FailoverPolicy.isKeyAuthError(e.httpCode) -> {
+                    when (kind) {
+                        RateLimitKind.AUTH_KEY -> {
                             skippedKeysThisStep.add(kid)
                             log("🔑 ${lane.label} key বাতিল/অবৈধ (${e.httpCode}) — পরের key-তে যাচ্ছি")
                         }
-                        FailoverPolicy.isModelMissingError(e.httpCode) -> {
+                        RateLimitKind.CREDIT_EMPTY -> {
+                            log("💳 ${lane.label} OpenRouter ক্রেডিট শেষ (402) — ফ্রি/অন্য key-তে যাচ্ছি")
+                        }
+                        RateLimitKind.MODEL_MISSING -> {
                             skippedModelsThisStep.add(mid)
                             log("🚫 ${lane.model} পাওয়া যায়নি (404) — পরের model/provider-এ যাচ্ছি")
                         }
-                        FailoverPolicy.isRateLimitError(e.httpCode) -> {
+                        RateLimitKind.PAYLOAD_TOO_LARGE -> {
+                            log("📏 ${lane.label} কন্টেক্সট/TPM বড় (${e.httpCode}) — বড়-কন্টেক্সট মডেলে যাচ্ছি")
+                        }
+                        RateLimitKind.DAILY_QUOTA -> {
+                            softSkippedKeysThisStep.add(kid)
+                            providerFailuresThisStep[provider] = (providerFailuresThisStep[provider] ?: 0) + 1
+                            log("📅 ${lane.label} দৈনিক লিমিট শেষ — পরের key/provider-এ যাচ্ছি")
+                        }
+                        RateLimitKind.BURST_RATE_LIMIT -> {
                             softSkippedKeysThisStep.add(kid)
                             providerFailuresThisStep[provider] = (providerFailuresThisStep[provider] ?: 0) + 1
                             log("🔀 ${lane.label} limit (429) — পরের key/provider-এ যাচ্ছি")
@@ -652,7 +981,7 @@ object ModelClient {
                     }
                 }
             } else {
-                recordFailure(lane, 0)
+                recordFailure(lane, 0, bodyText = e.message.orEmpty())
                 synchronized(failoverLock) {
                     lastError = e
                     providerFailuresThisStep[provider] = (providerFailuresThisStep[provider] ?: 0) + 1
@@ -791,7 +1120,8 @@ object ModelClient {
                 "divepilot-hedge-1"
             ).apply { isDaemon = true; start() }
 
-            val hedgeDelayMs = FailoverPolicy.dynamicHedgeDelayMs(laneLatencyMs[laneId(lane1)])
+            val primaryIsPaid = isPaidOrFundedLane(lane1)
+            val hedgeDelayMs = FailoverPolicy.effectiveHedgeDelayMs(laneLatencyMs[laneId(lane1)], primaryIsPaid)
             val hedgeDeadline = System.currentTimeMillis() + hedgeDelayMs
             while (!isStopped()) {
                 val rem = hedgeDeadline - System.currentTimeMillis()
@@ -858,7 +1188,14 @@ object ModelClient {
             (keySoftCooldownUntil[keyId(ordered[1])] ?: 0L) <= now &&
             (keyId(ordered[0]) != keyId(ordered[1]) ||
                 modelId(ordered[0]) != modelId(ordered[1]) ||
-                ordered[0].baseUrl != ordered[1].baseUrl)
+                ordered[0].baseUrl != ordered[1].baseUrl) &&
+            FailoverPolicy.shouldHedge(
+                primaryQuota = keyQuotaMap[keyId(ordered[0])],
+                isPaidOrFunded = isPaidOrFundedLane(ordered[0]),
+                primaryLatencyMs = laneLatencyMs[laneId(ordered[0])],
+                isRetryOrStuck = !minimalFastProtocol,
+                nowMs = now
+            )
 
         val remainingPass1 = if (canHedgeFirstPair) {
             val hedgedResult = tryHedgedPair(ordered[0], ordered[1])
@@ -1062,10 +1399,10 @@ object ModelClient {
         val chunkCompact = if (allowChunking) "\n- Action Chunking: when 2-10 steps are certain on the current screen (e.g. tap input -> type -> enter, OR tapping ALL visible matching list buttons like Add Friend / Follow / Like / Subscribe / checkboxes using their distinct \"id\"s), include ALL matching targets in \"next_steps\":[{...},...]. Prefer tapping directly from the list instead of opening each profile unless profile verification is required. NEVER batch sensitive/delete/pay/OTP/password/scroll-then-tap." else ""
         if (minimalFast) {
             return """
-DivePilot fast executor. Reply ONE compact JSON only (no prose/fence, OMIT observe/thought):
-{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|scroll_left|scroll_right|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","text":"","reason":"","sensitive":false}
+DivePilot fast executor. Reply ONE compact JSON object ONLY (no prose/fence, OMIT observe/thought/reason unless done/ask/takeover):
+{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|scroll_left|scroll_right|back|home|wait|done|ask|takeover|need_screenshot","id":"e1"}
 Rules:
-- Put ONLY "action" + "id" (plus "text" for type; "x","y" ONLY if unmarked; "sensitive":true ONLY for pay/money/delete/password/OTP).
+- Put ONLY "action" and "id" ("text" only for type; "x","y" only if unmarked; "reason" ONLY for done/ask/takeover; "sensitive":true ONLY for pay/money/delete/password/OTP).
 - NEVER repeat FAILED actions. Use {in:context} for duplicate rows. Use scroll_down|scroll_up|scroll_left|scroll_right (add "id"/"y" for horizontal bars).
 - type only into focused fields. done ONLY when entire goal is visibly complete.$chunkCompact
 """.trimIndent()
@@ -1170,15 +1507,22 @@ Rules:
         }
         val wantStream = useStream && pairingId.isBlank()
         val fastReasoning = SkydiveLatencyPolicy.fastReasoningEffort(baseUrl, model)
+        val providerKey = FailoverPolicy.providerKeyOf(baseUrl)
+        val supportsJsonFormat = pairingId.isBlank() &&
+            providerKey in setOf("gemini", "groq", "openrouter") &&
+            "gemma-4" !in model.lowercase()
         val body = JSONObject().apply {
             put("model", model)
             put("temperature", 0)
             if (wantStream) put("stream", true)
+            if (supportsJsonFormat) {
+                put("response_format", JSONObject().put("type", "json_object"))
+            }
             put("max_tokens", when {
-                minimalFast -> if (allowChunking) 320 else 115
-                jpegBase64 == null && tokenSaver -> if (allowChunking) 480 else 220
-                tokenSaver -> if (allowChunking) 600 else 340
-                else -> 760
+                minimalFast -> if (allowChunking) 280 else 90
+                jpegBase64 == null && tokenSaver -> if (allowChunking) 440 else 190
+                tokenSaver -> if (allowChunking) 560 else 300
+                else -> 720
             })
             if (fastReasoning != null) put("reasoning_effort", fastReasoning)
             put("messages", JSONArray().apply {
@@ -1252,9 +1596,24 @@ Rules:
         }
         try {
             var res = executeRequest(body)
-            // Safe fallback if a specific Gemini snapshot rejects reasoning_effort="none".
+            // Safe fallback if a specific Gemini/Groq snapshot rejects reasoning_effort="none".
             if (res.code == 400 && fastReasoning != null && res.bodyText.contains("reasoning", ignoreCase = true)) {
-                body.remove("reasoning_effort")
+                if (fastReasoning == "none" && "gemini-3" in model.lowercase()) {
+                    body.put("reasoning_effort", "minimal")
+                    res = executeRequest(body)
+                }
+                if (res.code == 400 && res.bodyText.contains("reasoning", ignoreCase = true)) {
+                    body.remove("reasoning_effort")
+                    res = executeRequest(body)
+                }
+            }
+            // Safe fallback if a provider/model rejects response_format json_object.
+            if (res.code == 400 && body.has("response_format") &&
+                (res.bodyText.contains("response_format", ignoreCase = true) ||
+                    res.bodyText.contains("json_object", ignoreCase = true) ||
+                    res.bodyText.contains("json mode", ignoreCase = true))
+            ) {
+                body.remove("response_format")
                 res = executeRequest(body)
             }
             // Safe fallback if a custom proxy rejects stream=true with 400.
@@ -1266,15 +1625,20 @@ Rules:
             val headers = res.headers
             onHeaders(headers)
             if (code !in 200..299) {
-                val hint = when (code) {
-                    401, 403 -> "API key ঠিক নেই বা অনুমতি নেই"
-                    404 -> "model পাওয়া যায়নি — model নাম চেক করুন"
-                    429 -> "free limit শেষ/ব্যস্ত — একটু পরে বা অন্য preset"
+                val errKind = RateLimitClassifier.classify(code, res.bodyText)
+                val hint = when (errKind) {
+                    RateLimitKind.AUTH_KEY -> "API key ঠিক নেই বা অনুমতি নেই"
+                    RateLimitKind.CREDIT_EMPTY -> "OpenRouter ক্রেডিট শেষ (402)"
+                    RateLimitKind.MODEL_MISSING -> "model পাওয়া যায়নি — model নাম চেক করুন"
+                    RateLimitKind.PAYLOAD_TOO_LARGE -> "payload বড় (413) — অন্য মডেলে যাচ্ছে"
+                    RateLimitKind.DAILY_QUOTA -> "দৈনিক ফ্রি লিমিট শেষ (RPD/TPD)"
+                    RateLimitKind.BURST_RATE_LIMIT -> "rate limit ব্যস্ত — একটু পরে বা অন্য preset"
                     else -> "provider error"
                 }
+                val detail = res.bodyText.replace(Regex("\\s+"), " ").trim().take(120)
                 val retryMs = RateLimitParser.parseDurationMs(headers["Retry-After"])
                     ?: RateLimitParser.parseDurationMs(headers["x-ratelimit-reset-requests"])
-                throw ModelException("$hint (HTTP $code)", code, retryMs)
+                throw ModelException("$hint (HTTP $code)${if (detail.isNotBlank()) ": $detail" else ""}", code, retryMs)
             }
             val content: String
             val promptTok: Long
@@ -1376,7 +1740,7 @@ Rules:
             }
             val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
                 ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
-            recordFailure(lane, code, retryMs)
+            recordFailure(lane, code, retryMs, text)
             return "❌ HTTP $code (${elapsed}ms) — ${text.take(160)}"
         }
     }
@@ -1433,7 +1797,7 @@ Rules:
                     if (resp.code !in 200..299) {
                         val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
                             ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
-                        recordFailure(lane, resp.code, retryMs)
+                        recordFailure(lane, resp.code, retryMs, rawText)
                         return@use
                     }
                     val root = JSONObject(rawText)
@@ -1491,6 +1855,15 @@ Rules:
         val ordered = pool.sortedWith(
             compareBy<ModelLane> { if (effectiveCooldownUntil(it) > now) 1 else 0 }
                 .thenBy { if ((keySoftCooldownUntil[keyId(it)] ?: 0L) > now) 1 else 0 }
+                .thenBy {
+                    val kid = keyId(it)
+                    val verified = laneId(it) in verifiedLanes || (it.apiKey.isNotBlank() && kid in verifiedKeys)
+                    FailoverPolicy.verifiedRank(verified)
+                }
+                .thenBy { FailoverPolicy.quotaRank(keyQuotaMap[keyId(it)], now) }
+                .thenBy { FailoverPolicy.openRouterCreditRank(openRouterKeyInfoMap[keyId(it)]) }
+                .thenBy { keyLastUsedSeq[keyId(it)] ?: 0L }
+                .thenBy { laneScore(laneId(it)) }
         )
         val userContent: Any = if (jpegBase64 != null) {
             JSONArray().apply {
@@ -1535,7 +1908,7 @@ Rules:
                         if (resp.code !in 200..299) {
                             val retryMs = RateLimitParser.parseDurationMs(resp.header("Retry-After"))
                                 ?: RateLimitParser.parseDurationMs(resp.header("x-ratelimit-reset-requests"))
-                            recordFailure(lane, resp.code, retryMs)
+                            recordFailure(lane, resp.code, retryMs, raw)
                             return@use
                         }
                         val root = JSONObject(raw)
