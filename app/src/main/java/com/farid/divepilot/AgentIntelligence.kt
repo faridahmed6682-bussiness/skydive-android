@@ -2546,7 +2546,7 @@ object PageBatchSweeper {
         """(?i)\b(only|whose|who\s+(?:live|have|work|study|are)|living\s+in|lives\s+in|from\s+[a-z]{3,}|mutual|verified|followers|following|bio|open\s+profile|check\s+profile)\b|যাদের|যার|শুধু|কেবল|ঢাকায়|ঢাকায়|বাসা|থাকে|পড়ে|পড়ে|মিউচুয়াল|মিউচুয়াল|ভেরিফায়েড|ভেরিফাইড|প্রোফাইল\s*দেখে|চেক\s*করে|দেখে\s*দেখে"""
     )
     private val currentPageOnlyRe = Regex(
-        """(?i)\b(this\s+page|current\s+page|this\s+screen|all\s+visible|all\s+on\s+page|every\s+visible)\b|এই\s*পেজ(?:ে|ের)|এই\s*স্ক্রিন(?:ে|ের)|এখনকার\s*সব|সামনে\s*যত|সবগুলোতে|সবগুলোয়|সব\s*বাটনে"""
+        """(?i)\b(this\s+page|current\s+page|this\s+screen|all\s+visible|all\s+on\s+page|every\s+visible|add\s+all|follow\s+all|like\s+all|subscribe\s+all)\b|এই\s*পেজ(?:ে|ের)|এই\s*স্ক্রিন(?:ে|ের)|এখনকার\s*সব|সামনে\s*যত|সবগুলোতে|সবগুলোয়|সবগুলো|সব\s*বাটনে|সবাইকে|সবাইরে|একবারে\s*সব|একসাথে\s*সব"""
     )
     private val blockedButtonWords = listOf(
         "delete", "remove", "block", "report", "pay", "payment", "buy", "purchase", "order",

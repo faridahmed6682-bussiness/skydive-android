@@ -43,6 +43,16 @@ object LiveProtocol {
         return (listOf(clean) + SUPPORTED_MODELS).distinct()
     }
 
+    /**
+     * When multiple Gemini keys exist in the pool, start Live on the reversed/tail key
+     * so continuous voice/vision Live doesn't contend with Worker/Planner on key #0's RPM,
+     * while still keeping every key available for automatic failover.
+     */
+    fun orderPoolForLive(keys: List<String>): List<String> {
+        val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        return if (clean.size <= 1) clean else clean.asReversed()
+    }
+
     fun wsUrl(apiKey: String): String {
         val encoded = java.net.URLEncoder.encode(apiKey.trim(), "UTF-8")
         return "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encoded"

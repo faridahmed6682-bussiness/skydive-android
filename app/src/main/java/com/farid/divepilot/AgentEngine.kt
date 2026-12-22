@@ -109,11 +109,13 @@ class AgentEngine(
         val appPolicyFile = java.io.File(context.filesDir, "divepilot-app-policy.json")
         val userMemoryFile = java.io.File(context.filesDir, "divepilot-user-memory.json")
         val appExpFile = java.io.File(context.filesDir, "divepilot-app-experience.json")
+        val iconCacheFile = java.io.File(context.filesDir, "divepilot-icon-cache.json")
         SkydiveActionCache.loadOnce(actionCacheFile)
         AutoTier0Store.loadOnce(autoTier0File)
         AppPolicyStore.loadOnce(appPolicyFile)
         UserMemoryStore.loadOnce(userMemoryFile)
         AppExperienceMemory.loadOnce(appExpFile)
+        IconLabelCache.loadOnce(iconCacheFile)
         val prewarmLanes = settings.lanes()
         if (prewarmLanes.isNotEmpty()) {
             ModelClient.prewarmEndpoints(prewarmLanes.map { it.baseUrl })
@@ -354,6 +356,7 @@ class AgentEngine(
             var handedOffScreen: HandedOffScreen? = null
             var activeSweepSeed: PageBatchSweeper.SweepSeed? = null
             val sweptRowKeys = LinkedHashSet<String>()
+            val spriteTriedSigs = HashSet<String>()
             var emptySweepScrolls = 0
             var step = resumeStep
             while (!stopRequested) {
@@ -595,6 +598,65 @@ class AgentEngine(
                     if (useTextOnly) {
                         val size = a11y.realScreenSize()
                         w = size.first; h = size.second
+                        // 1) Zero-ms local IconLabelCache lookup by (pkg, resId) for text-less icon buttons.
+                        val cacheByRes = LinkedHashMap<String, String>()
+                        for (el in IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10)) {
+                            IconLabelCache.lookupByResIdOnly(beforePkg, el.resId)?.let { lbl ->
+                                cacheByRes[el.id] = lbl
+                            }
+                        }
+                        if (cacheByRes.isNotEmpty()) {
+                            combinedElems = IconSpriteBuilder.applyHints(combinedElems, cacheByRes)
+                        }
+                        // 2) If unlabeled icons remain and matter for this goal, crop ONLY those icons into a tiny Sprite Strip.
+                        val remainingIcons = IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10)
+                        val spriteKey = "$beforePkg|$screenSig"
+                        val shouldSpriteProbe = remainingIcons.isNotEmpty() &&
+                            canA11yShot &&
+                            !SpeculativePrefetchPolicy.isSensitivePackage(beforePkg) &&
+                            spriteTriedSigs.add(spriteKey) &&
+                            (IconCandidateSelector.goalMentionsIconTarget(goal) || remainingIcons.size >= 3)
+                        if (shouldSpriteProbe && !stopRequested) {
+                            val needHideProbe = !stealth() || settings.showBubble
+                            if (needHideProbe) overlay.prepareForCapture()
+                            val probeBmp = try {
+                                capture?.captureBitmap() ?: a11y.captureScreenshotBitmap(450L)
+                            } finally {
+                                if (needHideProbe) overlay.restoreAfterCapture()
+                            }
+                            if (probeBmp != null) {
+                                try {
+                                    if (!isNearBlack(probeBmp)) {
+                                        val strip = IconSpriteBuilder.build(beforePkg, probeBmp, combinedElems)
+                                        if (strip.cachedLabels.isNotEmpty()) {
+                                            combinedElems = IconSpriteBuilder.applyHints(combinedElems, strip.cachedLabels)
+                                        }
+                                        if (strip.stripJpegBase64 != null && strip.unknownEntries.isNotEmpty() && !stopRequested) {
+                                            val labeled = ModelClient.labelIconStrip(
+                                                settings.lanes(), strip.stripJpegBase64, strip.unknownEntries,
+                                                isStopped = { stopRequested }
+                                            )
+                                            if (labeled.isNotEmpty()) {
+                                                strip.unknownEntries.forEach { entry ->
+                                                    labeled[entry.id.lowercase()]?.let { name ->
+                                                        IconLabelCache.put(beforePkg, entry.resId, entry.dHash, name)
+                                                    }
+                                                }
+                                                combinedElems = IconSpriteBuilder.applyHints(
+                                                    combinedElems,
+                                                    strip.unknownEntries.mapNotNull { e ->
+                                                        labeled[e.id.lowercase()]?.let { e.id to it }
+                                                    }.toMap()
+                                                )
+                                                log("🧩 Sprite আইকন চেনা হয়েছে: ${labeled.size}টি (ক্যাশে সেভড)")
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    probeBmp.recycle()
+                                }
+                            }
+                        }
                         if (!stealth() && settings.debugOverlay) overlay.showDebugElements(combinedElems)
                         if (!stealth()) overlay.startPointerThinking()
                         val counterPrefix = if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • " else ""
@@ -694,6 +756,39 @@ class AgentEngine(
                                 }
                             }
                             if (extraElems.isNotEmpty()) combinedElems = screenElems + extraElems
+                        }
+                        // Enrich any text-less icon buttons from IconLabelCache (0ms) and optionally label new ones once via tiny Sprite Strip.
+                        if (!blackFrame && !SpeculativePrefetchPolicy.isSensitivePackage(beforePkg)) {
+                            val spriteKey = "$beforePkg|$screenSig"
+                            val iconCands = IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10)
+                            if (iconCands.isNotEmpty()) {
+                                val strip = IconSpriteBuilder.build(beforePkg, bitmap, combinedElems)
+                                if (strip.cachedLabels.isNotEmpty()) {
+                                    combinedElems = IconSpriteBuilder.applyHints(combinedElems, strip.cachedLabels)
+                                }
+                                if (strip.stripJpegBase64 != null && strip.unknownEntries.isNotEmpty() &&
+                                    spriteTriedSigs.add(spriteKey) && !stopRequested
+                                ) {
+                                    val labeled = ModelClient.labelIconStrip(
+                                        settings.lanes(), strip.stripJpegBase64, strip.unknownEntries,
+                                        isStopped = { stopRequested }
+                                    )
+                                    if (labeled.isNotEmpty()) {
+                                        strip.unknownEntries.forEach { entry ->
+                                            labeled[entry.id.lowercase()]?.let { name ->
+                                                IconLabelCache.put(beforePkg, entry.resId, entry.dHash, name)
+                                            }
+                                        }
+                                        combinedElems = IconSpriteBuilder.applyHints(
+                                            combinedElems,
+                                            strip.unknownEntries.mapNotNull { e ->
+                                                labeled[e.id.lowercase()]?.let { e.id to it }
+                                            }.toMap()
+                                        )
+                                        log("🧩 Sprite আইকন চেনা হয়েছে: ${labeled.size}টি (ক্যাশে সেভড)")
+                                    }
+                                }
+                            }
                         }
                         val maxDetailShot = !settings.tokenSaverEnabled || loopGuard.isStuck || lastNoChange ||
                             usedPlannerThisStep || step == resumeStep || ModelClient.shouldUseHighDetail(combinedElems)
@@ -1823,7 +1918,7 @@ class AgentEngine(
                     var sNoChangeStreak = 0
                     var sCount = 0
                     while (!stopRequested &&
-                        sCount < 12 &&
+                        sCount < 15 &&
                         pendingSteering.isEmpty() &&
                         !taskCounter.isComplete &&
                         !settings.approveEveryTap &&
@@ -1863,13 +1958,16 @@ class AgentEngine(
                             showStop = true
                         )
                         val sGlideSeq = a11y.currentUiSeq()
-                        val sGlideStart = System.currentTimeMillis()
-                        val sGlideMs = if (!stealth()) overlay.animatePointer(sxPx, syPx, fastPath = true) else 0L
                         val sBeforeSig = TrainingContext.signature(sPrevElems)
-                        val sSnapBefore = a11y.screenSnapshot()
+                        // Reuse already-collected sPrevElems instead of performing a redundant 420-node tree scan.
+                        val sSnapBefore = PilotAccessibilityService.buildSnapshot(sPrevPkg, sPrevElems)
                         if (!stealth()) {
-                            val waitLeft = PointerMotion.remainingWaitMs(sGlideMs, System.currentTimeMillis() - sGlideStart, fastPath = true)
-                            if (waitLeft > 0L) Thread.sleep(waitLeft)
+                            if (sCount == 1) {
+                                val sGlideStart = System.currentTimeMillis()
+                                val sGlideMs = overlay.animatePointer(sxPx, syPx, fastPath = true)
+                                val waitLeft = PointerMotion.remainingWaitMs(sGlideMs, System.currentTimeMillis() - sGlideStart, fastPath = true)
+                                if (waitLeft > 0L) Thread.sleep(waitLeft)
+                            }
                             val sSeqNow = a11y.currentUiSeq()
                             val sPkgNow = PilotAccessibilityService.currentPackage
                             val sPkgDrifted = sPkgNow.isNotBlank() && sPkgNow != sPrevPkg
@@ -1887,11 +1985,15 @@ class AgentEngine(
                         if (!stealth()) overlay.hideMarker()
                         val sSettleStart = System.currentTimeMillis()
                         val sSettle = if (sRes.ok) {
-                            waitForScreenSettle(a11y, sSnapBefore, 680L, fastMode = true, beforePkg = sPrevPkg)
+                            waitForScreenSettle(a11y, sSnapBefore, 300L, fastMode = true, beforePkg = sPrevPkg)
                         } else {
                             SettleOutcome(false, null)
                         }
                         val sSettleMs = (System.currentTimeMillis() - sSettleStart).coerceAtLeast(0L)
+                        // Safe minimum pacing so rapid social taps aren't dropped by the target app.
+                        if (sRes.ok && sSettleMs < 65L && !stopRequested) {
+                            Thread.sleep(65L - sSettleMs)
+                        }
                         val sLiveSeq = a11y.currentUiSeq()
                         val sFrame = sSettle.frame?.takeIf { it.seq == sLiveSeq && it.pkg == PilotAccessibilityService.currentPackage }
                         val sAfterPkg = sFrame?.pkg ?: PilotAccessibilityService.currentPackage
@@ -2225,6 +2327,7 @@ class AgentEngine(
             try { AppPolicyStore.saveIfDirty(appPolicyFile) } catch (_: Exception) {}
             try { UserMemoryStore.saveIfDirty(userMemoryFile) } catch (_: Exception) {}
             try { AppExperienceMemory.saveIfDirty(appExpFile) } catch (_: Exception) {}
+            try { IconLabelCache.saveIfDirty(iconCacheFile) } catch (_: Exception) {}
             try { skillPackStore.flushHealthIfDirty() } catch (_: Exception) {}
             if (outcome == "done" || outcome == "stopped") {
                 try { checkpoints.clear() } catch (_: Exception) {}

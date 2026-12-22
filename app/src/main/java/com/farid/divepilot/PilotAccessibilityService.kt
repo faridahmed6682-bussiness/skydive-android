@@ -42,6 +42,12 @@ class PilotAccessibilityService : AccessibilityService() {
     private fun nodeHint(node: AccessibilityNodeInfo): String? =
         if (Build.VERSION.SDK_INT >= 26) node.hintText?.toString() else null
 
+    private fun nodeTooltip(node: AccessibilityNodeInfo): String? =
+        if (Build.VERSION.SDK_INT >= 28) node.tooltipText?.toString() else null
+
+    private fun nodeStateDesc(node: AccessibilityNodeInfo): String? =
+        if (Build.VERSION.SDK_INT >= 30) node.stateDescription?.toString() else null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -415,7 +421,9 @@ class PilotAccessibilityService : AccessibilityService() {
             val label = listOfNotNull(
                 n.text?.toString()?.trim(),
                 n.contentDescription?.toString()?.trim(),
-                nodeHint(n)?.trim()
+                nodeHint(n)?.trim(),
+                nodeTooltip(n)?.trim(),
+                nodeStateDesc(n)?.trim()
             ).filter { it.isNotEmpty() }.joinToString(" ")
             if (label.isNotEmpty() && label !in parts) parts.add(label)
             for (i in 0 until n.childCount) {
@@ -640,11 +648,20 @@ class PilotAccessibilityService : AccessibilityService() {
         val labelCounts = raw.filter { it.label.isNotBlank() && (it.kind == "button" || it.kind == "input") }
             .groupingBy { it.label.trim().lowercase() }
             .eachCount()
+        val inputs = raw.filter { it.kind == "input" }
         val enriched = raw.map { el ->
-            val needCtx = el.context.isNotBlank() && (
+            val nearInput = el.kind == "button" && el.label.isBlank() &&
+                el.context.startsWith("icon?") &&
+                inputs.any { inp ->
+                    kotlin.math.abs(inp.cy - el.cy) <= 65 && el.cx >= inp.right - 20
+                }
+            val baseCtx = if (nearInput) "icon? near-input" else el.context
+            val needCtx = baseCtx.isNotBlank() && (
                 el.label.isBlank() || (labelCounts[el.label.trim().lowercase()] ?: 0) > 1
             )
-            if (needCtx) el else el.copy(context = "")
+            if (needCtx) {
+                if (baseCtx != el.context) el.copy(context = baseCtx) else el
+            } else el.copy(context = "")
         }
         val ranked = enriched.sortedWith(
             compareBy<ScreenElement> {
@@ -682,16 +699,7 @@ class PilotAccessibilityService : AccessibilityService() {
         val focusedSig = if (focused != null && !focused.isPassword && !isSensitiveField(focused)) {
             "${focused.viewIdResourceName.orEmpty().substringAfterLast('/')}:${focused.text?.toString().orEmpty().take(120)}"
         } else ""
-        val snap = buildString {
-            append(pkg).append('|').append(focusedSig).append('\n')
-            val cap = minOf(elems.size, snapshotLimit)
-            for (i in 0 until cap) {
-                val el = elems[i]
-                append(el.kind).append('@').append(el.cx / 15).append(',').append(el.cy / 15)
-                    .append(':').append(el.label.take(40))
-                    .append(':').append(el.state).append('\n')
-            }
-        }
+        val snap = buildSnapshot(pkg, elems, focusedSig, snapshotLimit)
         return ScreenFrame(elems, snap, seq, pkg)
     }
 
@@ -741,7 +749,9 @@ class PilotAccessibilityService : AccessibilityService() {
             val direct = combineLabels(
                 child.text?.toString(),
                 child.contentDescription?.toString(),
-                nodeHint(child)
+                nodeHint(child),
+                nodeTooltip(child),
+                nodeStateDesc(child)
             )
             if (direct.isNotEmpty()) return direct
             val nested = firstDescendantLabel(child, depth + 1)
@@ -760,7 +770,9 @@ class PilotAccessibilityService : AccessibilityService() {
             val directLabel = combineLabels(
                 node.text?.toString(),
                 node.contentDescription?.toString(),
-                nodeHint(node)
+                nodeHint(node),
+                nodeTooltip(node),
+                nodeStateDesc(node)
             )
             val resId = shortResId(node.viewIdResourceName)
             val state = nodeState(node)
@@ -804,10 +816,23 @@ class PilotAccessibilityService : AccessibilityService() {
                         clickable -> "button"
                         else -> "text"
                     }
-                    val ctx = if ((clickable || node.isEditable) &&
+                    val rawCtx = if ((clickable || node.isEditable) &&
                         nextContext.isNotBlank() &&
                         !nextContext.equals(label, ignoreCase = true)
                     ) nextContext.take(36) else ""
+                    val ctx = if (rawCtx.isBlank() && kind == "button" && label.isBlank()) {
+                        IconHintHelper.inferHint(
+                            cx = cx,
+                            cy = cy,
+                            left = left,
+                            top = top,
+                            right = right,
+                            bottom = bottom,
+                            className = node.className?.toString().orEmpty(),
+                            resId = resId,
+                            nearInput = false
+                        )
+                    } else rawCtx
                     val sig = "$kind|$cx|$cy|$label|$resId"
                     if (seen.add(sig)) {
                         val id = "e${out.size + 1}"
@@ -880,5 +905,22 @@ class PilotAccessibilityService : AccessibilityService() {
             Thread(r, "divepilot-a11y-shot").apply { isDaemon = true }
         }
         @Volatile private var lastA11yShotMs = 0L
+
+        /** Build a compact semantic snapshot directly from already-collected elements (0 extra tree scans). */
+        fun buildSnapshot(
+            pkg: String,
+            elems: List<ScreenElement>,
+            focusedSig: String = "",
+            snapshotLimit: Int = 120
+        ): String = buildString {
+            append(pkg).append('|').append(focusedSig).append('\n')
+            val cap = minOf(elems.size, snapshotLimit)
+            for (i in 0 until cap) {
+                val el = elems[i]
+                append(el.kind).append('@').append(el.cx / 15).append(',').append(el.cy / 15)
+                    .append(':').append(el.label.take(40))
+                    .append(':').append(el.state).append('\n')
+            }
+        }
     }
 }

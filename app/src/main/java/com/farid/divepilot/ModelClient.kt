@@ -1610,4 +1610,37 @@ Rules:
             ?: return null
         return PlannerResponseParser.parseVerifier(reply)
     }
+
+    /**
+     * Sprite Strip icon labeler: identifies unknown text-less UI icon buttons from ONE compact
+     * labeled grid JPEG (far smaller & faster than sending a full screenshot).
+     */
+    fun labelIconStrip(
+        lanes: List<ModelLane>,
+        stripBase64: String,
+        entries: List<IconSpriteBuilder.SpriteEntry>,
+        isStopped: () -> Boolean = { false }
+    ): Map<String, String> {
+        val visionLanes = lanes.filter { it.vision }
+        if (visionLanes.isEmpty() || stripBase64.isBlank() || entries.isEmpty()) return emptyMap()
+        val allowedIds = entries.map { it.id.lowercase() }.toSet()
+        val sys = """
+            You are an Android UI icon identifier. The attached small grid image shows cropped mobile UI icons, each labeled on its yellow header bar (e.g. e4, e7).
+            Return ONLY ONE compact JSON object mapping each visible ID to its short 1-2 word lowercase English function (e.g. {"e4":"search","e7":"more menu","e12":"send","e15":"back"}).
+            Skip any ID you cannot recognize clearly. Do not add prose or markdown fences.
+        """.trimIndent()
+        val user = buildString {
+            append("Identify these icons:\n")
+            entries.forEach { e ->
+                append(e.id)
+                if (e.hint.isNotBlank()) append(" (").append(e.hint).append(')')
+                if (e.resId.isNotBlank()) append(" #").append(e.resId)
+                append('\n')
+            }
+        }
+        val (reply, _) = callPlannerText(
+            visionLanes, sys, user, jpegBase64 = stripBase64, maxTokens = 140, isStopped = isStopped
+        ) ?: return emptyMap()
+        return IconSpriteParser.parseLabels(reply, allowedIds)
+    }
 }

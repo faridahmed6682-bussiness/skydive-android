@@ -41,6 +41,44 @@ data class ScreenElement(
     }
 }
 
+/**
+ * Generates compact, honest positional hints for clickable elements that expose NO text,
+ * contentDescription, hintText, tooltipText, or stateDescription.
+ * Hints go into `context` (never `label`) so SafetyGate & ClickPrecisionGuard stay strict.
+ */
+object IconHintHelper {
+    fun inferHint(
+        cx: Int,
+        cy: Int,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        className: String = "",
+        resId: String = "",
+        nearInput: Boolean = false
+    ): String {
+        val w = (right - left).coerceAtLeast(0)
+        val h = (bottom - top).coerceAtLeast(0)
+        val isSmallIcon = w in 1..180 && h in 1..110
+        val clsLow = className.lowercase()
+        val isImageLike = "image" in clsLow || "button" in clsLow || "icon" in clsLow || resId.startsWith("ic", true)
+        val pos = when {
+            nearInput && cy >= 450 -> "near-input"
+            cy <= 135 && cx <= 200 -> "top-left"
+            cy <= 135 && cx >= 800 -> "top-right"
+            cy <= 135 -> "top-bar"
+            cy >= 875 && cx <= 250 -> "bottom-left"
+            cy >= 875 && cx >= 750 -> "bottom-right"
+            cy >= 875 -> "bottom-bar"
+            cx >= 830 && isSmallIcon -> "row-end"
+            else -> ""
+        }
+        if (pos.isEmpty() && !isSmallIcon && !isImageLike) return ""
+        return if (pos.isNotEmpty()) "icon? $pos" else "icon?"
+    }
+}
+
 object ActionParser {
     private val known = setOf(
         "tap", "long_press", "type", "enter", "swipe",

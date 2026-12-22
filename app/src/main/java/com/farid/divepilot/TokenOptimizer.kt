@@ -411,8 +411,16 @@ object ElementCompressor {
             candidates.add(el)
         }
 
+        // Detect repeated actionable labels (e.g. 10 visible "Add friend" / "Follow" / "Like" buttons)
+        // so list batching doesn't silently drop items 6-10 behind the 34-element compression cap.
+        val repeatGroups = candidates
+            .filter { (it.kind == "button" || it.kind == "input") && it.label.trim().length >= 2 }
+            .groupBy { it.label.trim().lowercase() }
+            .filterValues { it.size >= 3 }
+        val hasRepeatList = repeatGroups.isNotEmpty()
         val ordered = if (goal.isNotBlank() && candidates.size > 24) {
-            val effectiveCap = minOf(maxElements, 34)
+            val baseCap = if (hasRepeatList) 54 else 34
+            val effectiveCap = minOf(maxElements, baseCap)
             CandidateRanker.rank(candidates, goal, learnedLabels)
                 .take(effectiveCap)
                 .map { it.element }
@@ -424,6 +432,21 @@ object ElementCompressor {
         }
 
         val sb = StringBuilder()
+        if (hasRepeatList) {
+            val keptIds = ordered.map { it.id }.toHashSet()
+            for ((_, items) in repeatGroups.entries.sortedByDescending { it.value.size }.take(3)) {
+                val keptItems = items.filter { it.id in keptIds }
+                if (keptItems.size >= 3) {
+                    val sampleLabel = keptItems.first().label.trim().replace(Regex("\\s+"), " ").take(24)
+                    val idList = keptItems.take(15).joinToString(",") { it.id }
+                    val header = "# Repeat: \"$sampleLabel\" x${keptItems.size} [$idList]"
+                    if (sb.length + header.length + 1 <= maxChars) {
+                        if (sb.isNotEmpty()) sb.append('\n')
+                        sb.append(header)
+                    }
+                }
+            }
+        }
         var kept = 0
         for (el in ordered) {
             val label = el.label.trim().replace(Regex("\\s+"), " ").take(56)

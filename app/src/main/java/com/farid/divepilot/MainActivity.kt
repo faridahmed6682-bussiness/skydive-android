@@ -1030,7 +1030,7 @@ class MainActivity : ComponentActivity() {
             appendLog("⚠️ Background-এ Live চালু করা যায় না — fallback voice ব্যবহার হচ্ছে")
             startRecognizer(); return
         }
-        live?.start(settings.keyPool("gemini"), settings.liveModel)
+        live?.start(LiveProtocol.orderPoolForLive(settings.keyPool("gemini")), settings.liveModel)
     }
 
     private fun startGoal(goal: String, resume: TaskCheckpoint? = null): String {
