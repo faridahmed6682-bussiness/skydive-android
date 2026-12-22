@@ -265,6 +265,33 @@ object TierLaneSelector {
         }
     }
 
+    /**
+     * Best speed + accuracy balance for routine Free-API Vision screenshot steps:
+     * keeps fast high-quota Flash-Lite/Flash vision models ahead of slow/low-RPD flagship models
+     * (Helium, Gemini 4, Pro, 120B) which stay reserved for Planner & stuck/retry recovery.
+     */
+    fun fastVisionWorkerRank(model: String): Int {
+        val m = model.lowercase()
+        return when {
+            "gemini-3.5-flash-lite" in m -> 0
+            "gemini-3.6-flash" in m -> 1
+            "gemini-3.1-flash-lite" in m -> 2
+            "gemini-2.5-flash-lite" in m -> 3
+            "gemini-2.5-flash" in m -> 4
+            "gemini-3.8" in m -> 5
+            "gemini-3-flash" in m -> 6
+            "qwen3.8" in m || "scout" in m -> 7
+            "gemini-4" in m -> 8
+            "helium" in m -> 9
+            "robotics-er" in m -> 10
+            "maverick" in m || "glm-4.6v" in m -> 11
+            "gemma-4-26b" in m -> 12
+            "gemma-4-31b" in m -> 13
+            "flash-lite" in m -> 14
+            else -> 15
+        }
+    }
+
     fun selectWorkerLanes(
         allLanes: List<ModelLane>,
         preferredModel: String = "",
@@ -272,7 +299,8 @@ object TierLaneSelector {
         strictVision: Boolean = true,
         hasImage: Boolean = requireVision,
         estimatedChars: Int = 0,
-        preferFastGroqForText: Boolean = false
+        preferFastGroqForText: Boolean = false,
+        preferFastSpeed: Boolean = false
     ): List<ModelLane> {
         val pool = if (requireVision && strictVision) {
             allLanes.filter { it.vision }.ifEmpty { allLanes }
@@ -280,6 +308,7 @@ object TierLaneSelector {
         val pref = preferredModel.trim().lowercase()
         val heavyPayload = hasImage || estimatedChars > 10_000
         val useGroqFastText = preferFastGroqForText && !heavyPayload && !requireVision
+        val useFastVision = preferFastSpeed && hasImage
         return pool.sortedWith(
             compareBy<ModelLane> { if (pref.isNotEmpty() && it.model.lowercase() == pref) 0 else 1 }
                 .thenBy { if (requireVision && !it.vision) 1 else 0 }
@@ -289,6 +318,12 @@ object TierLaneSelector {
                         when {
                             isFastGroqLane(it.baseUrl) || isGeminiDirect(it.baseUrl) || isPaidOpenRouter(it.baseUrl, it.model) -> 0
                             else -> 1
+                        }
+                    } else if (useFastVision) {
+                        when {
+                            isGeminiDirect(it.baseUrl) || isPaidOpenRouter(it.baseUrl, it.model) -> 0
+                            isFastGroqLane(it.baseUrl) -> 1
+                            else -> 2
                         }
                     } else {
                         when {
@@ -300,6 +335,7 @@ object TierLaneSelector {
                 }
                 .thenBy {
                     when {
+                        useFastVision -> fastVisionWorkerRank(it.model)
                         heavyPayload -> plannerStrengthRank(it.model)
                         useGroqFastText -> fastTextSpeedRank(it)
                         else -> fastAccurateWorkerRank(it.model)
@@ -616,6 +652,9 @@ class Settings(context: Context) {
     var liveVisionEnabled: Boolean
         get() = prefs.getBoolean("liveVisionEnabled", true)
         set(v) = prefs.edit().putBoolean("liveVisionEnabled", v).apply()
+    var visualLauncherMode: Boolean
+        get() = prefs.getBoolean("visualLauncherMode", false)
+        set(v) = prefs.edit().putBoolean("visualLauncherMode", v).apply()
     var groundingEnabled: Boolean
         get() = prefs.getBoolean("groundingEnabled", true)
         set(v) = prefs.edit().putBoolean("groundingEnabled", v).apply()

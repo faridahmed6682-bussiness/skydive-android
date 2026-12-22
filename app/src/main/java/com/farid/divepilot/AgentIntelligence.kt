@@ -1284,7 +1284,7 @@ object ClickPrecisionGuard {
     private fun normalizeLabel(raw: String): String =
         wsRe.replace(nonWordRe.replace(raw.lowercase(), " "), " ").trim()
 
-    private fun hasMeaningfulText(raw: String): Boolean {
+    internal fun hasMeaningfulText(raw: String): Boolean {
         val norm = normalizeLabel(raw)
         return norm.length >= 2 && norm.any { it.isLetterOrDigit() }
     }
@@ -2142,6 +2142,38 @@ object SkydiveLatencyPolicy {
             val hostEnd = clean.indexOf('/', schemeEnd).takeIf { it > schemeEnd } ?: clean.length
             clean.substring(0, hostEnd)
         }.distinct().take(maxOrigins)
+
+    /**
+     * Avoid forcing 1280px high-detail JPEGs unconditionally on Step 1 when Token-Saver is on
+     * and the screen isn't dense or tiny — 720px cuts vision upload/TTFT latency significantly.
+     */
+    fun shouldUseMaxDetailShot(
+        tokenSaverEnabled: Boolean,
+        isStuck: Boolean,
+        lastNoChange: Boolean,
+        usedPlanner: Boolean,
+        denseOrTinyScreen: Boolean
+    ): Boolean = !tokenSaverEnabled || isStuck || lastNoChange || usedPlanner || denseOrTinyScreen
+
+    /**
+     * Allow ultra-fast Groq LPU (~0.4-0.8s) on compressed text-only Accessibility Trees up to ~9,000 chars
+     * (~2,400 tokens) instead of disqualifying normal 4,500-9,000 char screens with skill blocks.
+     */
+    fun shouldPreferFastGroqForText(
+        hasImage: Boolean,
+        estimatedChars: Int,
+        lastNoChange: Boolean,
+        isStuck: Boolean
+    ): Boolean = !hasImage && estimatedChars <= 9_000 && !lastNoChange && !isStuck
+
+    /**
+     * When a full Vision screenshot is already being sent to the main Worker/Planner model,
+     * avoid stalling the step with a second synchronous Sprite Strip Vision LLM call unless recovery is needed.
+     */
+    fun shouldRunBlockingSpriteProbeOnVisionStep(
+        isStuck: Boolean,
+        lastNoChange: Boolean
+    ): Boolean = isStuck || lastNoChange
 }
 
 /** Snapshot handed off from step N's post-action settle to step N+1 to avoid redundant A11y tree dumps. */

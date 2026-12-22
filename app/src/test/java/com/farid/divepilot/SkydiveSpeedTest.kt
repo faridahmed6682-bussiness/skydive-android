@@ -1236,6 +1236,304 @@ class SkydiveSpeedTest {
         assertTrue(TierLaneSelector.isPaidOpenRouter(orBase, "google/gemini-2.5-flash-lite"))
         assertFalse(TierLaneSelector.isPaidOpenRouter(orBase, "google/gemma-4-31b-it:free"))
     }
+
+    @Test fun latencyPolicyKeepsFirstStepCompactWidensFastGroqAndSkipsRedundantVisionSpriteProbe() {
+        // Normal step 1 with Token-Saver stays at 720p unless dense/tiny, stuck, no-change, or Planner
+        assertFalse(
+            SkydiveLatencyPolicy.shouldUseMaxDetailShot(
+                tokenSaverEnabled = true,
+                isStuck = false,
+                lastNoChange = false,
+                usedPlanner = false,
+                denseOrTinyScreen = false
+            )
+        )
+        assertTrue(
+            SkydiveLatencyPolicy.shouldUseMaxDetailShot(
+                tokenSaverEnabled = true,
+                isStuck = false,
+                lastNoChange = false,
+                usedPlanner = false,
+                denseOrTinyScreen = true
+            )
+        )
+        assertTrue(
+            SkydiveLatencyPolicy.shouldUseMaxDetailShot(
+                tokenSaverEnabled = true,
+                isStuck = false,
+                lastNoChange = true,
+                usedPlanner = false,
+                denseOrTinyScreen = false
+            )
+        )
+        assertTrue(
+            SkydiveLatencyPolicy.shouldUseMaxDetailShot(
+                tokenSaverEnabled = false,
+                isStuck = false,
+                lastNoChange = false,
+                usedPlanner = false,
+                denseOrTinyScreen = false
+            )
+        )
+
+        // Groq LPU stays eligible on normal compressed trees + skill blocks (up to 9,000 chars)
+        assertTrue(
+            SkydiveLatencyPolicy.shouldPreferFastGroqForText(
+                hasImage = false,
+                estimatedChars = 6_200,
+                lastNoChange = false,
+                isStuck = false
+            )
+        )
+        assertFalse(
+            SkydiveLatencyPolicy.shouldPreferFastGroqForText(
+                hasImage = false,
+                estimatedChars = 10_500,
+                lastNoChange = false,
+                isStuck = false
+            )
+        )
+        assertFalse(
+            SkydiveLatencyPolicy.shouldPreferFastGroqForText(
+                hasImage = true,
+                estimatedChars = 2_000,
+                lastNoChange = false,
+                isStuck = false
+            )
+        )
+
+        // Vision steps skip extra blocking Sprite Strip Vision LLM call unless stuck or no-change
+        assertFalse(SkydiveLatencyPolicy.shouldRunBlockingSpriteProbeOnVisionStep(isStuck = false, lastNoChange = false))
+        assertTrue(SkydiveLatencyPolicy.shouldRunBlockingSpriteProbeOnVisionStep(isStuck = true, lastNoChange = false))
+        assertTrue(SkydiveLatencyPolicy.shouldRunBlockingSpriteProbeOnVisionStep(isStuck = false, lastNoChange = true))
+    }
+
+    @Test fun freeApiFastVisionRoutingAndLatencyBucketDemoteSlowLanes() {
+        val gemBase = "https://generativelanguage.googleapis.com/v1beta/openai"
+        val groqBase = "https://api.groq.com/openai/v1"
+        val helium = ModelLane("Helium", gemBase, "gemini-helium", "k1", vision = true, priority = 5)
+        val gen4 = ModelLane("Gemini 4", gemBase, "gemini-4-hydrogen", "k2", vision = true, priority = 5)
+        val flash36 = ModelLane("Gemini 3.6", gemBase, "gemini-3.6-flash", "k3", vision = true, priority = 5)
+        val lite35 = ModelLane("Gemini 3.5 Lite", gemBase, "gemini-3.5-flash-lite", "k4", vision = true, priority = 5)
+        val groqQwen = ModelLane("Groq Qwen3", groqBase, "qwen/qwen3.8-27b", "g1", vision = true, priority = 15)
+
+        val fastVision = TierLaneSelector.selectWorkerLanes(
+            listOf(helium, groqQwen, gen4, flash36, lite35),
+            requireVision = true,
+            strictVision = true,
+            hasImage = true,
+            preferFastSpeed = true
+        ).map { it.model }
+
+        assertEquals(
+            listOf(
+                "gemini-3.5-flash-lite",
+                "gemini-3.6-flash",
+                "gemini-4-hydrogen",
+                "gemini-helium",
+                "qwen/qwen3.8-27b"
+            ),
+            fastVision
+        )
+
+        // Default (preferFastSpeed = false) still preserves Planner-strength order for stuck/retry recovery
+        val recoveryVision = TierLaneSelector.selectWorkerLanes(
+            listOf(lite35, flash36, gen4, helium),
+            requireVision = true,
+            strictVision = true,
+            hasImage = true,
+            preferFastSpeed = false
+        ).map { it.model }
+        assertEquals("gemini-helium", recoveryVision.first())
+
+        // Real-time congestion guard demotes lanes measured >= 2500ms
+        assertEquals(0, FailoverPolicy.latencyBucket(null))
+        assertEquals(0, FailoverPolicy.latencyBucket(850.0))
+        assertEquals(0, FailoverPolicy.latencyBucket(2499.0))
+        assertEquals(1, FailoverPolicy.latencyBucket(2500.0))
+        assertEquals(1, FailoverPolicy.latencyBucket(4800.0))
+    }
+
+    @Test fun liveTapSnapHelperLocksDriftyFreeLiveTapsAndRespectsSafetyGuards() {
+        val sendBtn = ScreenElement(
+            id = "e1",
+            kind = "button",
+            label = "Send message",
+            cx = 900,
+            cy = 820,
+            left = 850,
+            top = 790,
+            right = 950,
+            bottom = 850
+        )
+        val iconBtn = ScreenElement(
+            id = "e2",
+            kind = "button",
+            label = "",
+            cx = 120,
+            cy = 120,
+            left = 90,
+            top = 90,
+            right = 150,
+            bottom = 150
+        )
+        val disabledBtn = ScreenElement(
+            id = "e3",
+            kind = "button",
+            label = "Submit",
+            cx = 500,
+            cy = 500,
+            left = 440,
+            top = 470,
+            right = 560,
+            bottom = 530,
+            state = "disabled"
+        )
+        val giantContainer = ScreenElement(
+            id = "e4",
+            kind = "button",
+            label = "",
+            cx = 500,
+            cy = 500,
+            left = 50,
+            top = 180,
+            right = 950,
+            bottom = 780
+        )
+
+        // 1. Drifty label match (~95 norm units off) snaps dead-center onto live button
+        val labelSnap = LiveTapSnapHelper.snap(
+            rawX = 805,
+            rawY = 820,
+            rawLabel = "Send message",
+            liveElements = listOf(sendBtn, iconBtn)
+        )
+        assertTrue(labelSnap.snapped)
+        assertEquals("e1", labelSnap.targetId)
+        assertEquals(900, labelSnap.x)
+        assertEquals(820, labelSnap.y)
+        assertEquals("Send message", labelSnap.matchedLabel)
+
+        // 2. Blank-label near-miss (~38 norm units outside small icon button) snaps magnetically
+        val nearMiss = LiveTapSnapHelper.snap(
+            rawX = 188,
+            rawY = 120,
+            rawLabel = "",
+            liveElements = listOf(iconBtn)
+        )
+        assertTrue(nearMiss.snapped)
+        assertEquals("e2", nearMiss.targetId)
+        assertEquals(120, nearMiss.x)
+        assertEquals(120, nearMiss.y)
+
+        // 3. Disabled button and giant full-screen container are never magnetically snapped onto
+        val noDisabledSnap = LiveTapSnapHelper.snap(
+            rawX = 500,
+            rawY = 445,
+            rawLabel = "Submit",
+            liveElements = listOf(disabledBtn)
+        )
+        assertFalse(noDisabledSnap.snapped)
+        assertEquals(500, noDisabledSnap.x)
+        assertEquals(445, noDisabledSnap.y)
+
+        val noContainerSnap = LiveTapSnapHelper.snap(
+            rawX = 500,
+            rawY = 160,
+            rawLabel = "",
+            liveElements = listOf(giantContainer)
+        )
+        assertFalse(noContainerSnap.snapped)
+        assertEquals(500, noContainerSnap.x)
+        assertEquals(160, noContainerSnap.y)
+
+        // 4. Blank-label tap already inside an enabled interactive button preserves exact coordinate
+        val inside = LiveTapSnapHelper.snap(
+            rawX = 110,
+            rawY = 115,
+            rawLabel = "",
+            liveElements = listOf(iconBtn)
+        )
+        assertFalse(inside.snapped)
+        assertEquals(110, inside.x)
+        assertEquals(115, inside.y)
+    }
+
+    @Test fun skydivePointerMotionPhysicsCurvesStaySmoothAndBounded() {
+        // Minimum-jerk S-curve: exact endpoints, gentle start/end, exact midpoint
+        assertEquals(0f, PointerMotion.easeMinimumJerk(0f), 0.0001f)
+        assertEquals(1f, PointerMotion.easeMinimumJerk(1f), 0.0001f)
+        assertEquals(0.5f, PointerMotion.easeMinimumJerk(0.5f), 0.001f)
+        assertTrue(PointerMotion.easeMinimumJerk(0.1f) < 0.02f) // soft launch (no robotic jerk)
+        assertTrue(PointerMotion.easeMinimumJerk(0.9f) > 0.98f) // silky damped arrival
+
+        // Asymmetric cubic Bézier starts/ends exact and curves more near launch than approach
+        val (c1, c2) = PointerMotion.cubicControlPoints(100f, 300f, 900f, 300f, 3f)
+        assertTrue(kotlin.math.abs(c1.second - 300f) > kotlin.math.abs(c2.second - 300f))
+        val p0 = PointerMotion.cubicBezier(100f, 300f, c1.first, c1.second, c2.first, c2.second, 900f, 300f, 0f)
+        val p1 = PointerMotion.cubicBezier(100f, 300f, c1.first, c1.second, c2.first, c2.second, 900f, 300f, 1f)
+        assertEquals(100f, p0.first, 0.01f)
+        assertEquals(300f, p0.second, 0.01f)
+        assertEquals(900f, p1.first, 0.01f)
+        assertEquals(300f, p1.second, 0.01f)
+
+        // Tactile click scale presses down cleanly, rebounds subtly, and settles exact at 1.0
+        assertEquals(1f, PointerMotion.clickScale(0f), 0.001f)
+        assertTrue(PointerMotion.clickScale(0.24f) in 0.84f..0.87f)
+        assertTrue(PointerMotion.clickScale(0.65f) in 1.02f..1.05f)
+        assertEquals(1f, PointerMotion.clickScale(1f), 0.001f)
+
+        // Dynamic banking tilt stays bounded during fast sweeps and settles dead-upright on arrival
+        val rightTilt = PointerMotion.pointerTiltDeg(dxPx = 80f, dyPx = 5f, progress = 0.25f, density = 3f)
+        val leftTilt = PointerMotion.pointerTiltDeg(dxPx = -80f, dyPx = 5f, progress = 0.25f, density = 3f)
+        val settledTilt = PointerMotion.pointerTiltDeg(dxPx = 80f, dyPx = 5f, progress = 1f, density = 3f)
+        assertTrue(rightTilt in 0.5f..6f)
+        assertTrue(leftTilt in -6f..-0.5f)
+        assertEquals(0f, settledTilt, 0.001f)
+        assertTrue(PointerMotion.ambientTiltDeg(420L) in -3f..3f)
+    }
+
+    @Test fun launcherNavigationPlannerExtractsMatchesAndPlansSwipes() {
+        val rawNodes = listOf(
+            ScreenElement("e1", "button", "YouTube", 200, 320, 110, 240, 290, 400),
+            ScreenElement("e2", "button", "Facebook", 500, 320, 410, 240, 590, 400),
+            ScreenElement("e3", "button", "Search", 500, 140, 100, 100, 900, 180), // search bar chrome -> skip
+            ScreenElement("e4", "button", "BigWidget", 500, 500, 60, 260, 940, 620), // oversized widget -> skip
+            ScreenElement("e5", "button", "Status", 500, 25, 420, 10, 580, 40), // status bar -> skip
+            ScreenElement("e6", "button", "Clock", 800, 320, 710, 240, 890, 400, state = "disabled") // disabled -> skip
+        )
+        val homeIcons = LauncherNavigationPlanner.extractIcons(rawNodes, LauncherZone.HOME, page = 1, nowMs = 1000L)
+        assertEquals(listOf("youtube", "facebook"), homeIcons.map { it.normalizedLabel })
+        assertTrue(LauncherNavigationPlanner.pageSignature(homeIcons).contains("youtube"))
+
+        // Drawer copy + Home copy -> HOME preferred (fewer swipes)
+        val drawerFb = IndexedAppIcon("Facebook", "facebook", LauncherZone.DRAWER, page = 2, cx = 300, cy = 400)
+        val drawerWa = IndexedAppIcon("WhatsApp", "whatsapp", LauncherZone.DRAWER, page = 1, cx = 700, cy = 600)
+        val allIcons = homeIcons + listOf(drawerFb, drawerWa)
+
+        val fbMatch = LauncherNavigationPlanner.findMatch("ফেসবুক খোলো", allIcons, AppLauncher.aliases)
+        assertEquals(LauncherZone.HOME, fbMatch?.zone)
+        assertEquals(1, fbMatch?.page)
+
+        val waMatch = LauncherNavigationPlanner.findMatch("open whatsapp", allIcons, AppLauncher.aliases)
+        assertEquals(LauncherZone.DRAWER, waMatch?.zone)
+        assertEquals(1, waMatch?.page)
+
+        // Deterministic HOME scroll steps: GoHome + 1 horizontal swipe + Tap
+        val homeSteps = LauncherNavigationPlanner.planSteps(fbMatch!!)
+        assertEquals(3, homeSteps.size)
+        assertTrue(homeSteps[0] is LauncherStep.GoHome)
+        assertTrue(homeSteps[1] is LauncherStep.Swipe)
+        assertTrue(homeSteps[2] is LauncherStep.Tap)
+
+        // Deterministic DRAWER scroll steps: GoHome + OpenDrawer + 1 vertical swipe + Tap
+        val drawerSteps = LauncherNavigationPlanner.planSteps(waMatch!!)
+        assertEquals(4, drawerSteps.size)
+        assertTrue(drawerSteps[0] is LauncherStep.GoHome)
+        assertTrue(drawerSteps[1] is LauncherStep.OpenDrawer)
+        assertTrue(drawerSteps[2] is LauncherStep.Swipe)
+        assertTrue(drawerSteps[3] is LauncherStep.Tap)
+    }
 }
 
 

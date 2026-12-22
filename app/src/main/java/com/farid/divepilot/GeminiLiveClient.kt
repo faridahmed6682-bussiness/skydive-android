@@ -226,6 +226,72 @@ object LiveDirectActionGuard {
     }
 }
 
+data class LiveSnapDecision(
+    val x: Int,
+    val y: Int,
+    val targetId: String,
+    val matchedLabel: String,
+    val snapped: Boolean
+)
+
+/**
+ * Pure JVM-testable hybrid precision snapper for Free-API Gemini Live 1-hop taps:
+ * locks drifty audio-first coordinates onto the exact live Accessibility button/input center
+ * (label match within 160 norm units, or near-miss magnetic gap within 48 norm units) with 0ms network cost.
+ */
+object LiveTapSnapHelper {
+    fun snap(
+        rawX: Int,
+        rawY: Int,
+        rawLabel: String,
+        liveElements: List<ScreenElement>,
+        maxIdentityShiftNorm: Int = 160,
+        maxMagneticGapNorm: Int = 48
+    ): LiveSnapDecision {
+        if (rawX !in 0..1000 || rawY !in 0..1000 || liveElements.isEmpty()) {
+            return LiveSnapDecision(rawX, rawY, "", rawLabel.trim(), snapped = false)
+        }
+        val cleanLbl = rawLabel.trim()
+        val interactive = liveElements.filter {
+            (it.kind == "button" || it.kind == "input") && !it.state.contains("disabled", ignoreCase = true)
+        }
+        if (interactive.isEmpty()) {
+            return LiveSnapDecision(rawX, rawY, "", cleanLbl, snapped = false)
+        }
+        val expectedEl = if (cleanLbl.length >= 2) {
+            interactive
+                .filter { el ->
+                    ClickPrecisionGuard.hasMeaningfulText(el.label) &&
+                        ClickPrecisionGuard.labelsCompatible(cleanLbl, el.label)
+                }
+                .minByOrNull { el ->
+                    val dx = el.cx - rawX
+                    val dy = el.cy - rawY
+                    dx * dx + dy * dy
+                }
+                ?.takeIf { el ->
+                    val dx = el.cx - rawX
+                    val dy = el.cy - rawY
+                    dx * dx + dy * dy <= maxIdentityShiftNorm * maxIdentityShiftNorm
+                }
+        } else null
+        val snapRes = ClickPrecisionGuard.snapToExactLiveElement(
+            action = AgentAction(action = "tap", x = rawX, y = rawY, reason = cleanLbl),
+            expectedElement = expectedEl,
+            liveElems = interactive,
+            maxIdentityShiftNorm = maxIdentityShiftNorm,
+            maxMagneticGapNorm = maxMagneticGapNorm
+        )
+        return LiveSnapDecision(
+            x = snapRes.action.x,
+            y = snapRes.action.y,
+            targetId = snapRes.action.targetId,
+            matchedLabel = snapRes.matchedElement?.label?.ifBlank { cleanLbl } ?: cleanLbl,
+            snapped = snapRes.snapped
+        )
+    }
+}
+
 /**
  * Quota-safe throttle & frame-diff governor for adaptive Live Vision streaming:
  * sends ~1 FPS only when the screen actually changes (0 FPS while static) to match

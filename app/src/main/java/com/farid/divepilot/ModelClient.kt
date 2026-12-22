@@ -308,6 +308,14 @@ object FailoverPolicy {
         if (isPaidOrFunded) maxOf(1250L, dynamicHedgeDelayMs(primaryLatencyMs))
         else dynamicHedgeDelayMs(primaryLatencyMs)
 
+    /**
+     * Real-time congestion guard: returns 0 for unmeasured or fast lanes (< [slowThresholdMs]),
+     * and 1 for lanes currently measured slow (>= [slowThresholdMs]) so slow free queues automatically
+     * yield to healthy fast lanes even when strict tier ordering is enabled.
+     */
+    fun latencyBucket(measuredMs: Double?, slowThresholdMs: Double = 2500.0): Int =
+        if (measuredMs != null && measuredMs >= slowThresholdMs) 1 else 0
+
     /** Cooldown after a lane failure; 0 = do not retry other lanes for this error. */
     fun cooldownMs(httpCode: Int): Long = when (httpCode) {
         429 -> 10 * 60_000L
@@ -917,6 +925,7 @@ object ModelClient {
                 .thenBy {
                     if (PreRequestBudgetGuard.shouldDefer(it.model, it.baseUrl, keyQuotaMap[keyId(it)], estTokens, jpegBase64 != null, now)) 1 else 0
                 }
+                .thenBy { FailoverPolicy.latencyBucket(laneLatencyMs[laneId(it)]) }
                 .thenBy { if (respectTierOrder) modelOrderMap["${it.baseUrl}|${it.model}"] ?: Int.MAX_VALUE else it.priority }
                 .thenBy {
                     val kid = keyId(it)
@@ -1244,7 +1253,7 @@ object ModelClient {
         goal: String = ""
     ): String {
         val maxW = if (maxDetail) 1280 else 720
-        val quality = if (maxDetail) 82 else 72
+        val quality = if (maxDetail) 82 else 66
         val scaled = if (bitmap.width > maxW) {
             val h = (bitmap.height.toFloat() * maxW / bitmap.width).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(bitmap, maxW, h, true)
@@ -1409,11 +1418,11 @@ Rules:
         }
         val chunkFull = if (allowChunking) "\n- Action Chunking (optional): when 2-10 follow-up actions are certain on the current screen (e.g. tap search box -> type query -> enter, OR clicking ALL visible matching Add Friend / Follow / Like / Subscribe / checkbox buttons using distinct element \"id\"s), include \"next_steps\":[{...},...] (max 9 extra steps). On list screens, tap matching buttons directly without opening each profile unless profile verification (e.g. gender/bio/city/mutuals) is needed. Abort-on-navigation/popup runs automatically. NEVER batch sensitive, payment, delete, password/OTP, or scroll-before-tap actions." else ""
         return (if (compact) """
-DivePilot Android agent. Reply ONE JSON only (no prose/fence):
-{"observe":"what is visible & if last step worked","thought":"why this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|scroll_left|scroll_right|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
+DivePilot Android agent. Reply ONE JSON only (no prose/fence). Put "action" and "id" FIRST for speed:
+{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|scroll_left|scroll_right|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9,"observe":"short check"}
 Elements: "id kind x,y label {in:context} #resId (state)" (b=button,i=input,t=text,v=visual,o=ocr). ALWAYS prefer exact "id" over x,y. Screenshot boxes: cyan/amber=e#, green=v#, violet=o#.
 Rules:
-- First verify last action via observe; NEVER repeat anything listed under FAILED on this screen!
+- Check last step before acting; NEVER repeat anything listed under FAILED on this screen! Keep "observe" under 10 words.
 - Use {in:context} to pick the RIGHT duplicate button (e.g. correct video/chat/row).
 - Scroll in any needed direction: scroll_down|scroll_up|scroll_left|scroll_right (add optional "id" or "y" if scrolling a specific horizontal strip/carousel).
 - NO step limit — finish every sub-step autonomously. Pick best match if multiple. type only into focused field.
@@ -1520,8 +1529,8 @@ Rules:
             }
             put("max_tokens", when {
                 minimalFast -> if (allowChunking) 280 else 90
-                jpegBase64 == null && tokenSaver -> if (allowChunking) 440 else 190
-                tokenSaver -> if (allowChunking) 560 else 300
+                jpegBase64 == null && tokenSaver -> if (allowChunking) 400 else 170
+                tokenSaver -> if (allowChunking) 380 else 180
                 else -> 720
             })
             if (fastReasoning != null) put("reasoning_effort", fastReasoning)

@@ -475,6 +475,60 @@ fun HomeTab(
                     onCheckedChange = actions.onTokenSaverChange,
                     testTag = "token_saver_switch"
                 )
+                ToggleRow(
+                    icon = Icons.Rounded.Map,
+                    title = "অফলাইন অ্যাপ-ম্যাপ (মাউসে খোলা)",
+                    subtitle = "চালু থাকলে আগে স্ক্যান করা হোম/ড্রয়ার থেকে API ছাড়াই স্ক্রল ও ক্লিক করে অ্যাপ খুলবে",
+                    checked = state.visualLauncherMode,
+                    onCheckedChange = actions.onVisualLauncherModeChange,
+                    testTag = "visual_launcher_switch"
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 34.dp, top = 2.dp, bottom = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = state.launcherIndexSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.launcherIndexCount > 0) PilotEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = actions.onScanLauncherIndex,
+                            enabled = !state.scanningLauncher && !state.running,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("scan_launcher_button"),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                if (state.scanningLauncher) Icons.Rounded.Restore else Icons.Rounded.GridView,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (state.scanningLauncher) "স্ক্যান হচ্ছে…" else "হোম/ড্রয়ার স্ক্যান",
+                                maxLines = 1
+                            )
+                        }
+                        if (state.launcherIndexCount > 0) {
+                            OutlinedButton(
+                                onClick = actions.onClearLauncherIndex,
+                                enabled = !state.scanningLauncher,
+                                modifier = Modifier.testTag("clear_launcher_button"),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text("মুছুন", maxLines = 1)
+                            }
+                        }
+                    }
+                }
             }
         }
 

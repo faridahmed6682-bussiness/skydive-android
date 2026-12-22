@@ -241,22 +241,65 @@ class AgentEngine(
                 }
             }
             val pkgBeforeAppLaunch = PilotAccessibilityService.currentPackage
-            AppLauncher.tryLaunch(context, resolvedGoal)?.let { app ->
-                log("📱 $app খুললাম")
-                history.add("opened app $app directly by package intent")
-                waitForPackageChange(pkgBeforeAppLaunch, 1800L)
-                log("📱 এখন screen: ${PilotAccessibilityService.currentPackage}")
-                if (resumeHistory.isEmpty() && FastLocalPlanner.isOpenOnlyGoal(goal) &&
-                    PilotAccessibilityService.currentPackage != pkgBeforeAppLaunch
-                ) {
-                    TokenTracker.recordZeroLlmHit(900L)
-                    outcome = "done"
-                    uiStatus("✅ $app খোলা হয়েছে")
-                    log("✅ $app খোলা হয়েছে")
-                    speak("$app খুলে দিয়েছি")
-                    main.postDelayed({ overlay.hideStatus() }, 1800)
-                    return
+            var openedVisually: String? = null
+            if (settings.visualLauncherMode) {
+                val a11yNow = PilotAccessibilityService.instance
+                if (a11yNow != null) {
+                    when (val vis = LauncherIndexStore(context).tryOpenVisually(
+                        goal = resolvedGoal,
+                        a11y = a11yNow,
+                        overlay = overlay,
+                        stealth = stealth(),
+                        isCancelled = { stopRequested },
+                        onLog = { log(it) }
+                    )) {
+                        is VisualOpenResult.Opened -> {
+                            openedVisually = vis.appLabel
+                            val zTxt = if (vis.zone == LauncherZone.HOME) "হোম" else "ড্রয়ার"
+                            log("🖱️ মাউস দিয়ে '${vis.appLabel}' খুললাম ($zTxt পেজ ${vis.page + 1}, 0 API)")
+                            history.add("opened app ${vis.appLabel} visually from offline launcher map")
+                            waitForPackageChange(pkgBeforeAppLaunch, 1800L)
+                            log("📱 এখন screen: ${PilotAccessibilityService.currentPackage}")
+                            if (resumeHistory.isEmpty() && FastLocalPlanner.isOpenOnlyGoal(goal) &&
+                                PilotAccessibilityService.currentPackage != pkgBeforeAppLaunch
+                            ) {
+                                TokenTracker.recordZeroLlmHit(950L)
+                                outcome = "done"
+                                uiStatus("✅ ${vis.appLabel} খোলা হয়েছে")
+                                log("✅ ${vis.appLabel} খোলা হয়েছে")
+                                speak("${vis.appLabel} খুলে দিয়েছি")
+                                main.postDelayed({ overlay.hideStatus() }, 1800)
+                                return
+                            }
+                        }
+                        is VisualOpenResult.StaleFallback -> {
+                            log("↺ ম্যাপে '${vis.reason}' — ডিরেক্ট লঞ্চে যাচ্ছি")
+                        }
+                        VisualOpenResult.NotIndexed -> Unit
+                    }
                 }
+            }
+            var launchedApp = openedVisually
+            if (launchedApp == null) {
+                launchedApp = AppLauncher.tryLaunch(context, resolvedGoal)?.also { app ->
+                    log("📱 $app খুললাম")
+                    history.add("opened app $app directly by package intent")
+                    waitForPackageChange(pkgBeforeAppLaunch, 1800L)
+                    log("📱 এখন screen: ${PilotAccessibilityService.currentPackage}")
+                    if (resumeHistory.isEmpty() && FastLocalPlanner.isOpenOnlyGoal(goal) &&
+                        PilotAccessibilityService.currentPackage != pkgBeforeAppLaunch
+                    ) {
+                        TokenTracker.recordZeroLlmHit(900L)
+                        outcome = "done"
+                        uiStatus("✅ $app খোলা হয়েছে")
+                        log("✅ $app খোলা হয়েছে")
+                        speak("$app খুলে দিয়েছি")
+                        main.postDelayed({ overlay.hideStatus() }, 1800)
+                        return
+                    }
+                }
+            }
+            if (launchedApp != null) {
                 // Fire safe Tier-0 deeplink immediately after app launch when available (skips 2-4 clicks).
                 val launchedPkg = PilotAccessibilityService.currentPackage
                 if (resumeHistory.isEmpty() && launchedPkg != pkgBeforeAppLaunch) {
@@ -828,7 +871,10 @@ class AgentEngine(
                                 if (strip.cachedLabels.isNotEmpty()) {
                                     combinedElems = IconSpriteBuilder.applyHints(combinedElems, strip.cachedLabels)
                                 }
-                                val wantStripCall = IconCandidateSelector.shouldRunSpriteProbe(
+                                val wantStripCall = SkydiveLatencyPolicy.shouldRunBlockingSpriteProbeOnVisionStep(
+                                    isStuck = loopGuard.isStuck,
+                                    lastNoChange = lastNoChange
+                                ) && IconCandidateSelector.shouldRunSpriteProbe(
                                     goal = plan.activeSubgoal ?: goal,
                                     elements = combinedElems,
                                     remainingIcons = IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10),
@@ -858,8 +904,13 @@ class AgentEngine(
                                 }
                             }
                         }
-                        val maxDetailShot = !settings.tokenSaverEnabled || loopGuard.isStuck || lastNoChange ||
-                            usedPlannerThisStep || step == resumeStep || ModelClient.shouldUseHighDetail(combinedElems)
+                        val maxDetailShot = SkydiveLatencyPolicy.shouldUseMaxDetailShot(
+                            tokenSaverEnabled = settings.tokenSaverEnabled,
+                            isStuck = loopGuard.isStuck,
+                            lastNoChange = lastNoChange,
+                            usedPlanner = usedPlannerThisStep,
+                            denseOrTinyScreen = ModelClient.shouldUseHighDetail(combinedElems)
+                        )
                         b64 = ModelClient.screenshotBase64(
                             bitmap,
                             if (blackFrame) emptyList() else combinedElems,
@@ -963,14 +1014,20 @@ class AgentEngine(
                             settings.lanes(), settings.plannerModel, settings.strictVisionRouting
                         )
                     } else {
-                        val fastGroqOk = b64 == null && stepEstimatedChars <= 4_500 && !lastNoChange && !loopGuard.isStuck
+                        val fastGroqOk = SkydiveLatencyPolicy.shouldPreferFastGroqForText(
+                            hasImage = b64 != null,
+                            estimatedChars = stepEstimatedChars,
+                            lastNoChange = lastNoChange,
+                            isStuck = loopGuard.isStuck
+                        )
                         TierLaneSelector.selectWorkerLanes(
                             settings.lanes(), settings.workerModel,
                             requireVision = b64 != null,
                             strictVision = settings.strictVisionRouting,
                             hasImage = b64 != null,
                             estimatedChars = stepEstimatedChars,
-                            preferFastGroqForText = fastGroqOk
+                            preferFastGroqForText = fastGroqOk,
+                            preferFastSpeed = !lastNoChange && !loopGuard.isStuck
                         )
                     }
                     val specBatch = prefetchedPrep?.workerBatch
@@ -1232,7 +1289,11 @@ class AgentEngine(
                             (screenSig != lastVerifySig || verifyRejectCount < 2)
                         if (canVerify) {
                             val liveAfter = a11y.screenElements()
-                            val liveAfterText = liveAfter.joinToString("\n") { it.toPromptLine() }
+                            val liveAfterText = if (settings.tokenSaverEnabled) {
+                                ElementCompressor.compress(liveAfter, goal = goal).text
+                            } else {
+                                liveAfter.joinToString("\n") { it.toPromptLine() }
+                            }
                             val gemKey = settings.geminiKey()
                             val fastDecision = if (gemKey.isNotBlank() && GeminiDecisionClient.isAvailable()) {
                                 GeminiDecisionClient.evaluateDoneCheck(
@@ -1257,21 +1318,34 @@ class AgentEngine(
                                 log("⚡ Decision Verifier (${fastDecision.model}): কাজ সম্পন্ন (${(fastDecision.probability * 100).toInt()}%) • ${fastDecision.elapsedMs}ms")
                             } else {
                                 val verifyCap = if (!blackFrame) CaptureService.instance else null
+                                val verifyMaxDetail = !settings.tokenSaverEnabled || ModelClient.shouldUseHighDetail(liveAfter)
                                 val verifyShot = if (verifyCap != null) {
                                     val needHide = !stealth() || settings.showBubble
                                     if (needHide) overlay.prepareForCapture()
                                     val bmp = verifyCap.captureBitmap()
                                     if (needHide) overlay.restoreAfterCapture()
                                     if (bmp != null) {
-                                        val j = ModelClient.screenshotBase64(bmp, liveAfter, maxDetail = true)
+                                        val j = ModelClient.screenshotBase64(bmp, liveAfter, maxDetail = verifyMaxDetail, goal = goal)
                                         bmp.recycle()
                                         j
                                     } else b64
                                 } else b64
-                                val verdict = ModelClient.verifyGoalCompletion(
-                                    plannerLanes = TierLaneSelector.selectPlannerLanes(
+                                val verifyLanes = if (settings.tokenSaverEnabled && verifyRejectCount == 0) {
+                                    TierLaneSelector.selectWorkerLanes(
+                                        settings.lanes(), settings.workerModel,
+                                        requireVision = verifyShot != null,
+                                        strictVision = settings.strictVisionRouting,
+                                        hasImage = verifyShot != null,
+                                        estimatedChars = liveAfterText.length,
+                                        preferFastSpeed = true
+                                    )
+                                } else {
+                                    TierLaneSelector.selectPlannerLanes(
                                         settings.lanes(), settings.plannerModel, settings.strictVisionRouting
-                                    ),
+                                    )
+                                }
+                                val verdict = ModelClient.verifyGoalCompletion(
+                                    plannerLanes = verifyLanes,
                                     goal = goal,
                                     planBlock = plan.promptBlock(),
                                     screenText = liveAfterText,
@@ -1571,7 +1645,7 @@ class AgentEngine(
                     val ey = ClickPrecisionGuard.normToPx(seg[3], h)
                     val startGlideMs = overlay.animatePointer(sx, sy, fastPath = true)
                     if (startGlideMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(startGlideMs, 0L, fastPath = true))
-                    val sweepMs = overlay.animatePointer(ex, ey, fastPath = true)
+                    val sweepMs = overlay.animatePointer(ex, ey, fastPath = true, isDrag = true)
                     if (sweepMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(sweepMs, 0L, fastPath = true))
                 }
                 val seqBeforeExec = a11y.currentUiSeq()

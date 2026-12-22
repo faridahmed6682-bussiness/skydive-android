@@ -190,7 +190,7 @@ object IntentCommandParser {
 
 /** Direct app opening and Intent shortcuts so common tasks execute in ~0.2s with 0 LLM calls. */
 object AppLauncher {
-    private val aliases: List<Pair<List<String>, String>> = listOf(
+    internal val aliases: List<Pair<List<String>, String>> = listOf(
         listOf("youtube", "ইউটিউব") to "com.google.android.youtube",
         listOf("facebook", "ফেসবুক") to "com.facebook.katana",
         listOf("messenger", "মেসেঞ্জার") to "com.facebook.orca",

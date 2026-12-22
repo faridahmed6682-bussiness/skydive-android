@@ -35,6 +35,8 @@ class MainActivity : ComponentActivity() {
     lateinit var trainingStore: TrainingStore
     private lateinit var macroStore: MacroStore
     private lateinit var skillPackStore: SkillPackStore
+    private lateinit var launcherIndexStore: LauncherIndexStore
+    @Volatile private var scanningLauncher = false
 
     private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
@@ -67,6 +69,7 @@ class MainActivity : ComponentActivity() {
         trainingStore = TrainingStore.get(this)
         macroStore = MacroStore.get(this)
         skillPackStore = SkillPackStore.get(this)
+        launcherIndexStore = LauncherIndexStore(this)
 
         val appCtx = applicationContext
         overlay = retainedOverlay ?: OverlayController(appCtx)
@@ -203,41 +206,80 @@ class MainActivity : ComponentActivity() {
                 "Accessibility চালু নেই।"
             } else {
                 val (w, h) = a11y.realScreenSize()
-                val px = ClickPrecisionGuard.normToPx(x, w)
-                val py = ClickPrecisionGuard.normToPx(y, h)
-                val screenLbl = a11y.nodeTextAt(px, py)
+                val rawPx = ClickPrecisionGuard.normToPx(x, w)
+                val rawPy = ClickPrecisionGuard.normToPx(y, h)
+                val pkg = PilotAccessibilityService.currentPackage
+                val screenLbl = a11y.nodeTextAt(rawPx, rawPy)
                 val safetyLbl = listOf(screenLbl, lbl).filter { it.isNotBlank() }.joinToString(" | ")
-                val displayLbl = screenLbl.ifBlank { lbl }
-                val block = LiveDirectActionGuard.checkTapAllowed(
-                    pkg = PilotAccessibilityService.currentPackage,
+                val focusedPw = a11y.focusedIsPassword()
+                val rawBlock = LiveDirectActionGuard.checkTapAllowed(
+                    pkg = pkg,
                     targetLabel = safetyLbl,
                     approveEveryTap = settings.approveEveryTap,
-                    focusedIsPassword = a11y.focusedIsPassword(),
+                    focusedIsPassword = focusedPw,
                     x = x,
                     y = y
                 )
-                if (block != null) {
-                    appendLog("🛡️ Live 1-hop tap ব্লক: $block")
-                    block
+                if (rawBlock != null) {
+                    appendLog("🛡️ Live 1-hop tap ব্লক: $rawBlock")
+                    rawBlock
                 } else {
-                    if (!settings.stealthExecution && overlay.canDraw()) {
-                        overlay.pointerClick(px, py)
-                    }
-                    val ok = (lbl.length >= 2 && a11y.clickMatchingNode("", lbl, px, py, maxDistPx = 110)) ||
-                        a11y.clickAt(px, py) || run {
+                    val liveElems = a11y.screenElements()
+                    val snapped = LiveTapSnapHelper.snap(x, y, lbl, liveElems)
+                    val finalX = snapped.x
+                    val finalY = snapped.y
+                    val finalPx = ClickPrecisionGuard.normToPx(finalX, w)
+                    val finalPy = ClickPrecisionGuard.normToPx(finalY, h)
+                    val snappedLbl = if (snapped.snapped) a11y.nodeTextAt(finalPx, finalPy) else screenLbl
+                    val postSafetyLbl = listOf(snappedLbl, snapped.matchedLabel, lbl)
+                        .filter { it.isNotBlank() }.distinct().joinToString(" | ")
+                    val postBlock = if (snapped.snapped) {
+                        LiveDirectActionGuard.checkTapAllowed(
+                            pkg = pkg,
+                            targetLabel = postSafetyLbl,
+                            approveEveryTap = settings.approveEveryTap,
+                            focusedIsPassword = focusedPw,
+                            x = finalX,
+                            y = finalY
+                        )
+                    } else null
+                    if (postBlock != null) {
+                        appendLog("🛡️ Live snap নিরাপত্তা ব্লক: $postBlock")
+                        postBlock
+                    } else {
+                        if (snapped.snapped) {
+                            appendLog("🧲 Live স্ন্যাপ: ($x,$y) → ($finalX,$finalY) ${snapped.matchedLabel.take(24)}")
+                        }
+                        if (!settings.stealthExecution && overlay.canDraw()) {
+                            overlay.pointerGlideAndClick(finalPx, finalPy, fastPath = true)
+                        }
+                        val matchLbl = snapped.matchedLabel.ifBlank { lbl }
+                        val touchFirst = TapStrategy.preferTouchGesture(pkg, a11y.isInsideWebViewAt(finalPx, finalPy))
+                        val runTouchTap = {
                             val latch = CountDownLatch(1)
                             var tapped = false
-                            a11y.tap(px.toFloat(), py.toFloat(), longPress = false) { res ->
+                            a11y.tap(finalPx.toFloat(), finalPy.toFloat(), longPress = false) { res ->
                                 tapped = res; latch.countDown()
                             }
                             latch.await(900, TimeUnit.MILLISECONDS)
                             tapped
                         }
-                    if (ok) {
-                        TokenTracker.recordZeroLlmHit(800L)
-                        "ট্যাপ সম্পন্ন (${displayLbl.ifBlank { "$x,$y" }.take(24)})।"
-                    } else {
-                        "ট্যাপ কাজ করেনি — run_phone_task দিয়ে চেষ্টা করতে পারেন।"
+                        val ok = if (touchFirst) {
+                            runTouchTap() ||
+                                (matchLbl.length >= 2 && a11y.clickMatchingNode("", matchLbl, finalPx, finalPy, maxDistPx = 110)) ||
+                                a11y.clickAt(finalPx, finalPy)
+                        } else {
+                            (matchLbl.length >= 2 && a11y.clickMatchingNode("", matchLbl, finalPx, finalPy, maxDistPx = 120)) ||
+                                a11y.clickAt(finalPx, finalPy) ||
+                                runTouchTap()
+                        }
+                        val displayLbl = snappedLbl.ifBlank { snapped.matchedLabel }.ifBlank { lbl }
+                        if (ok) {
+                            TokenTracker.recordZeroLlmHit(800L)
+                            "ট্যাপ সম্পন্ন (${displayLbl.ifBlank { "$finalX,$finalY" }.take(24)})।"
+                        } else {
+                            "ট্যাপ কাজ করেনি — run_phone_task দিয়ে চেষ্টা করতে পারেন।"
+                        }
                     }
                 }
             }
@@ -502,6 +544,66 @@ class MainActivity : ComponentActivity() {
                 startLiveVisionLoop()
             }
             toast(if (checked) "প্রয়োজনমতো Live Vision চালু" else "Live Vision বন্ধ")
+        },
+        onVisualLauncherModeChange = { checked ->
+            settings.visualLauncherMode = checked
+            updateState { it.copy(visualLauncherMode = checked) }
+            val hint = if (checked && launcherIndexStore.count() == 0) {
+                " — আগে 'হোম/ড্রয়ার স্ক্যান' চাপুন"
+            } else ""
+            toast((if (checked) "অফলাইন অ্যাপ-ম্যাপ চালু" else "ডিরেক্ট ইনটেন্ট লঞ্চ (দ্রুততম)") + hint)
+        },
+        onScanLauncherIndex = {
+            val a11yNow = PilotAccessibilityService.instance
+            if (a11yNow == null) {
+                toast("আগে Accessibility চালু করুন")
+            } else if (!scanningLauncher) {
+                scanningLauncher = true
+                updateState { it.copy(scanningLauncher = true, launcherIndexSummary = "স্ক্যান শুরু হচ্ছে…") }
+                appendLog("🗺️ হোম স্ক্রিন ও অ্যাপ ড্রয়ার স্ক্যান শুরু (0 API)…")
+                Thread {
+                    val savedCount = try {
+                        launcherIndexStore.scanLauncher(
+                            a11y = a11yNow,
+                            overlay = overlay,
+                            stealth = settings.stealthExecution,
+                            isCancelled = { !scanningLauncher },
+                            onProgress = { msg ->
+                                runOnUiThread {
+                                    updateState { it.copy(launcherIndexSummary = msg) }
+                                }
+                            }
+                        )
+                    } catch (e: Exception) {
+                        appendLog("❌ স্ক্যান ব্যর্থ: ${e.message}")
+                        0
+                    } finally {
+                        scanningLauncher = false
+                    }
+                    runOnUiThread {
+                        val summary = launcherIndexStore.summary()
+                        appendLog("✅ অফলাইন ম্যাপ সেভ হয়েছে: $savedCount টি অ্যাপ")
+                        toast(if (savedCount > 0) "$savedCount টি অ্যাপ ম্যাপে সেভ হয়েছে" else "কোনো আইকন পাওয়া যায়নি")
+                        updateState {
+                            it.copy(
+                                scanningLauncher = false,
+                                launcherIndexCount = launcherIndexStore.count(),
+                                launcherIndexSummary = summary
+                            )
+                        }
+                    }
+                }.apply { name = "divepilot-launcher-scan"; start() }
+            }
+        },
+        onClearLauncherIndex = {
+            launcherIndexStore.clear()
+            updateState {
+                it.copy(
+                    launcherIndexCount = 0,
+                    launcherIndexSummary = launcherIndexStore.summary()
+                )
+            }
+            toast("অফলাইন অ্যাপ-ম্যাপ মুছে ফেলা হয়েছে")
         },
         onResetTokenStats = {
             TokenTracker.resetAll()
@@ -875,6 +977,10 @@ class MainActivity : ComponentActivity() {
                 workerModel = settings.workerModel,
                 actionChunkingEnabled = settings.actionChunkingEnabled,
                 liveVisionEnabled = settings.liveVisionEnabled,
+                visualLauncherMode = settings.visualLauncherMode,
+                launcherIndexCount = launcherIndexStore.count(),
+                launcherIndexSummary = if (scanningLauncher) uiState.value.launcherIndexSummary else launcherIndexStore.summary(),
+                scanningLauncher = scanningLauncher,
                 availableVisionModels = settings.availableVisionModels(),
                 tokenStats = TokenTracker.snapshot(),
                 groundingEnabled = settings.groundingEnabled,
@@ -923,7 +1029,7 @@ class MainActivity : ComponentActivity() {
                         (pkg.isBlank() || !SpeculativePrefetchPolicy.isSensitivePackage(pkg))
                     val capture = CaptureService.instance
                     if (safe && capture != null) {
-                        val frame = capture.captureLiveFrame(maxWidth = 512, quality = 66)
+                        val frame = capture.captureLiveFrame(maxWidth = 640, quality = 64)
                         if (frame != null && liveVisionGovernor.shouldSendAdaptive(
                                 enabled = settings.liveVisionEnabled,
                                 isLiveActive = liveRef.isActive(),
@@ -970,7 +1076,7 @@ class MainActivity : ComponentActivity() {
             return false
         }
         val capture = CaptureService.instance ?: return false
-        val frame = try { capture.captureLiveFrame(maxWidth = 512, quality = 68) } catch (_: Exception) { null } ?: return false
+        val frame = try { capture.captureLiveFrame(maxWidth = 720, quality = 68) } catch (_: Exception) { null } ?: return false
         return try {
             val b64 = android.util.Base64.encodeToString(frame.jpegBytes, android.util.Base64.NO_WRAP)
             val sent = liveRef.sendVisionFrame(b64, reason)
