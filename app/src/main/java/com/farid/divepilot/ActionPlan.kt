@@ -2,7 +2,7 @@ package com.farid.divepilot
 
 /** One step the vision model wants the phone to take. Coordinates are 0..1000 normalized. */
 data class AgentAction(
-    val action: String,          // tap | long_press | type | swipe | scroll_down | scroll_up | back | home | wait | done | ask | takeover | need_screenshot
+    val action: String,          // tap | long_press | type | swipe | scroll_down | scroll_up | scroll_left | scroll_right | back | home | wait | done | ask | takeover | need_screenshot
     val x: Int = -1,
     val y: Int = -1,
     val x2: Int = -1,
@@ -43,7 +43,8 @@ data class ScreenElement(
 
 object ActionParser {
     private val known = setOf(
-        "tap", "long_press", "type", "enter", "swipe", "scroll_down", "scroll_up",
+        "tap", "long_press", "type", "enter", "swipe",
+        "scroll_down", "scroll_up", "scroll_left", "scroll_right",
         "back", "home", "recents", "wait", "done", "ask", "takeover", "need_screenshot"
     )
 
@@ -58,6 +59,10 @@ object ActionParser {
             "click", "press", "touch" -> "tap"
             "input", "write" -> "type"
             "enter", "submit_search" -> "enter"
+            "scroll down" -> "scroll_down"
+            "scroll up" -> "scroll_up"
+            "scroll left" -> "scroll_left"
+            "scroll right" -> "scroll_right"
             "take_over", "human_takeover" -> "takeover"
             else -> action
         }
@@ -88,7 +93,7 @@ object ActionParser {
      *  - {"action": "...", ..., "next_steps": [ {...}, {...} ]}
      */
     fun parseBatch(raw: String, maxSteps: Int = 3): List<AgentAction> {
-        val cap = maxSteps.coerceIn(1, 4)
+        val cap = maxSteps.coerceIn(1, 10)
         val start = raw.indexOf('{')
         val end = raw.lastIndexOf('}')
         if (start < 0 || end <= start) return emptyList()
@@ -327,6 +332,209 @@ object ActionParser {
     }
 }
 
+/**
+ * Pure Kotlin incremental SSE chunk parser & accumulator for OpenAI-compatible and Gemini
+ * `text/event-stream` responses. Supports early target-ID extraction for zero-delay pointer
+ * glide and stops reading the moment the root JSON action/batch object closes cleanly.
+ */
+object SseStreamParser {
+    private val actionRe = Regex(""""action"\s*:\s*"([a-zA-Z_ ]+)"""")
+    private val idRe = Regex(""""(?:id|target_id|element_id)"\s*:\s*"([a-zA-Z0-9]+)"""")
+    private val sensitiveTrueRe = Regex(""""sensitive"\s*:\s*true\b""", RegexOption.IGNORE_CASE)
+
+    /** Extract text delta from one SSE `data: {...}` JSON payload without Android `org.json`. */
+    fun extractDeltaContent(dataJson: String): String {
+        val trimmed = dataJson.trim()
+        if (trimmed.isEmpty() || trimmed == "[DONE]") return ""
+        // OpenAI / Groq / OpenRouter SSE: choices[0].delta.content
+        findStringPropertyInside(trimmed, "delta", "content")?.let { return it }
+        // Some OpenAI-compat proxies emit choices[0].message.content in SSE
+        findStringPropertyInside(trimmed, "message", "content")?.let { return it }
+        // Gemini native SSE fallback: candidates[0].content.parts[0].text
+        findStringPropertyInside(trimmed, "parts", "text")?.let { return it }
+        return ""
+    }
+
+    /** Extract optional prompt & completion token counts from trailing SSE usage chunk. */
+    fun extractUsageTokens(dataJson: String): Pair<Long, Long>? {
+        val usagePos = dataJson.indexOf("\"usage\"")
+        if (usagePos < 0) return null
+        val slice = dataJson.substring(usagePos)
+        val p = Regex(""""prompt_tokens"\s*:\s*(\d+)""").find(slice)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val c = Regex(""""completion_tokens"\s*:\s*(\d+)""").find(slice)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        return if (p > 0L || c > 0L) p to c else null
+    }
+
+    private fun findStringPropertyInside(json: String, containerKey: String, propKey: String): String? {
+        val keyPat = "\"$containerKey\""
+        var idx = json.indexOf(keyPat)
+        while (idx >= 0) {
+            var pos = idx + keyPat.length
+            while (pos < json.length && json[pos].isWhitespace()) pos++
+            if (pos < json.length && json[pos] == ':') {
+                pos++
+                while (pos < json.length && json[pos].isWhitespace()) pos++
+                if (pos < json.length && (json[pos] == '{' || json[pos] == '[')) {
+                    val container = extractBalancedBlock(json, pos)
+                    if (container.isNotEmpty()) {
+                        readDirectStringProp(container, propKey)?.let { return it }
+                    }
+                }
+            }
+            idx = json.indexOf(keyPat, idx + keyPat.length)
+        }
+        return null
+    }
+
+    private fun extractBalancedBlock(s: String, startPos: Int): String {
+        var i = startPos
+        var depth = 0
+        var inStr = false
+        while (i < s.length) {
+            val c = s[i]
+            if (inStr) {
+                if (c == '\\') { i += 2; continue }
+                if (c == '"') inStr = false
+            } else {
+                when (c) {
+                    '"' -> inStr = true
+                    '{', '[' -> depth++
+                    '}', ']' -> {
+                        depth--
+                        if (depth == 0) return s.substring(startPos, i + 1)
+                    }
+                }
+            }
+            i++
+        }
+        return ""
+    }
+
+    private fun readDirectStringProp(block: String, propKey: String): String? {
+        val pat = "\"$propKey\""
+        var i = block.indexOf(pat)
+        while (i >= 0) {
+            var p = i + pat.length
+            while (p < block.length && block[p].isWhitespace()) p++
+            if (p < block.length && block[p] == ':') {
+                p++
+                while (p < block.length && block[p].isWhitespace()) p++
+                if (p < block.length && block[p] == '"') {
+                    p++
+                    val sb = StringBuilder()
+                    while (p < block.length) {
+                        val c = block[p]
+                        when {
+                            c == '\\' && p + 1 < block.length -> {
+                                when (val next = block[p + 1]) {
+                                    'n' -> sb.append('\n')
+                                    't' -> sb.append('\t')
+                                    'r' -> sb.append('\r')
+                                    '"' -> sb.append('"')
+                                    '\\' -> sb.append('\\')
+                                    '/' -> sb.append('/')
+                                    'u' -> {
+                                        if (p + 6 <= block.length) {
+                                            block.substring(p + 2, p + 6).toIntOrNull(16)
+                                                ?.let { sb.append(it.toChar()) }
+                                            p += 4
+                                        }
+                                    }
+                                    else -> sb.append(next)
+                                }
+                                p += 2
+                            }
+                            c == '"' -> return sb.toString()
+                            else -> { sb.append(c); p++ }
+                        }
+                    }
+                }
+            }
+            i = block.indexOf(pat, i + pat.length)
+        }
+        return null
+    }
+
+    /** Stateful accumulator that extracts early target IDs and detects complete root JSON objects. */
+    class Accumulator(
+        private val onEarlyTargetId: (String) -> Unit = {}
+    ) {
+        private val contentSb = StringBuilder()
+        private var earlyIdFired = false
+        var promptTokens: Long = 0L
+            private set
+        var completionTokens: Long = 0L
+            private set
+        var sawFirstContent: Boolean = false
+            private set
+
+        /** Feed one raw SSE line (or plain text chunk). Returns true once the root JSON object is complete. */
+        fun onSseLine(line: String): Boolean {
+            val trimmed = line.trimStart()
+            if (trimmed.isEmpty() || trimmed.startsWith(":") || trimmed.startsWith("event:")) return false
+            val payload = if (trimmed.startsWith("data:")) trimmed.removePrefix("data:").trim() else return false
+            if (payload == "[DONE]") return true
+            extractUsageTokens(payload)?.let { (p, c) ->
+                if (p > 0L) promptTokens = p
+                if (c > 0L) completionTokens = c
+            }
+            val delta = extractDeltaContent(payload)
+            if (delta.isNotEmpty()) {
+                return appendContent(delta)
+            }
+            return false
+        }
+
+        fun appendContent(delta: String): Boolean {
+            if (!sawFirstContent && delta.any { !it.isWhitespace() }) {
+                sawFirstContent = true
+            }
+            contentSb.append(delta)
+            val snapshot = contentSb.toString()
+            if (!earlyIdFired && !sensitiveTrueRe.containsMatchIn(snapshot)) {
+                val act = actionRe.find(snapshot)?.groupValues?.getOrNull(1)?.lowercase()?.trim()
+                if (act in setOf("tap", "click", "press", "long_press", "type")) {
+                    val rawId = idRe.find(snapshot)?.groupValues?.getOrNull(1)?.trim()?.lowercase()
+                    if (!rawId.isNullOrBlank()) {
+                        earlyIdFired = true
+                        val normalizedId = if (rawId.all { it.isDigit() }) "e$rawId" else rawId
+                        onEarlyTargetId(normalizedId)
+                    }
+                }
+            }
+            return isRootJsonObjectComplete(snapshot)
+        }
+
+        fun text(): String = contentSb.toString()
+
+        private fun isRootJsonObjectComplete(raw: String): Boolean {
+            val start = raw.indexOf('{')
+            if (start < 0) return false
+            var depth = 0
+            var inStr = false
+            var i = start
+            while (i < raw.length) {
+                val c = raw[i]
+                if (inStr) {
+                    if (c == '\\') { i += 2; continue }
+                    if (c == '"') inStr = false
+                } else {
+                    when (c) {
+                        '"' -> inStr = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) return true
+                        }
+                    }
+                }
+                i++
+            }
+            return false
+        }
+    }
+}
+
 /** Approval gate: sensitive actions always need the user's tap before running.
  *  Gated on the TARGET element's real label (hit-tested), not only model prose. */
 object SafetyGate {
@@ -357,7 +565,7 @@ object SafetyGate {
         if (action.action == "type") {
             return secretWords.any { containsWord(hay, it) }
         }
-        if (action.action in setOf("wait", "done", "ask", "scroll_down", "scroll_up", "back", "home", "recents")) {
+        if (action.action in setOf("wait", "done", "ask", "scroll_down", "scroll_up", "scroll_left", "scroll_right", "back", "home", "recents")) {
             return false
         }
         // The real element label is the strongest signal.
@@ -525,6 +733,10 @@ object FastLocalPlanner {
                 AgentAction("scroll_down", reason = "দ্রুত Scroll down")
             g in setOf("scroll up", "উপরে যাও", "উপরে স্ক্রল", "উপরে স্ক্রল করো", "স্ক্রল আপ") ->
                 AgentAction("scroll_up", reason = "দ্রুত Scroll up")
+            g in setOf("scroll left", "বামে যাও", "বামে স্ক্রল", "বামে স্ক্রল করো", "স্ক্রল লেফট") ->
+                AgentAction("scroll_left", reason = "দ্রুত Scroll left")
+            g in setOf("scroll right", "ডানে যাও", "ডানে স্ক্রল", "ডানে স্ক্রল করো", "স্ক্রল রাইট") ->
+                AgentAction("scroll_right", reason = "দ্রুত Scroll right")
             else -> null
         }
     }
@@ -535,5 +747,74 @@ object FastLocalPlanner {
         val words = g.split(Regex("\\s+")).filter { it.isNotBlank() }
         if (words.isEmpty() || words.size > 3) return false
         return followUpKeywords.none { it in g }
+    }
+}
+
+/**
+ * Pure JVM-testable 4-directional swipe geometry calculator (0..1000 normalized).
+ * Keeps horizontal swipes inside 160..840 so Android edge-back system gestures are never triggered,
+ * and honors optional target strip/container bounds or coordinates when supplied.
+ */
+object ScrollGeometry {
+    fun isScrollAction(action: String): Boolean =
+        action in setOf("scroll_down", "scroll_up", "scroll_left", "scroll_right")
+
+    fun computeNormalizedSwipe(
+        action: AgentAction,
+        elements: List<ScreenElement> = emptyList()
+    ): IntArray {
+        if (action.action == "swipe") {
+            return intArrayOf(
+                action.x.coerceIn(20, 980),
+                action.y.coerceIn(20, 980),
+                action.x2.coerceIn(20, 980),
+                action.y2.coerceIn(20, 980)
+            )
+        }
+        val targetEl = if (action.targetId.isNotBlank()) {
+            elements.firstOrNull { it.id.equals(action.targetId, ignoreCase = true) }
+        } else null
+        val bandX = (targetEl?.cx ?: action.x).takeIf { it in 80..920 } ?: 500
+        val bandY = (targetEl?.cy ?: action.y).takeIf { it in 90..910 } ?: 500
+
+        return when (action.action) {
+            "scroll_down" -> {
+                val (y1, y2) = if (targetEl != null && (targetEl.bottom - targetEl.top) >= 260) {
+                    val top = (targetEl.top + 60).coerceIn(120, 420)
+                    val bot = (targetEl.bottom - 60).coerceIn(580, 880)
+                    bot to top
+                } else 740 to 280
+                intArrayOf(bandX, y1, bandX, y2)
+            }
+            "scroll_up" -> {
+                val (y1, y2) = if (targetEl != null && (targetEl.bottom - targetEl.top) >= 260) {
+                    val top = (targetEl.top + 60).coerceIn(120, 420)
+                    val bot = (targetEl.bottom - 60).coerceIn(580, 880)
+                    top to bot
+                } else 280 to 740
+                intArrayOf(bandX, y1, bandX, y2)
+            }
+            // Reveal content further RIGHT -> finger swipes right-to-left (avoiding system edge back).
+            "scroll_right" -> {
+                val xStart = if (targetEl != null && (targetEl.right - targetEl.left) >= 320) {
+                    (targetEl.right - 60).coerceIn(620, 860)
+                } else 820
+                val xEnd = if (targetEl != null && (targetEl.right - targetEl.left) >= 320) {
+                    (targetEl.left + 60).coerceIn(140, 380)
+                } else 180
+                intArrayOf(xStart, bandY, xEnd, bandY)
+            }
+            // Reveal content further LEFT -> finger swipes left-to-right (avoiding system edge back).
+            "scroll_left" -> {
+                val xStart = if (targetEl != null && (targetEl.right - targetEl.left) >= 320) {
+                    (targetEl.left + 60).coerceIn(140, 380)
+                } else 180
+                val xEnd = if (targetEl != null && (targetEl.right - targetEl.left) >= 320) {
+                    (targetEl.right - 60).coerceIn(620, 860)
+                } else 820
+                intArrayOf(xStart, bandY, xEnd, bandY)
+            }
+            else -> intArrayOf(500, 740, 500, 280)
+        }
     }
 }

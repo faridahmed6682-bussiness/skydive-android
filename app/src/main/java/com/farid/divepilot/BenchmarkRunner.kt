@@ -143,6 +143,31 @@ object BenchmarkRunner {
             val child = ScreenElement("e2", "button", "Play", 220, 400, 140, 350, 300, 450)
             val pts = SmartBoundRetryPlanner.generateCandidates(AgentAction("tap", 500, 400, targetId = "e1"), row, listOf(row, child))
             (pts.isNotEmpty() && pts[0].x == 220 && pts[0].y == 400) to "pts=${pts.size}"
+        },
+        Case("CandidateRanker: Bilingual rank & SoM cap") {
+            val elems = (1..30).map { i ->
+                val lbl = if (i == 25) "Settings" else "Feed Item $i"
+                ScreenElement("e$i", "button", lbl, 500, i * 30, 100, i * 30 - 10, 900, i * 30 + 10)
+            }
+            val som = CandidateRanker.selectSoMCandidates(elems, goal = "সেটিংস এ যাও", maxBadges = 18)
+            val hit = CandidateRanker.tryHighConfidenceMatch("সেটিংস এ যাও", null, elems)
+            (som.size == 18 && som.any { it.id == "e25" } && hit?.targetId == "e25") to "som=${som.size} hit=${hit?.targetId}"
+        },
+        Case("SseStreamParser: Early ID & complete JSON") {
+            var early = ""
+            val acc = SseStreamParser.Accumulator { early = it }
+            val d1 = acc.onSseLine("""data: {"choices":[{"delta":{"content":"{\"action\":\"tap\","}}]}""")
+            val d2 = acc.onSseLine("""data: {"choices":[{"delta":{"content":"\"id\":\"e7\"}"}}]}""")
+            val parsed = ActionParser.parse(acc.text())
+            (!d1 && d2 && early == "e7" && parsed?.targetId == "e7") to "early=$early"
+        },
+        Case("StepTelemetry: p50/p95 & accuracy") {
+            val tel = StepTelemetry()
+            listOf(400L, 900L, 1200L, 1500L, 2600L).forEachIndexed { idx, ms ->
+                tel.record(StepTiming(idx + 1, "Worker", 10, 0, ms - 100, 30, 60, ms, isClick = true, firstTapAccurate = idx != 2, isZeroLlm = false))
+            }
+            (tel.p50TotalMs() == 1200L && tel.p95TotalMs() == 2600L && tel.firstTapAccuracyPct() == 80) to
+                "p50=${tel.p50TotalMs()} p95=${tel.p95TotalMs()} acc=${tel.firstTapAccuracyPct()}%"
         }
     )
 

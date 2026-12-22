@@ -576,9 +576,11 @@ class SkydiveSpeedTest {
         val pulse = PointerMotion.ambientPulse(350L)
         assertTrue(pulse in 0f..1f)
 
-        // Click-ready drift guard blocks tap if stopped or uiSeq mutated mid-glide
-        assertFalse(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 10L, stopRequested = false))
-        assertTrue(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 11L, stopRequested = false))
+        // Click-ready drift guard: ignore harmless video/timer ticks unless popup collided or package changed
+        assertFalse(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 10L, stopRequested = false, packageChanged = false, targetCollision = false))
+        assertFalse(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 11L, stopRequested = false, packageChanged = false, targetCollision = false))
+        assertTrue(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 11L, stopRequested = false, packageChanged = false, targetCollision = true))
+        assertTrue(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 10L, stopRequested = false, packageChanged = true, targetCollision = false))
         assertTrue(PointerMotion.shouldAbortBeforeClick(startSeq = 10L, currentSeq = 10L, stopRequested = true))
         assertFalse(PointerMotion.shouldAbortBeforeClick(startSeq = 0L, currentSeq = 5L, stopRequested = false))
     }
@@ -697,6 +699,258 @@ class SkydiveSpeedTest {
         val timerBn = IntentCommandParser.parse("৫ মিনিটের টাইমার দাও")
         assertTrue(timerBn is DirectCommand.SetTimer)
         assertEquals(300, (timerBn as DirectCommand.SetTimer).seconds)
+    }
+
+    @Test fun fourWayScrollSupportedAcrossParserSafetyFastPathAndGeometry() {
+        val left = ActionParser.parse("""{"action":"scroll_left","id":"e2"}""")
+        val right = ActionParser.parse("""{"action":"scroll_right","y":160}""")
+        assertNotNull(left)
+        assertNotNull(right)
+        assertEquals("scroll_left", left!!.action)
+        assertEquals("scroll_right", right!!.action)
+        assertFalse(SafetyGate.needsApproval(left, "বামে স্ক্রল করো"))
+        assertFalse(SafetyGate.needsApproval(right, "ডানে স্ক্রল করো"))
+
+        assertEquals("scroll_left", FastLocalPlanner.matchSingleStep("বামে স্ক্রল করো")?.action)
+        assertEquals("scroll_right", FastLocalPlanner.matchSingleStep("ডানে স্ক্রল করো")?.action)
+        assertEquals("scroll_left", SkydiveFastPath.tryMatch(
+            "scroll left", null, listOf(ScreenElement("e1", "text", "Hello", 500, 500, 100, 400, 900, 600)), emptyList(), false
+        )?.action)
+        assertEquals("scroll_right", SkydiveFastPath.tryMatch(
+            "ডানে যাও", null, listOf(ScreenElement("e1", "text", "Hello", 500, 500, 100, 400, 900, 600)), emptyList(), false
+        )?.action)
+
+        // Geometry keeps horizontal swipes away from system edge-back (<140 / >860) and honors strip Y
+        val stripElems = listOf(
+            ScreenElement("e2", "button", "Reels", 480, 155, 360, 130, 600, 180)
+        )
+        val leftSwipe = ScrollGeometry.computeNormalizedSwipe(left, stripElems)
+        assertTrue(leftSwipe[0] < leftSwipe[2]) // left -> right finger drag reveals left content
+        assertEquals(155, leftSwipe[1])
+        assertEquals(155, leftSwipe[3])
+        assertTrue(leftSwipe[0] >= 140 && leftSwipe[2] <= 860)
+
+        val rightSwipe = ScrollGeometry.computeNormalizedSwipe(right!!, stripElems)
+        assertTrue(rightSwipe[0] > rightSwipe[2]) // right -> left finger drag reveals right content
+        assertEquals(160, rightSwipe[1])
+        assertTrue(rightSwipe[0] <= 860 && rightSwipe[2] >= 140)
+
+        val downSwipe = ScrollGeometry.computeNormalizedSwipe(AgentAction("scroll_down"), stripElems)
+        assertTrue(downSwipe[1] > downSwipe[3])
+        val upSwipe = ScrollGeometry.computeNormalizedSwipe(AgentAction("scroll_up"), stripElems)
+        assertTrue(upSwipe[1] < upSwipe[3])
+
+        // parseBatch honors larger page-wide batches up to 10 actions
+        val batchJson = """{"action":"tap","id":"e1","next_steps":[""" +
+            (2..11).joinToString(",") { """{"action":"tap","id":"e$it"}""" } + "]}"
+        val parsedBatch = ActionParser.parseBatch(batchJson, maxSteps = 10)
+        assertEquals(10, parsedBatch.size)
+    }
+
+    @Test fun actionReflectorDetectsInPlaceMultiRowToggleCountChanges() {
+        // Simulates Facebook People list where "Cancel" and multiple "Add friend" buttons already exist,
+        // and tapping 1 "Add friend" turns it into "Cancel" (unique label set looks identical!).
+        val before = listOf(
+            ScreenElement("e1", "button", "Cancel", 560, 260, 480, 240, 640, 280, context = "Sadiya Afreen"),
+            ScreenElement("e2", "button", "Add friend", 560, 415, 480, 395, 640, 435, context = "Syifa Syahda"),
+            ScreenElement("e3", "button", "Follow", 560, 680, 480, 660, 640, 700, context = "Sadia Rahman"),
+            ScreenElement("e4", "button", "Add friend", 560, 835, 480, 815, 640, 855, context = "Sadia Tasnim Onu")
+        )
+        val after = listOf(
+            ScreenElement("e1", "button", "Cancel", 560, 260, 480, 240, 640, 280, context = "Sadiya Afreen"),
+            ScreenElement("e2", "button", "Cancel", 560, 415, 480, 395, 640, 435, context = "Syifa Syahda"),
+            ScreenElement("e3", "button", "Follow", 560, 680, 480, 660, 640, 700, context = "Sadia Rahman"),
+            ScreenElement("e4", "button", "Add friend", 560, 835, 480, 815, 640, 855, context = "Sadia Tasnim Onu")
+        )
+        val ref = ActionReflector.reflect(
+            AgentAction("tap", 560, 415, targetId = "e2"),
+            "com.facebook.katana", "com.facebook.katana", before, after, executedOk = true
+        )
+        assertEquals(ReflectionVerdict.SMALL_CHANGE, ref.verdict)
+
+        val counter = TaskProgressCounter.fromGoal("20 জনকে Add friend করো")
+        assertTrue(
+            counter.recordAttempt(
+                action = AgentAction("tap", 560, 415, targetId = "e2"),
+                ok = true,
+                noChange = (ref.verdict == ReflectionVerdict.NO_CHANGE),
+                targetLabel = "Add friend",
+                targetContext = "Syifa Syahda",
+                screenSig = "fb_people_1"
+            )
+        )
+        assertEquals(1, counter.completed)
+    }
+
+    @Test fun pageBatchSweeperSelectsExactMatchingButtonsAndRejectsFollowCancelUnsafeOrConditional() {
+        val peopleScreen = listOf(
+            ScreenElement("e1", "button", "Cancel", 560, 260, 480, 240, 640, 280, context = "Sadiya Afreen"),
+            ScreenElement("e2", "button", "Add friend", 560, 415, 480, 395, 640, 435, context = "Syifa Syahda"),
+            ScreenElement("e3", "button", "Cancel", 560, 600, 480, 580, 640, 620, context = "Sadia Islam"),
+            ScreenElement("e4", "button", "Follow", 560, 680, 480, 660, 640, 700, context = "Sadia Rahman"),
+            ScreenElement("e5", "button", "Follow", 560, 760, 480, 740, 640, 780, context = "Saidah Ngasem"),
+            ScreenElement("e6", "button", "Add friend", 560, 835, 480, 815, 640, 855, context = "Sadia Tasnim Onu"),
+            ScreenElement("e7", "button", "Add friend", 560, 965, 480, 945, 640, 985, context = "Sa Dia") // bottom nav edge -> waits for scroll
+        )
+        val goal = "Sadia লিখে সার্চ করে ২০ জনকে Add friend করো"
+        val counter = TaskProgressCounter.fromGoal(goal)
+        val firstTap = AgentAction("tap", 560, 415, targetId = "e2")
+        val seed = PageBatchSweeper.buildSeedIfEligible(
+            goal = goal,
+            pkg = "com.facebook.katana",
+            counter = counter,
+            tappedAction = firstTap,
+            tappedElement = peopleScreen[1],
+            tappedLabel = "Add friend",
+            approveEveryTap = false,
+            hasSensitiveOrPassword = false
+        )
+        assertNotNull(seed)
+        assertEquals(PageBatchSweeper.SweepRole.ADD_FRIEND, seed!!.role)
+        assertTrue(seed.allowAutoScroll)
+
+        val clicked = linkedSetOf(PageBatchSweeper.rowKey(peopleScreen[1]))
+        assertEquals(1, PageBatchSweeper.countVisibleMatches(peopleScreen, seed, clicked))
+        val next = PageBatchSweeper.pickNextTarget(peopleScreen, seed, clicked)
+        assertNotNull(next)
+        assertEquals("e6", next!!.id) // Sadia Tasnim Onu Add friend; NEVER Follow (e4/e5) or Cancel (e1/e3) or edge (e7)
+
+        clicked.add(PageBatchSweeper.rowKey(next))
+        assertNull(PageBatchSweeper.pickNextTarget(peopleScreen, seed, clicked))
+
+        // Follow role must NOT match "6K followers" or "Following" or "Add friend"
+        val followSeed = PageBatchSweeper.SweepSeed(PageBatchSweeper.SweepRole.FOLLOW, "com.instagram.android", "Follow")
+        val followerCountBtn = ScreenElement("e9", "button", "6K followers", 500, 400, 300, 380, 700, 420)
+        assertFalse(PageBatchSweeper.matchesRole(followerCountBtn, followSeed))
+        assertFalse(PageBatchSweeper.matchesRole(peopleScreen[1], followSeed))
+        assertTrue(PageBatchSweeper.matchesRole(peopleScreen[3], followSeed))
+
+        // Conditional per-row filter goal must NOT unlock blind 0-LLM sweeper
+        val condGoal = "যাদের বাসা ঢাকা তাদের ২০ জনকে Add friend করো"
+        assertTrue(PageBatchSweeper.hasRowFilterCondition(condGoal))
+        assertNull(
+            PageBatchSweeper.buildSeedIfEligible(
+                goal = condGoal,
+                pkg = "com.facebook.katana",
+                counter = TaskProgressCounter.fromGoal(condGoal),
+                tappedAction = firstTap,
+                tappedElement = peopleScreen[1],
+                tappedLabel = "Add friend",
+                approveEveryTap = false,
+                hasSensitiveOrPassword = false
+            )
+        )
+
+        // Page-only sweep ("এই পেজের সব Add friend এ ক্লিক করো") works cleanly without auto-scroll
+        val pageGoal = "এই পেজের সব Add friend বাটনে ক্লিক করো"
+        val pageSeed = PageBatchSweeper.buildSeedIfEligible(
+            goal = pageGoal,
+            pkg = "com.facebook.katana",
+            counter = TaskProgressCounter.fromGoal(pageGoal),
+            tappedAction = firstTap,
+            tappedElement = peopleScreen[1],
+            tappedLabel = "Add friend",
+            approveEveryTap = false,
+            hasSensitiveOrPassword = false
+        )
+        assertNotNull(pageSeed)
+        assertFalse(pageSeed!!.allowAutoScroll)
+
+        // Banking package & blocking limit popup must block sweeper immediately
+        assertNull(
+            PageBatchSweeper.buildSeedIfEligible(
+                goal = goal,
+                pkg = "com.bKash.customerapp",
+                counter = counter,
+                tappedAction = firstTap,
+                tappedElement = peopleScreen[1],
+                tappedLabel = "Add friend",
+                approveEveryTap = false,
+                hasSensitiveOrPassword = false
+            )
+        )
+        assertFalse(PageBatchSweeper.hasBlockingPopup(peopleScreen))
+        assertTrue(
+            PageBatchSweeper.hasBlockingPopup(
+                peopleScreen + ScreenElement("e10", "text", "You're temporarily blocked from adding friends", 500, 500, 100, 420, 900, 580)
+            )
+        )
+    }
+
+    @Test fun candidateRankerBilingualPreRankTrimsPromptAndCapsSoMBadges() {
+        val denseScreen = (1..55).map { i ->
+            when (i) {
+                42 -> ScreenElement("e42", "button", "Settings", 900, 910, 820, 880, 980, 940, resId = "btn_settings")
+                43 -> ScreenElement("e43", "button", "Delete account", 500, 920, 300, 890, 700, 950, resId = "btn_delete")
+                else -> ScreenElement("e$i", "button", "Card Item $i", 500, (i * 15).coerceAtMost(850), 80, (i * 15 - 10).coerceAtLeast(40), 920, (i * 15 + 10).coerceAtMost(870))
+            }
+        }
+        val comp = ElementCompressor.compress(denseScreen, goal = "সেটিংস এ যাও")
+        assertTrue(comp.keptCount in 25..34)
+        assertTrue("e42" in comp.text && "Settings" in comp.text)
+
+        val som = CandidateRanker.selectSoMCandidates(denseScreen, goal = "সেটিংস এ যাও", maxBadges = 18)
+        assertEquals(18, som.size)
+        assertTrue(som.any { it.id == "e42" })
+
+        val fastTap = CandidateRanker.tryHighConfidenceMatch("সেটিংস এ যাও", null, denseScreen)
+        assertNotNull(fastTap)
+        assertEquals("e42", fastTap!!.targetId)
+
+        val tied = listOf(
+            ScreenElement("e1", "button", "Profile", 300, 400, 200, 380, 400, 420, context = "Sadia Afreen"),
+            ScreenElement("e2", "button", "Profile", 300, 560, 200, 540, 400, 580, context = "Sadia Rahman")
+        )
+        assertNull(CandidateRanker.tryHighConfidenceMatch("Profile খোলো", null, tied))
+        assertNull(CandidateRanker.tryHighConfidenceMatch("ডিলিট করো", null, denseScreen))
+    }
+
+    @Test fun sseStreamParserExtractsEarlyIdHandlesBatchAndBlocksSensitiveEarlyPreGlide() {
+        val seenIds = ArrayList<String>()
+        val acc = SseStreamParser.Accumulator { seenIds.add(it) }
+        assertFalse(acc.onSseLine(": keep-alive"))
+        assertFalse(acc.onSseLine("event: chunk"))
+        assertFalse(acc.onSseLine("""data: {"choices":[{"delta":{"content":"{\"action\":\"tap\","}}]}"""))
+        assertTrue(seenIds.isEmpty())
+        assertFalse(acc.onSseLine("""data: {"choices":[{"delta":{"content":"\"id\":\"e9\","}}]}"""))
+        assertEquals(listOf("e9"), seenIds)
+        assertTrue(acc.onSseLine("""data: {"choices":[{"delta":{"content":"\"reason\":\"খুঁজি\"}"}}],"usage":{"prompt_tokens":120,"completion_tokens":11}}"""))
+        val parsed = ActionParser.parse(acc.text())
+        assertNotNull(parsed)
+        assertEquals("tap", parsed!!.action)
+        assertEquals("e9", parsed.targetId)
+        assertEquals("খুঁজি", parsed.reason)
+        assertEquals(120L, acc.promptTokens)
+        assertEquals(11L, acc.completionTokens)
+
+        val sensitiveIds = ArrayList<String>()
+        val sensAcc = SseStreamParser.Accumulator { sensitiveIds.add(it) }
+        assertFalse(sensAcc.onSseLine("""data: {"choices":[{"delta":{"content":"{\"sensitive\":true,\"action\":\"tap\",\"id\":\"e3\""}}]}"""))
+        assertTrue(sensAcc.onSseLine("""data: {"choices":[{"delta":{"content":"}"}}]}"""))
+        assertTrue(sensitiveIds.isEmpty())
+
+        val batchAcc = SseStreamParser.Accumulator()
+        assertFalse(batchAcc.onSseLine("""data: {"choices":[{"delta":{"content":"{\"action\":\"tap\",\"id\":\"e1\",\"next_steps\":[{\"action\":\"tap\",\"id\":\"e2\"}"}}]}"""))
+        assertTrue(batchAcc.onSseLine("""data: {"choices":[{"delta":{"content":"]}"}}]}"""))
+        assertEquals(2, ActionParser.parseBatch(batchAcc.text(), maxSteps = 10).size)
+    }
+
+    @Test fun stepTelemetryComputesPercentilesBreakdownAndFirstTapAccuracy() {
+        val telemetry = StepTelemetry()
+        telemetry.record(StepTiming(1, "Skydive", 12, 0, 0, 35, 180, 227, isClick = true, firstTapAccurate = true, isZeroLlm = true))
+        telemetry.record(StepTiming(2, "Worker", 15, 0, 820, 42, 240, 1117, isClick = true, firstTapAccurate = true, isZeroLlm = false))
+        telemetry.record(StepTiming(3, "PageSweep", 0, 0, 0, 28, 190, 218, isClick = true, firstTapAccurate = true, isZeroLlm = true))
+        telemetry.record(StepTiming(4, "Planner", 20, 110, 1950, 50, 420, 2550, isClick = true, firstTapAccurate = false, isZeroLlm = false))
+        telemetry.record(StepTiming(5, "Worker", 14, 0, 740, 30, 150, 934, isClick = false, firstTapAccurate = true, isZeroLlm = false))
+
+        assertEquals(5, telemetry.count)
+        assertEquals(934L, telemetry.p50TotalMs())
+        assertEquals(2550L, telemetry.p95TotalMs())
+        assertEquals(75, telemetry.firstTapAccuracyPct())
+        assertEquals(40, telemetry.zeroLlmPct())
+        assertTrue(telemetry.formatStepBreakdown(telemetry.snapshot()[1]).contains("llm:820"))
+        val summary = telemetry.formatTaskSummaryBn()
+        assertTrue("p50=934ms" in summary && "p95=2550ms" in summary && "75%" in summary)
     }
 }
 

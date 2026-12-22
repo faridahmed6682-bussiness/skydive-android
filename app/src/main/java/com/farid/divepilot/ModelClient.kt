@@ -580,7 +580,9 @@ object ModelClient {
         tokenSaver: Boolean = true,
         requireVision: Boolean = false,
         respectTierOrder: Boolean = false,
-        allowChunking: Boolean = true
+        allowChunking: Boolean = true,
+        minimalFastProtocol: Boolean = false,
+        onEarlyTargetId: (String) -> Unit = {}
     ): List<AgentAction> {
         if (lanes.isEmpty()) throw ModelException("কোনো lane নেই — key বসান বা keyless lane চালু করুন")
         val now = System.currentTimeMillis()
@@ -677,7 +679,9 @@ object ModelClient {
                     if (lane.vision) jpegBase64 else null,
                     tokenSaver = tokenSaver, pairingId = lane.pairingId,
                     allowChunking = allowChunking,
-                    onHeaders = { headers -> recordQuota(lane, headers) }
+                    minimalFastProtocol = minimalFastProtocol,
+                    onHeaders = { headers -> recordQuota(lane, headers) },
+                    onEarlyTargetId = onEarlyTargetId
                 )
                 val first = batch.first()
                 if (first.action == "need_screenshot" && !lane.vision && jpegBase64 != null) {
@@ -733,7 +737,13 @@ object ModelClient {
                         if (lane.vision) jpegBase64 else null,
                         tokenSaver = tokenSaver, pairingId = lane.pairingId,
                         allowChunking = allowChunking,
+                        minimalFastProtocol = minimalFastProtocol,
                         onHeaders = { headers -> recordQuota(lane, headers) },
+                        onEarlyTargetId = { earlyId ->
+                            val shouldEmit = synchronized(winnerLock) { winnerBatch == null } &&
+                                !myCanceled.get() && !isStopped()
+                            if (shouldEmit) onEarlyTargetId(earlyId)
+                        },
                         onCallCreated = { c ->
                             myCallRef.set(c)
                             val shouldAbort = synchronized(winnerLock) { winnerBatch != null } || isStopped()
@@ -893,7 +903,8 @@ object ModelClient {
     fun screenshotBase64(
         bitmap: Bitmap,
         marks: List<ScreenElement> = emptyList(),
-        maxDetail: Boolean = false
+        maxDetail: Boolean = false,
+        goal: String = ""
     ): String {
         val maxW = if (maxDetail) 1280 else 720
         val quality = if (maxDetail) 82 else 72
@@ -901,7 +912,7 @@ object ModelClient {
             val h = (bitmap.height.toFloat() * maxW / bitmap.width).toInt().coerceAtLeast(1)
             Bitmap.createScaledBitmap(bitmap, maxW, h, true)
         } else bitmap
-        val target = if (marks.isNotEmpty()) drawSetOfMarks(scaled, marks) else scaled
+        val target = if (marks.isNotEmpty()) drawSetOfMarks(scaled, marks, goal = goal) else scaled
         val out = ByteArrayOutputStream()
         target.compress(Bitmap.CompressFormat.JPEG, quality, out)
         if (target !== scaled) target.recycle()
@@ -976,16 +987,19 @@ object ModelClient {
         } catch (_: Exception) { false }
     }
 
-    /** Draw sharp numbered Set-of-Marks boxes matching ScreenElement IDs (e1 -> badge "1"). */
-    private fun drawSetOfMarks(src: Bitmap, elements: List<ScreenElement>): Bitmap {
+    /** Draw sharp numbered Set-of-Marks boxes for the top ~18 candidate elements (avoids screen clutter). */
+    private fun drawSetOfMarks(
+        src: Bitmap,
+        elements: List<ScreenElement>,
+        goal: String = "",
+        maxBadges: Int = 18
+    ): Bitmap {
         val canvasBmp = src.copy(Bitmap.Config.ARGB_8888, true) ?: return src
         val canvas = Canvas(canvasBmp)
         val w = canvasBmp.width.toFloat()
         val h = canvasBmp.height.toFloat()
         val scale = (w / 620f).coerceIn(0.9f, 2f)
-        val interactive = elements.filter {
-            it.kind == "button" || it.kind == "input" || it.id.startsWith("v") || it.id.startsWith("o")
-        }.take(110).ifEmpty { elements.take(60) }
+        val interactive = CandidateRanker.selectSoMCandidates(elements, goal = goal, maxBadges = maxBadges)
         val btnStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#D922D3EE"); style = Paint.Style.STROKE; strokeWidth = 1.8f * scale
         }
@@ -1040,23 +1054,38 @@ object ModelClient {
         return canvasBmp
     }
 
-    private fun systemPrompt(compact: Boolean, allowChunking: Boolean = false): String {
-        val chunkCompact = if (allowChunking) "\n- Action Chunking: when 2-5 steps are certain on the current screen (e.g. tap input -> type -> enter, OR tapping multiple visible list buttons like Add Friend / Follow / Like / checkboxes using their distinct \"id\"s), include optional \"next_steps\":[{...},...]. Prefer tapping directly from the list instead of opening each profile unless checking profile details is required. NEVER batch sensitive/delete/pay/OTP/password/scroll-then-tap." else ""
-        val chunkFull = if (allowChunking) "\n- Action Chunking (optional): when 2-5 follow-up actions are certain on the current screen (e.g. tap search box -> type query -> enter, OR clicking multiple visible Add Friend / Follow / Like / checkbox buttons using distinct element \"id\"s), include \"next_steps\":[{...},...] (max 4 extra steps). On list screens, tap action buttons directly without opening each profile unless profile verification (e.g. gender/bio/mutuals) is needed. Abort-on-navigation/popup runs automatically. NEVER batch sensitive, payment, delete, password/OTP, or scroll-before-tap actions." else ""
+    private fun systemPrompt(
+        compact: Boolean,
+        allowChunking: Boolean = false,
+        minimalFast: Boolean = false
+    ): String {
+        val chunkCompact = if (allowChunking) "\n- Action Chunking: when 2-10 steps are certain on the current screen (e.g. tap input -> type -> enter, OR tapping ALL visible matching list buttons like Add Friend / Follow / Like / Subscribe / checkboxes using their distinct \"id\"s), include ALL matching targets in \"next_steps\":[{...},...]. Prefer tapping directly from the list instead of opening each profile unless profile verification is required. NEVER batch sensitive/delete/pay/OTP/password/scroll-then-tap." else ""
+        if (minimalFast) {
+            return """
+DivePilot fast executor. Reply ONE compact JSON only (no prose/fence, OMIT observe/thought):
+{"action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|scroll_left|scroll_right|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","text":"","reason":"","sensitive":false}
+Rules:
+- Put ONLY "action" + "id" (plus "text" for type; "x","y" ONLY if unmarked; "sensitive":true ONLY for pay/money/delete/password/OTP).
+- NEVER repeat FAILED actions. Use {in:context} for duplicate rows. Use scroll_down|scroll_up|scroll_left|scroll_right (add "id"/"y" for horizontal bars).
+- type only into focused fields. done ONLY when entire goal is visibly complete.$chunkCompact
+""".trimIndent()
+        }
+        val chunkFull = if (allowChunking) "\n- Action Chunking (optional): when 2-10 follow-up actions are certain on the current screen (e.g. tap search box -> type query -> enter, OR clicking ALL visible matching Add Friend / Follow / Like / Subscribe / checkbox buttons using distinct element \"id\"s), include \"next_steps\":[{...},...] (max 9 extra steps). On list screens, tap matching buttons directly without opening each profile unless profile verification (e.g. gender/bio/city/mutuals) is needed. Abort-on-navigation/popup runs automatically. NEVER batch sensitive, payment, delete, password/OTP, or scroll-before-tap actions." else ""
         return (if (compact) """
 DivePilot Android agent. Reply ONE JSON only (no prose/fence):
-{"observe":"what is visible & if last step worked","thought":"why this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
+{"observe":"what is visible & if last step worked","thought":"why this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|scroll_left|scroll_right|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"","sensitive":false,"confidence":0.9}
 Elements: "id kind x,y label {in:context} #resId (state)" (b=button,i=input,t=text,v=visual,o=ocr). ALWAYS prefer exact "id" over x,y. Screenshot boxes: cyan/amber=e#, green=v#, violet=o#.
 Rules:
 - First verify last action via observe; NEVER repeat anything listed under FAILED on this screen!
 - Use {in:context} to pick the RIGHT duplicate button (e.g. correct video/chat/row).
+- Scroll in any needed direction: scroll_down|scroll_up|scroll_left|scroll_right (add optional "id" or "y" if scrolling a specific horizontal strip/carousel).
 - NO step limit — finish every sub-step autonomously. Pick best match if multiple. type only into focused field.
 - If [Chat Context] present, match conversation language (Bangla or English) & tone, then tap Send.
 - Never enter password/OTP/PIN; takeover ONLY for login/OTP/CAPTCHA/payment. sensitive=true ONLY for pay/money/delete/uninstall/password/OTP (never for routine message send/reply/like/post).
 - done ONLY when every goal requirement is visibly complete. need_screenshot only in text-only mode.$chunkCompact
 """.trimIndent() else """
 You are DivePilot, a highly accurate autonomous Android phone agent. Coordinates x and y are 0..1000, origin top-left. Reply with ONE JSON object only, no prose, no code fence:
-{"observe":"briefly describe the current screen and whether the previous action succeeded","thought":"brief step reasoning for picking this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","subgoal":"optional active sub-goal","sensitive":false,"confidence":0.9}
+{"observe":"briefly describe the current screen and whether the previous action succeeded","thought":"brief step reasoning for picking this exact target","action":"tap|long_press|type|enter|swipe|scroll_down|scroll_up|scroll_left|scroll_right|back|home|wait|done|ask|takeover|need_screenshot","id":"e1","x":0,"y":0,"x2":0,"y2":0,"text":"","reason":"short Bengali reason","subgoal":"optional active sub-goal","sensitive":false,"confidence":0.9}
 Rules:
 - Screen elements look like [e1 button @ x,y] Label {in: card context} #resourceId (state). Visual fallback elements (OmniParser) look like [v1 button @ x,y] label. On-device OCR fallback elements look like [o1 text @ x,y] text #ocr. ALWAYS prefer returning "id":"e1", "id":"v1", or "id":"o1"; fallback to x,y only for unmarked targets.
 - When a screenshot is attached, cyan/amber numbered boxes match e# IDs (badge "3" = "e3"), green boxes match v# visual IDs, and violet boxes match o# OCR text IDs.
@@ -1066,7 +1095,7 @@ Rules:
 - Pay attention to [Reflection] notes in history — if NO_CHANGE happened, change strategy immediately.
 - When chatting/replying or when [Chat Context] is shown, carefully read previous messages and the other person's latest/running messages, type your reply in NATURAL BANGLA or NATURAL ENGLISH matching the conversation's language and formality (আপনি/তুমি/তুই/casual/formal), and then tap Send / press enter yourself.
 - type: first tap the field in an earlier step; when focused, use type with text. Include id or x,y of the field if listed.
-- swipe: x,y start, x2,y2 end. scroll_down/scroll_up need no coordinates.
+- swipe: x,y start, x2,y2 end. scroll_down|scroll_up|scroll_left|scroll_right need no coordinates (optional "id" or "y" targets a specific horizontal filter bar, carousel, or strip).
 - done: ONLY when the entire goal is visibly achieved; reason says what was achieved in Bengali.
 - ask: ONLY when genuinely ambiguous and impossible to infer safely; reason is the question in Bengali.
 - takeover: ONLY for password, PIN, OTP, 2FA, CAPTCHA, or money payment confirmation; reason tells the user in Bengali what to finish before tapping Resume.
@@ -1088,32 +1117,42 @@ Rules:
         tokenSaver = tokenSaver, pairingId = pairingId, allowChunking = false, onHeaders = onHeaders
     ).first()
 
-    /** Blocking call returning 1..3 actions when [allowChunking] is enabled. */
+    /** Blocking call returning 1..10 actions when [allowChunking] is enabled (SSE streamed when supported). */
     fun nextActionBatch(
         baseUrl: String, apiKey: String, model: String,
         goal: String, history: List<String>, screenText: String, jpegBase64: String?,
         tokenSaver: Boolean = true, pairingId: String = "",
         allowChunking: Boolean = true,
+        minimalFastProtocol: Boolean = false,
+        useStream: Boolean = true,
         onHeaders: (okhttp3.Headers) -> Unit = {},
+        onEarlyTargetId: (String) -> Unit = {},
         onCallCreated: (Call) -> Unit = {}
     ): List<AgentAction> {
         val url = FailoverPolicy.chatCompletionsUrl(baseUrl)
-        val sys = systemPrompt(tokenSaver, allowChunking = allowChunking)
+        val minimalFast = minimalFastProtocol && tokenSaver && jpegBase64 == null
+        val sys = systemPrompt(tokenSaver, allowChunking = allowChunking, minimalFast = minimalFast)
         val userText = buildString {
             append("Goal: ").append(goal).append('\n')
             if (history.isNotEmpty()) {
                 append(if (tokenSaver) "Done:\n" else "Steps already done:\n")
-                val limit = if (tokenSaver) 10 else 16
+                val limit = if (minimalFast) 6 else if (tokenSaver) 10 else 16
                 history.takeLast(limit).forEach { append("- ").append(it).append('\n') }
             }
             if (screenText.isNotBlank()) {
                 append(if (tokenSaver) "UI:\n" else "Screen elements (accessibility, exact centres):\n")
-                append(screenText.take(if (tokenSaver) 4600 else 8000)).append('\n')
+                append(screenText.take(if (minimalFast) 3200 else if (tokenSaver) 4600 else 8000)).append('\n')
             }
             if (jpegBase64 != null) {
                 append(if (tokenSaver) "Image attached. Verify previous step then output ONE JSON." else "Screenshot attached. Output the Verify-Think-Act JSON action now.")
             } else {
-                append(if (tokenSaver) "Text-only. Use UI or need_screenshot. JSON only." else "Fast text-only mode (no screenshot). Use Screen elements above, or reply need_screenshot if visual info is required. Reply with the single JSON action now.")
+                append(
+                    when {
+                        minimalFast -> "Reply minimal JSON now."
+                        tokenSaver -> "Text-only. Use UI or need_screenshot. JSON only."
+                        else -> "Fast text-only mode (no screenshot). Use Screen elements above, or reply need_screenshot if visual info is required. Reply with the single JSON action now."
+                    }
+                )
             }
         }
         val userContent: Any = if (jpegBase64 != null) {
@@ -1129,14 +1168,17 @@ Rules:
         } else {
             userText
         }
+        val wantStream = useStream && pairingId.isBlank()
         val fastReasoning = SkydiveLatencyPolicy.fastReasoningEffort(baseUrl, model)
         val body = JSONObject().apply {
             put("model", model)
             put("temperature", 0)
+            if (wantStream) put("stream", true)
             put("max_tokens", when {
-                jpegBase64 == null && tokenSaver -> if (allowChunking) 300 else 220
-                tokenSaver -> if (allowChunking) 440 else 340
-                else -> 580
+                minimalFast -> if (allowChunking) 320 else 115
+                jpegBase64 == null && tokenSaver -> if (allowChunking) 480 else 220
+                tokenSaver -> if (allowChunking) 600 else 340
+                else -> 760
             })
             if (fastReasoning != null) put("reasoning_effort", fastReasoning)
             put("messages", JSONArray().apply {
@@ -1148,11 +1190,24 @@ Rules:
                 })
             })
         }
-        fun executeRequest(payload: JSONObject): Triple<Int, String, okhttp3.Headers> {
+
+        data class HttpResult(
+            val code: Int,
+            val bodyText: String,
+            val headers: okhttp3.Headers,
+            val streamed: Boolean,
+            val promptTokens: Long = 0L,
+            val completionTokens: Long = 0L
+        )
+
+        fun executeRequest(payload: JSONObject): HttpResult {
             val reqBuilder = Request.Builder()
                 .url(url)
                 .post(payload.toString().toRequestBody(jsonMediaType))
                 .header("X-Title", "DivePilot")
+            if (payload.optBoolean("stream", false)) {
+                reqBuilder.header("Accept", "text/event-stream")
+            }
             FailoverPolicy.requestHeaders(apiKey, pairingId).forEach { (k, v) -> reqBuilder.header(k, v) }
             val client = when {
                 pairingId.isNotBlank() -> testHttpClient // Render free-tier cold start can take >8s
@@ -1164,22 +1219,51 @@ Rules:
             onCallCreated(call)
             return try {
                 call.execute().use { resp ->
-                    Triple(resp.code, resp.body?.string() ?: "", resp.headers)
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    if (resp.code in 200..299 && "text/event-stream" in contentType) {
+                        val acc = SseStreamParser.Accumulator(onEarlyTargetId = onEarlyTargetId)
+                        val reader = resp.body?.charStream()?.buffered()
+                        if (reader != null) {
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (acc.onSseLine(line)) break
+                            }
+                        }
+                        HttpResult(
+                            code = resp.code,
+                            bodyText = acc.text(),
+                            headers = resp.headers,
+                            streamed = true,
+                            promptTokens = acc.promptTokens,
+                            completionTokens = acc.completionTokens
+                        )
+                    } else {
+                        HttpResult(
+                            code = resp.code,
+                            bodyText = resp.body?.string() ?: "",
+                            headers = resp.headers,
+                            streamed = false
+                        )
+                    }
                 }
             } finally {
                 activeCalls.remove(call)
             }
         }
         try {
-            var (code, text, headers) = executeRequest(body)
+            var res = executeRequest(body)
             // Safe fallback if a specific Gemini snapshot rejects reasoning_effort="none".
-            if (code == 400 && fastReasoning != null && text.contains("reasoning", ignoreCase = true)) {
+            if (res.code == 400 && fastReasoning != null && res.bodyText.contains("reasoning", ignoreCase = true)) {
                 body.remove("reasoning_effort")
-                val retryRes = executeRequest(body)
-                code = retryRes.first
-                text = retryRes.second
-                headers = retryRes.third
+                res = executeRequest(body)
             }
+            // Safe fallback if a custom proxy rejects stream=true with 400.
+            if (res.code == 400 && body.optBoolean("stream", false) && res.bodyText.contains("stream", ignoreCase = true)) {
+                body.remove("stream")
+                res = executeRequest(body)
+            }
+            val code = res.code
+            val headers = res.headers
             onHeaders(headers)
             if (code !in 200..299) {
                 val hint = when (code) {
@@ -1192,40 +1276,67 @@ Rules:
                     ?: RateLimitParser.parseDurationMs(headers["x-ratelimit-reset-requests"])
                 throw ModelException("$hint (HTTP $code)", code, retryMs)
             }
-            val root = JSONObject(text)
-            root.optJSONObject("error")?.let { err ->
-                val errMsg = err.optString("message").ifBlank { err.toString() }
-                throw ModelException("Provider error: ${errMsg.take(140)}")
-            }
-            val choices = root.optJSONArray("choices")
-            if (choices == null || choices.length() == 0) {
-                throw ModelException("Model কোনো উত্তর দেয়নি (empty choices)")
-            }
-            val message = choices.getJSONObject(0).optJSONObject("message")
-                ?: throw ModelException("Model-এর উত্তর ফরম্যাট ঠিক নেই")
-            val content = when (val c = message.opt("content")) {
-                is String -> c
-                is JSONArray -> buildString {
-                    for (i in 0 until c.length()) {
-                        val part = c.optJSONObject(i) ?: continue
-                        append(part.optString("text", ""))
-                    }
-                }
-                else -> ""
-            }
-            // Track real API token usage when provided; fallback to char-based estimate.
-            val usage = root.optJSONObject("usage")
+            val content: String
+            val promptTok: Long
+            val completionTok: Long
             val estImg = if (jpegBase64 != null) 258L else 0L
-            val promptTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0L }
-                ?: (TokenTracker.estimateTokens(sys + userText) + estImg)
-            val completionTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0L }
-                ?: TokenTracker.estimateTokens(content)
+            if (res.streamed) {
+                content = res.bodyText
+                if (content.isBlank()) {
+                    throw ModelException("Model কোনো উত্তর দেয়নি (empty SSE stream)")
+                }
+                promptTok = res.promptTokens.takeIf { it > 0L }
+                    ?: (TokenTracker.estimateTokens(sys + userText) + estImg)
+                completionTok = res.completionTokens.takeIf { it > 0L }
+                    ?: TokenTracker.estimateTokens(content)
+            } else {
+                val trimmedBody = res.bodyText.trimStart()
+                if (trimmedBody.startsWith("data:")) {
+                    // Some proxies emit SSE lines even with application/json Content-Type
+                    val acc = SseStreamParser.Accumulator(onEarlyTargetId = onEarlyTargetId)
+                    for (line in res.bodyText.lineSequence()) {
+                        if (acc.onSseLine(line)) break
+                    }
+                    content = acc.text()
+                    promptTok = acc.promptTokens.takeIf { it > 0L }
+                        ?: (TokenTracker.estimateTokens(sys + userText) + estImg)
+                    completionTok = acc.completionTokens.takeIf { it > 0L }
+                        ?: TokenTracker.estimateTokens(content)
+                } else {
+                    val root = JSONObject(res.bodyText)
+                    root.optJSONObject("error")?.let { err ->
+                        val errMsg = err.optString("message").ifBlank { err.toString() }
+                        throw ModelException("Provider error: ${errMsg.take(140)}")
+                    }
+                    val choices = root.optJSONArray("choices")
+                    if (choices == null || choices.length() == 0) {
+                        throw ModelException("Model কোনো উত্তর দেয়নি (empty choices)")
+                    }
+                    val message = choices.getJSONObject(0).optJSONObject("message")
+                        ?: throw ModelException("Model-এর উত্তর ফরম্যাট ঠিক নেই")
+                    content = when (val c = message.opt("content")) {
+                        is String -> c
+                        is JSONArray -> buildString {
+                            for (i in 0 until c.length()) {
+                                val part = c.optJSONObject(i) ?: continue
+                                append(part.optString("text", ""))
+                            }
+                        }
+                        else -> ""
+                    }
+                    val usage = root.optJSONObject("usage")
+                    promptTok = usage?.optLong("prompt_tokens", 0L)?.takeIf { it > 0L }
+                        ?: (TokenTracker.estimateTokens(sys + userText) + estImg)
+                    completionTok = usage?.optLong("completion_tokens", 0L)?.takeIf { it > 0L }
+                        ?: TokenTracker.estimateTokens(content)
+                }
+            }
             TokenTracker.recordCall(promptTok, completionTok)
             if (tokenSaver) {
                 val verbosePromptTok = TokenTracker.estimateTokens(systemPrompt(false))
                 TokenTracker.recordSaved((verbosePromptTok - TokenTracker.estimateTokens(sys)).coerceAtLeast(0L))
             }
-            val batch = if (allowChunking) ActionParser.parseBatch(content, maxSteps = 5)
+            val batch = if (allowChunking) ActionParser.parseBatch(content, maxSteps = 10)
                 else listOfNotNull(ActionParser.parse(content))
             if (batch.isEmpty()) {
                 throw ModelException("Model-এর উত্তর বোঝা যায়নি: ${content.take(120)}")

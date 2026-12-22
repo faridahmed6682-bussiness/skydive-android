@@ -117,10 +117,22 @@ object PointerMotion {
         return ((kotlin.math.sin(t * 5.2) + 1.0) * 0.5).toFloat().coerceIn(0f, 1f)
     }
 
-    /** Click-ready drift guard: abort click if stopped or screen mutated during the brief glide. */
-    fun shouldAbortBeforeClick(startSeq: Long, currentSeq: Long, stopRequested: Boolean): Boolean {
-        if (stopRequested) return true
-        return startSeq > 0L && currentSeq != startSeq
+    /**
+     * Click-ready drift guard:
+     * Abort immediately if stopped or if the app switched mid-glide; if a background UI event
+     * fired (e.g. video timer tick), only abort when the pixel under cursor actually changed
+     * into a different target (unexpected popup/scroll).
+     */
+    fun shouldAbortBeforeClick(
+        startSeq: Long,
+        currentSeq: Long,
+        stopRequested: Boolean,
+        packageChanged: Boolean = false,
+        targetCollision: Boolean = true
+    ): Boolean {
+        if (stopRequested || packageChanged) return true
+        if (startSeq <= 0L || currentSeq == startSeq) return false
+        return targetCollision
     }
 }
 

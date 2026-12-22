@@ -682,7 +682,7 @@ class ProUpgradeTest {
 
     @Test fun benchmarkRunnerPassesAllBuiltInCases() {
         val report = BenchmarkRunner.runAll()
-        assertEquals(23, report.total)
+        assertEquals(26, report.total)
         val failedNames = report.results.filter { !it.passed }.map { "${it.name}: ${it.detail}" }
         assertTrue("Benchmark failures: $failedNames", failedNames.isEmpty())
     }

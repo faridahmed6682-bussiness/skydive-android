@@ -631,7 +631,8 @@ class PilotAccessibilityService : AccessibilityService() {
         val (w, h) = realScreenSize()
         val raw = ArrayList<ScreenElement>()
         val seen = HashSet<String>()
-        for (root in candidateRoots(h)) collect(root, raw, seen, 260, w, h)
+        // Scan up to 420 nodes so bottom toolbars / Send / Confirm CTAs aren't starved by long scroll lists above.
+        for (root in candidateRoots(h)) collect(root, raw, seen, 420, w, h)
         if (raw.isEmpty()) return emptyList()
         // Disambiguate identical actionable labels (e.g. multiple "Play"/"Open"/"Follow" buttons)
         // by preserving parent/sibling context already collected during tree walk, then rank
@@ -718,17 +719,31 @@ class PilotAccessibilityService : AccessibilityService() {
         return flags.joinToString(",")
     }
 
+    private fun combineLabels(vararg rawParts: String?): String {
+        val clean = ArrayList<String>(3)
+        for (raw in rawParts) {
+            val part = raw?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+            if (part.isEmpty()) continue
+            val low = part.lowercase()
+            if (clean.any { it.lowercase() == low || low in it.lowercase() }) continue
+            clean.removeAll { existing -> existing.lowercase() in low }
+            clean.add(part)
+        }
+        if (clean.isEmpty()) return ""
+        return clean.joinToString(" · ").take(84)
+    }
+
     private fun firstDescendantLabel(node: AccessibilityNodeInfo, depth: Int = 0): String {
         if (depth > 2 || node.isPassword) return ""
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             if (child.isPassword) continue
-            val direct = listOfNotNull(
-                child.text?.toString()?.trim(),
-                child.contentDescription?.toString()?.trim(),
-                nodeHint(child)?.trim()
-            ).firstOrNull { !it.isNullOrEmpty() }
-            if (!direct.isNullOrEmpty()) return direct
+            val direct = combineLabels(
+                child.text?.toString(),
+                child.contentDescription?.toString(),
+                nodeHint(child)
+            )
+            if (direct.isNotEmpty()) return direct
             val nested = firstDescendantLabel(child, depth + 1)
             if (nested.isNotEmpty()) return nested
         }
@@ -742,11 +757,11 @@ class PilotAccessibilityService : AccessibilityService() {
         if (out.size >= limit) return
         var nextContext = inheritedContext
         if (!node.isPassword) {
-            val directLabel = listOfNotNull(
-                node.text?.toString()?.trim(),
-                node.contentDescription?.toString()?.trim(),
-                nodeHint(node)?.trim()
-            ).firstOrNull { !it.isNullOrEmpty() }.orEmpty()
+            val directLabel = combineLabels(
+                node.text?.toString(),
+                node.contentDescription?.toString(),
+                nodeHint(node)
+            )
             val resId = shortResId(node.viewIdResourceName)
             val state = nodeState(node)
             val bounds = android.graphics.Rect()

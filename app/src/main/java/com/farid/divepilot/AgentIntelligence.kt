@@ -28,6 +28,17 @@ object ActionReflector {
             if (key.length >= 2) key else null
         }.toSet()
 
+    private fun roleCounts(elements: List<ScreenElement>): Map<String, Int> {
+        val counts = HashMap<String, Int>()
+        for (el in elements) {
+            val raw = el.label.ifBlank { el.resId }.trim().lowercase()
+            if (raw.length < 2) continue
+            val key = "${el.kind}:$raw"
+            counts[key] = (counts[key] ?: 0) + 1
+        }
+        return counts
+    }
+
     private fun stateTokens(elements: List<ScreenElement>): Set<String> =
         elements.mapNotNull { el ->
             val s = el.state.trim().lowercase()
@@ -50,8 +61,8 @@ object ActionReflector {
 
     /**
      * Compare screen state before & after an action with zero extra LLM calls.
-     * Detects package switches, label deltas, focus/checked/selected toggles,
-     * typed input updates, and scroll position shifts.
+     * Detects package switches, label deltas (including multi-row duplicate button toggles),
+     * focus/checked/selected toggles, typed input updates, and scroll position shifts.
      */
     fun reflect(
         action: AgentAction,
@@ -85,6 +96,18 @@ object ActionReflector {
             val next = afterPos[k]
             next != null && (kotlin.math.abs(next.first - pos.first) + kotlin.math.abs(next.second - pos.second) >= 2)
         }
+        var countAdded = 0
+        var countRemoved = 0
+        if (added + removed == 0) {
+            val bCounts = roleCounts(beforeElems)
+            val aCounts = roleCounts(afterElems)
+            val allKeys = bCounts.keys + aCounts.keys
+            for (k in allKeys) {
+                val d = (aCounts[k] ?: 0) - (bCounts[k] ?: 0)
+                if (d > 0) countAdded += d
+                else if (d < 0) countRemoved += -d
+            }
+        }
 
         if (pkgChanged) {
             val shortPkg = afterPkg.substringAfterLast('.')
@@ -96,7 +119,7 @@ object ActionReflector {
                 packageChanged = true
             )
         }
-        if (added + removed == 0 && !stateChanged && shiftedCount < 2) {
+        if (added + removed == 0 && countAdded + countRemoved == 0 && !stateChanged && shiftedCount < 2) {
             return ScreenReflection(
                 verdict = ReflectionVerdict.NO_CHANGE,
                 note = "[Reflection] NO_CHANGE after ${action.action} (${action.targetId.ifBlank { "${action.x},${action.y}" }}). Do NOT repeat the exact same tap; try another control, scroll, or back.",
@@ -105,13 +128,17 @@ object ActionReflector {
                 packageChanged = false
             )
         }
-        if (added + removed == 0 && (stateChanged || shiftedCount >= 2)) {
-            val detail = if (shiftedCount >= 2) "scrolled/shifted ($shiftedCount items)" else "state/focus/toggle updated"
+        if (added + removed == 0 && (countAdded + countRemoved > 0 || stateChanged || shiftedCount >= 2)) {
+            val detail = when {
+                shiftedCount >= 2 -> "scrolled/shifted ($shiftedCount items)"
+                countAdded + countRemoved > 0 -> "in-place list/button count updated (+$countAdded/-$countRemoved)"
+                else -> "state/focus/toggle updated"
+            }
             return ScreenReflection(
                 verdict = ReflectionVerdict.SMALL_CHANGE,
                 note = "[Reflection] SMALL_CHANGE ($detail). Continue toward the next sub-goal.",
-                addedCount = 0,
-                removedCount = 0,
+                addedCount = countAdded,
+                removedCount = countRemoved,
                 packageChanged = false
             )
         }
@@ -467,7 +494,7 @@ class ActionLoopGuard(
             noProgressOnScreenStreak = 0
         }
 
-        if (action.action in setOf("scroll_down", "scroll_up")) {
+        if (action.action in setOf("scroll_down", "scroll_up", "scroll_left", "scroll_right")) {
             if (sameScreen && lastStepNoChange) stuckCount++
             lastSignature = sig
             lastScreenSig = screenSig
@@ -1414,6 +1441,14 @@ object SkydiveFastPath {
         """^(?:scroll\s+up|swipe\s+down|উপরে\s*(?:স্ক্রল|যাও|ওঠো)(?:\s*করো)?)$""",
         RegexOption.IGNORE_CASE
     )
+    private val navScrollLeftRe = Regex(
+        """^(?:scroll\s+left|swipe\s+right|বামে\s*(?:স্ক্রল|যাও|সরাও)(?:\s*করো)?|বাম\s*দিকে\s*(?:স্ক্রল|যাও))$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val navScrollRightRe = Regex(
+        """^(?:scroll\s+right|swipe\s+left|ডানে\s*(?:স্ক্রল|যাও|সরাও)(?:\s*করো)?|ডান\s*দিকে\s*(?:স্ক্রল|যাও))$""",
+        RegexOption.IGNORE_CASE
+    )
     private val explicitActionRe = Regex(
         """(?i)\b(tap|click|press|hit|open|select|go\s+to|switch\s+to)\b|ট্যাপ|ক্লিক|চাপ\s*দাও|চাপো|খোলো|যাও|ট্যাবে|বাটনে|আইকনে"""
     )
@@ -1518,6 +1553,12 @@ object SkydiveFastPath {
             }
             navScrollUpRe.matches(query) -> {
                 return AgentAction("scroll_up", reason = "উপরে স্ক্রল", confidence = 0.95)
+            }
+            navScrollLeftRe.matches(query) -> {
+                return AgentAction("scroll_left", reason = "বামে স্ক্রল", confidence = 0.95)
+            }
+            navScrollRightRe.matches(query) -> {
+                return AgentAction("scroll_right", reason = "ডানে স্ক্রল", confidence = 0.95)
             }
         }
 
@@ -2462,7 +2503,304 @@ object UserMemoryStore {
         s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
 }
 
+/**
+ * Pure JVM-testable Universal Page-Wide Batch Click Sweeper.
+ * Once a repetitive/list button tap is verified (e.g. Facebook "Add friend", Instagram "Follow",
+ * YouTube "Subscribe", post "Like", or explicit "this page all ..." goal) and there is NO per-row
+ * profile-filtering condition, sweeps all visible matching buttons on screen at 0 extra LLM calls
+ * without confusing neighboring buttons like "Follow" or "Cancel", then safely triggers page scrolls.
+ */
+object PageBatchSweeper {
+    enum class SweepRole {
+        ADD_FRIEND,
+        FOLLOW,
+        LIKE,
+        SUBSCRIBE,
+        GENERIC_BUTTON
+    }
 
+    data class SweepSeed(
+        val role: SweepRole,
+        val pkg: String,
+        val targetLabel: String,
+        val targetResId: String = "",
+        val allowAutoScroll: Boolean = true
+    )
 
+    private val rowFilterRe = Regex(
+        """(?i)\b(only|whose|who\s+(?:live|have|work|study|are)|living\s+in|lives\s+in|from\s+[a-z]{3,}|mutual|verified|followers|following|bio|open\s+profile|check\s+profile)\b|যাদের|যার|শুধু|কেবল|ঢাকায়|ঢাকায়|বাসা|থাকে|পড়ে|পড়ে|মিউচুয়াল|মিউচুয়াল|ভেরিফায়েড|ভেরিফাইড|প্রোফাইল\s*দেখে|চেক\s*করে|দেখে\s*দেখে"""
+    )
+    private val currentPageOnlyRe = Regex(
+        """(?i)\b(this\s+page|current\s+page|this\s+screen|all\s+visible|all\s+on\s+page|every\s+visible)\b|এই\s*পেজ(?:ে|ের)|এই\s*স্ক্রিন(?:ে|ের)|এখনকার\s*সব|সামনে\s*যত|সবগুলোতে|সবগুলোয়|সব\s*বাটনে"""
+    )
+    private val blockedButtonWords = listOf(
+        "delete", "remove", "block", "report", "pay", "payment", "buy", "purchase", "order",
+        "send money", "transfer", "uninstall", "logout", "sign out", "cancel", "requested",
+        "unfollow", "unlike", "unsubscribe", "following", "subscribed", "liked", "unfriend",
+        "decline", "password", "otp", "pin", "টাকা", "পেমেন্ট", "মুছ", "ডিলিট", "বাতিল", "ব্লক"
+    )
+    private val popupAlertPhrases = listOf(
+        "limit reached", "temporarily blocked", "you can't use this feature", "try again later",
+        "suspicious activity", "verify your identity", "security check", "captcha",
+        "account suspended", "action blocked", "limit exceeded", "সীমা শেষ", "আবার চেষ্টা করুন", "যাচাই করুন"
+    )
+    private val nonWordRe = Regex("""[^\p{L}\p{M}\p{N}\s]+""")
+    private val wsRe = Regex("""\s+""")
 
+    private fun norm(raw: String): String =
+        wsRe.replace(nonWordRe.replace(raw.lowercase(), " "), " ").trim()
 
+    fun hasRowFilterCondition(goal: String): Boolean =
+        goal.isNotBlank() && rowFilterRe.containsMatchIn(goal)
+
+    fun isCurrentPageOnlyGoal(goal: String): Boolean =
+        goal.isNotBlank() && currentPageOnlyRe.containsMatchIn(goal)
+
+    fun roleFromCounterKind(kind: CounterActionKind): SweepRole? = when (kind) {
+        CounterActionKind.ADD_FRIEND -> SweepRole.ADD_FRIEND
+        CounterActionKind.FOLLOW -> SweepRole.FOLLOW
+        CounterActionKind.LIKE -> SweepRole.LIKE
+        CounterActionKind.SUBSCRIBE -> SweepRole.SUBSCRIBE
+        else -> null
+    }
+
+    fun buildSeedIfEligible(
+        goal: String,
+        pkg: String,
+        counter: TaskProgressCounter,
+        tappedAction: AgentAction,
+        tappedElement: ScreenElement?,
+        tappedLabel: String,
+        approveEveryTap: Boolean,
+        hasSensitiveOrPassword: Boolean
+    ): SweepSeed? {
+        if (approveEveryTap || hasSensitiveOrPassword) return null
+        if (pkg.isBlank() || SpeculativePrefetchPolicy.isSensitivePackage(pkg)) return null
+        if (AppPolicyStore.requiresEveryTapApproval(pkg)) return null
+        if (tappedAction.action != "tap" || tappedAction.sensitive) return null
+        if (hasRowFilterCondition(goal)) return null
+
+        val effectiveLabel = (tappedElement?.label?.takeIf { it.isNotBlank() } ?: tappedLabel).trim()
+        val effectiveResId = tappedElement?.resId.orEmpty().trim()
+        val pageOnly = isCurrentPageOnlyGoal(goal) && !counter.isTracking
+
+        val role: SweepRole = when {
+            counter.isTracking -> {
+                val spec = counter.spec ?: return null
+                if (!counter.matchesTargetAction(tappedAction, effectiveLabel, tappedElement?.context.orEmpty())) {
+                    return null
+                }
+                roleFromCounterKind(spec.kind) ?: return null
+            }
+            pageOnly -> {
+                val low = effectiveLabel.lowercase()
+                when {
+                    "add friend" in low || "friend request" in low || "অ্যাড ফ্রেন্ড" in low -> SweepRole.ADD_FRIEND
+                    "follow" in low && "following" !in low && "unfollow" !in low -> SweepRole.FOLLOW
+                    "subscribe" in low && "subscribed" !in low -> SweepRole.SUBSCRIBE
+                    "like" in low && "liked" !in low && "unlike" !in low -> SweepRole.LIKE
+                    effectiveLabel.length in 2..28 &&
+                        blockedButtonWords.none { it in low } &&
+                        !SafetyGate.needsApproval(tappedAction, goal, effectiveLabel) -> SweepRole.GENERIC_BUTTON
+                    else -> return null
+                }
+            }
+            else -> return null
+        }
+
+        // Confirm the tapped button itself passes our strict role matcher before unlocking 0-LLM sweeps.
+        if (tappedElement != null && !matchesRoleInternal(tappedElement, role, effectiveLabel, effectiveResId, checkViewport = false)) {
+            return null
+        }
+        return SweepSeed(
+            role = role,
+            pkg = pkg,
+            targetLabel = effectiveLabel,
+            targetResId = effectiveResId,
+            allowAutoScroll = !pageOnly && counter.isTracking
+        )
+    }
+
+    fun matchesRole(el: ScreenElement, seed: SweepSeed): Boolean =
+        matchesRoleInternal(el, seed.role, seed.targetLabel, seed.targetResId, checkViewport = true)
+
+    private fun matchesRoleInternal(
+        el: ScreenElement,
+        role: SweepRole,
+        seedLabel: String,
+        seedResId: String,
+        checkViewport: Boolean
+    ): Boolean {
+        if (el.kind != "button") return false
+        if (el.state.contains("disabled", ignoreCase = true)) return false
+        if (el.state.contains("password", ignoreCase = true)) return false
+        if (checkViewport) {
+            if (el.cx !in 40..960 || el.cy !in 85..935) return false
+            if ((el.bottom - el.top) < 14 || (el.right - el.left) < 24) return false
+        }
+        val nLabel = norm(el.label)
+        if (nLabel.length < 2) return false
+        if (blockedButtonWords.any { bw ->
+                if (bw.all { it.code < 128 }) Regex("""(?<![a-z])${Regex.escape(bw)}(?![a-z])""").containsMatchIn(nLabel)
+                else bw in nLabel
+            }
+        ) {
+            return false
+        }
+        return when (role) {
+            SweepRole.ADD_FRIEND -> {
+                if ("follow" in nLabel || "message" in nLabel || "poke" in nLabel || "invite" in nLabel) return false
+                nLabel == "add friend" ||
+                    "add friend" in nLabel ||
+                    "friend request" in nLabel ||
+                    "অ্যাড ফ্রেন্ড" in nLabel ||
+                    "এ্যাড ফ্রেন্ড" in nLabel ||
+                    "ফ্রেন্ড রিকোয়েস্ট" in nLabel ||
+                    (nLabel == "add" && (norm(seedLabel) == "add" || (seedResId.isNotBlank() && el.resId.equals(seedResId, true))))
+            }
+            SweepRole.FOLLOW -> {
+                if ("add friend" in nLabel || "follower" in nLabel || "followers" in nLabel || "following" in nLabel) return false
+                nLabel == "follow" || nLabel == "follow back" || nLabel == "ফলো" || nLabel == "ফলো করুন" ||
+                    nLabel.startsWith("follow ")
+            }
+            SweepRole.LIKE -> {
+                if ("likes" in nLabel || "liked" in nLabel || "unlike" in nLabel || "dislike" in nLabel ||
+                    "comment" in nLabel || "share" in nLabel
+                ) return false
+                nLabel == "like" || nLabel == "react" || nLabel == "লাইক"
+            }
+            SweepRole.SUBSCRIBE -> {
+                if ("subscribed" in nLabel || "subscribers" in nLabel || "unsubscribe" in nLabel) return false
+                nLabel == "subscribe" || nLabel == "সাবস্ক্রাইব"
+            }
+            SweepRole.GENERIC_BUTTON -> {
+                val nSeed = norm(seedLabel)
+                if (nSeed.length < 2) return false
+                if (seedResId.isNotBlank() && el.resId.isNotBlank() && !el.resId.equals(seedResId, ignoreCase = true)) {
+                    return false
+                }
+                nLabel == nSeed || ClickPrecisionGuard.labelsCompatible(seedLabel, el.label)
+            }
+        }
+    }
+
+    fun hasBlockingPopup(elements: List<ScreenElement>): Boolean {
+        return elements.any { el ->
+            val txt = "${el.label} ${el.context}".lowercase()
+            popupAlertPhrases.any { it in txt }
+        }
+    }
+
+    fun rowKey(el: ScreenElement): String {
+        val ctx = el.context.trim().lowercase()
+        return if (ctx.length >= 2) "ctx:$ctx" else "pos:${norm(el.label)}@${el.cy / 30}"
+    }
+
+    fun pickNextTarget(
+        elements: List<ScreenElement>,
+        seed: SweepSeed,
+        clickedRowKeys: Set<String>
+    ): ScreenElement? = elements
+        .asSequence()
+        .filter { matchesRole(it, seed) && rowKey(it) !in clickedRowKeys }
+        .sortedWith(compareBy<ScreenElement> { it.cy }.thenBy { it.cx })
+        .firstOrNull()
+
+    fun countVisibleMatches(
+        elements: List<ScreenElement>,
+        seed: SweepSeed,
+        clickedRowKeys: Set<String>
+    ): Int = elements.count { matchesRole(it, seed) && rowKey(it) !in clickedRowKeys }
+}
+
+/** Per-step phase latency & click-accuracy record for real p50/p95 telemetry. */
+data class StepTiming(
+    val step: Int,
+    val tier: String,
+    val treeMs: Long,
+    val shotMs: Long,
+    val llmMs: Long,
+    val dispatchMs: Long,
+    val settleMs: Long,
+    val totalMs: Long,
+    val isClick: Boolean,
+    val firstTapAccurate: Boolean,
+    val isZeroLlm: Boolean
+)
+
+/**
+ * Pure JVM-testable rolling step telemetry collecting per-phase latency (`tree`, `shot`, `llm`,
+ * `act`, `settle`), exact `p50` / `p95` step completion times, 0-LLM ratio, and first-tap accuracy.
+ */
+class StepTelemetry {
+    private val items = ArrayList<StepTiming>()
+
+    @Synchronized fun record(metric: StepTiming) {
+        items.add(metric)
+    }
+
+    @Synchronized fun snapshot(): List<StepTiming> = items.toList()
+
+    val count: Int @Synchronized get() = items.size
+
+    @Synchronized fun p50TotalMs(): Long = percentile(items.map { it.totalMs }.sorted(), 50)
+
+    @Synchronized fun p95TotalMs(): Long = percentile(items.map { it.totalMs }.sorted(), 95)
+
+    @Synchronized fun avgLlmMs(): Long {
+        val llm = items.filter { !it.isZeroLlm && it.llmMs > 0L }
+        return if (llm.isEmpty()) 0L else llm.sumOf { it.llmMs } / llm.size
+    }
+
+    @Synchronized fun clickStepsCount(): Int = items.count { it.isClick }
+
+    @Synchronized fun firstTapAccurateCount(): Int = items.count { it.isClick && it.firstTapAccurate }
+
+    @Synchronized fun firstTapAccuracyPct(): Int {
+        val clicks = items.count { it.isClick }
+        if (clicks == 0) return 100
+        val ok = items.count { it.isClick && it.firstTapAccurate }
+        return (ok * 100) / clicks
+    }
+
+    @Synchronized fun zeroLlmPct(): Int {
+        if (items.isEmpty()) return 0
+        val z = items.count { it.isZeroLlm }
+        return (z * 100) / items.size
+    }
+
+    fun formatStepBreakdown(m: StepTiming): String {
+        val parts = ArrayList<String>(5)
+        if (m.treeMs > 0L) parts.add("tree:${m.treeMs}")
+        if (m.shotMs > 0L) parts.add("shot:${m.shotMs}")
+        if (m.llmMs > 0L) parts.add("llm:${m.llmMs}")
+        if (m.dispatchMs > 0L) parts.add("act:${m.dispatchMs}")
+        if (m.settleMs > 0L) parts.add("settle:${m.settleMs}")
+        return "⏱️ [${m.tier} ${m.totalMs}ms = ${parts.joinToString("+")}]"
+    }
+
+    @Synchronized fun formatTaskSummaryBn(): String {
+        if (items.isEmpty()) return ""
+        val p50 = p50TotalMs()
+        val p95 = p95TotalMs()
+        val clicks = clickStepsCount()
+        val acc = firstTapAccuracyPct()
+        val zPct = zeroLlmPct()
+        return buildString {
+            append("📊 স্পিড রিপোর্ট (${items.size} ধাপ): ")
+            append("p50=${p50}ms · p95=${p95}ms")
+            if (clicks > 0) append(" · ১ম ক্লিক নির্ভুলতা=${acc}% ($clicks)")
+            append(" · 0-LLM=${zPct}%")
+        }
+    }
+
+    companion object {
+        fun percentile(sortedAsc: List<Long>, pct: Int): Long {
+            if (sortedAsc.isEmpty()) return 0L
+            val clamped = pct.coerceIn(0, 100)
+            val idx = (((clamped / 100.0) * sortedAsc.size).let { kotlin.math.ceil(it).toInt() } - 1)
+                .coerceIn(0, sortedAsc.size - 1)
+            return sortedAsc[idx]
+        }
+    }
+}

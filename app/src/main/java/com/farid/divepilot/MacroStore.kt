@@ -9,7 +9,7 @@ import java.io.File
  * in milliseconds with zero LLM calls (while still running SafetyGate on every step).
  */
 data class MacroStep(
-    val action: String,          // tap | long_press | type | enter | swipe | scroll_down | scroll_up | back | home
+    val action: String,          // tap | long_press | type | enter | swipe | scroll_down | scroll_up | scroll_left | scroll_right | back | home
     val x: Int = -1,
     val y: Int = -1,
     val x2: Int = -1,
@@ -292,7 +292,8 @@ class MacroRecorder(private val goal: String) {
     private var tainted = false
     private val sensitivePackages = listOf("bkash", "nagad", "rocket", "bank", "wallet", "pay")
     private val recordableActions = setOf(
-        "tap", "long_press", "type", "enter", "swipe", "scroll_down", "scroll_up", "back", "home"
+        "tap", "long_press", "type", "enter", "swipe",
+        "scroll_down", "scroll_up", "scroll_left", "scroll_right", "back", "home"
     )
 
     /**

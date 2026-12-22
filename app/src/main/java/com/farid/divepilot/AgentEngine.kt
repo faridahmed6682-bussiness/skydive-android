@@ -117,6 +117,15 @@ class AgentEngine(
             ModelClient.prewarmEndpoints(prewarmLanes.map { it.baseUrl })
         }
         val macroRecorder = if (resumeHistory.isEmpty() && settings.macrosEnabled) MacroRecorder(goal) else null
+        val telemetry = StepTelemetry()
+        var telemetrySummaryLogged = false
+        fun emitTelemetrySummaryOnce() {
+            if (!telemetrySummaryLogged && telemetry.count > 0) {
+                telemetrySummaryLogged = true
+                val report = telemetry.formatTaskSummaryBn()
+                if (report.isNotBlank()) log(report)
+            }
+        }
         TokenTracker.resetTask()
         try {
             if (resumeHistory.isNotEmpty()) {
@@ -315,6 +324,9 @@ class AgentEngine(
             var verifyRejectCount = 0
             var lastVerifySig = ""
             var handedOffScreen: HandedOffScreen? = null
+            var activeSweepSeed: PageBatchSweeper.SweepSeed? = null
+            val sweptRowKeys = LinkedHashSet<String>()
+            var emptySweepScrolls = 0
             var step = resumeStep
             while (!stopRequested) {
                 currentStep = step
@@ -338,6 +350,9 @@ class AgentEngine(
                 if (steers.isNotEmpty()) {
                     prefetcher.cancel()
                     handedOffScreen = null
+                    activeSweepSeed = null
+                    sweptRowKeys.clear()
+                    emptySweepScrolls = 0
                     steers.forEach { st ->
                         history.add("USER VOICE STEERING (HIGHEST PRIORITY): $st")
                         log("🧭 Steering প্রয়োগ হচ্ছে: $st")
@@ -347,6 +362,7 @@ class AgentEngine(
                     notifyStep(step, 0, goal, "নির্দেশ বদলানো হচ্ছে…")
                 }
 
+                val tStepStart = System.currentTimeMillis()
                 val beforePkg = PilotAccessibilityService.currentPackage
                 val liveSeqNow = a11y.currentUiSeq()
                 val reusedFrame = handedOffScreen?.takeIf {
@@ -361,6 +377,7 @@ class AgentEngine(
                 val screenElems = reusedFrame?.elements ?: a11y.screenElements()
                 val richTree = TreePolicy.isRichTree(screenElems)
                 val screenSig = reusedFrame?.screenSig ?: TrainingContext.signature(screenElems)
+                val treeMs = (System.currentTimeMillis() - tStepStart).coerceAtLeast(0L)
                 val contentApp = TreePolicy.isContentDependentPackage(beforePkg)
                 val wantScreenshot = TreePolicy.shouldCaptureScreenshot(
                     richTree = richTree,
@@ -388,12 +405,62 @@ class AgentEngine(
                 var combinedElems: List<ScreenElement> = screenElems
                 var usedLane = ""
                 var usedMs = 0L
+                var shotMs = 0L
 
                 val fastStartMs = System.currentTimeMillis()
                 val fastCacheGoal = plan.activeSubgoal?.takeIf { it.isNotBlank() } ?: goal
                 var activeTier0SkillId: String? = null
                 var activeTier0Rule: SkillRule? = null
-                val fastCandidate = if (!usedPlannerThisStep && !lastNoChange &&
+                val sweepSeedNow = activeSweepSeed
+                val sweepAbort = sweepSeedNow != null && (
+                    beforePkg != sweepSeedNow.pkg ||
+                        PageBatchSweeper.hasBlockingPopup(screenElems) ||
+                        taskCounter.isComplete ||
+                        AppPolicyStore.requiresEveryTapApproval(beforePkg)
+                    )
+                if (sweepAbort) {
+                    activeSweepSeed = null
+                    if (!taskCounter.isComplete && beforePkg == sweepSeedNow?.pkg &&
+                        PageBatchSweeper.hasBlockingPopup(screenElems)
+                    ) {
+                        forcePlannerNext = true
+                        forceScreenshot = CaptureService.instance != null
+                        log("🛡️ পপআপ/সীমা সতর্কতা — AI মোডে যাচাই করছি")
+                    }
+                }
+                val activeSweepNow = activeSweepSeed
+                val sweepFastCandidate = if (activeSweepNow != null &&
+                    !usedPlannerThisStep &&
+                    !lastNoChange &&
+                    !taskCounter.isComplete
+                ) {
+                    val nextTarget = PageBatchSweeper.pickNextTarget(screenElems, activeSweepNow, sweptRowKeys)
+                    if (nextTarget != null) {
+                        AgentAction(
+                            action = "tap",
+                            x = nextTarget.cx,
+                            y = nextTarget.cy,
+                            targetId = nextTarget.id,
+                            reason = "⚡ PageSweep: ${nextTarget.label.take(22)} (${nextTarget.context.ifBlank { nextTarget.id }.take(18)})",
+                            confidence = 0.97
+                        )
+                    } else if (activeSweepNow.allowAutoScroll && taskCounter.remaining > 0 && emptySweepScrolls < 2) {
+                        AgentAction(
+                            action = "scroll_down",
+                            reason = "⚡ PageSweep পরবর্তী পাতা স্ক্রল",
+                            confidence = 0.95
+                        )
+                    } else {
+                        activeSweepSeed = null
+                        if (!taskCounter.isComplete && !PageBatchSweeper.isCurrentPageOnlyGoal(goal)) {
+                            forcePlannerNext = true
+                            history.add("[PageSweep] Visible list finished after scrolling; try scroll_up/scroll_left/scroll_right, switch tabs, or search next query.")
+                        }
+                        null
+                    }
+                } else null
+
+                val fastCandidate = sweepFastCandidate ?: if (!usedPlannerThisStep && !lastNoChange &&
                     !taskCounter.isTracking
                 ) {
                     val directHit = SkydiveFastPath.tryMatch(
@@ -423,6 +490,12 @@ class AgentEngine(
                         goal = fastCacheGoal,
                         liveElements = screenElems,
                         recentHistory = history
+                    ) ?: CandidateRanker.tryHighConfidenceMatch(
+                        goal = goal,
+                        activeSubgoal = plan.activeSubgoal,
+                        elements = screenElems,
+                        recentHistory = history,
+                        lastNoChange = lastNoChange
                     )
                     resolved?.takeUnless { cand ->
                         blacklist.isBlacklisted(screenSig, cand)
@@ -437,6 +510,8 @@ class AgentEngine(
                     val isCacheHit = fastCandidate.reason.startsWith("⚡ ActionCache")
                     val isSkillHit = fastCandidate.reason.startsWith("⚡ SkillExec")
                     val isAutoTier0Hit = fastCandidate.reason.startsWith("⚡ AutoTier0")
+                    val isSweepHit = fastCandidate.reason.startsWith("⚡ PageSweep")
+                    val isRankHit = fastCandidate.reason.startsWith("⚡ দ্রুত র‍্যাংক")
                     if (!isSkillHit) {
                         activeTier0SkillId = null
                         activeTier0Rule = null
@@ -451,27 +526,37 @@ class AgentEngine(
                         listOf(fastCandidate)
                     }
                     usedLane = when {
+                        isSweepHit -> "PageSweep (0 LLM)"
                         isCacheHit -> "ActionCache (0 LLM)"
                         isSkillHit && rawBatch.size > 1 -> "SkillExec Batch (0 LLM)"
                         isSkillHit -> "SkillExec Tier-0 (0 LLM)"
                         isAutoTier0Hit -> "AutoTier0 (0 LLM)"
+                        isRankHit -> "CandidateRanker (0 LLM)"
                         else -> "Skydive FastPath (0 LLM)"
                     }
                     usedMs = (System.currentTimeMillis() - fastStartMs).coerceAtLeast(1L)
                     plannerTier = when {
+                        isSweepHit -> "PageSweep"
                         isCacheHit -> "ActionCache"
                         isSkillHit -> "SkillExec"
                         isAutoTier0Hit -> "AutoTier0"
+                        isRankHit -> "RankFast"
                         else -> "Skydive"
                     }
                     TokenTracker.recordZeroLlmHit(850L)
-                    uiStatus("⚡ ${fastCandidate.reason.take(26)}", showStop = true)
+                    uiStatus(
+                        if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}"
+                        else "⚡ ${fastCandidate.reason.take(26)}",
+                        showStop = true
+                    )
                     notifyStep(
                         step, 0, goal,
                         when {
+                            isSweepHit -> if (taskCounter.isTracking) "🔢 ${taskCounter.completed}/${taskCounter.targetCount} • পেজ সুইপ" else "⚡ পেজ সুইপ (0 LLM)"
                             isCacheHit -> "⚡ ActionCache ক্লিক"
                             isSkillHit -> "⚡ স্কিল ফাস্ট ক্লিক"
                             isAutoTier0Hit -> "⚡ অটো-টিয়ার ০ ক্লিক"
+                            isRankHit -> "⚡ র‍্যাংক ফাস্ট ক্লিক"
                             else -> "⚡ Skydive দ্রুত ক্লিক"
                         }
                     )
@@ -486,6 +571,7 @@ class AgentEngine(
                         uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
                         notifyStep(step, 0, goal, phaseLabel)
                     } else {
+                        val tShotStart = System.currentTimeMillis()
                         val useA11yFallbackShot = capture == null
                         if (useA11yFallbackShot && android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
                             fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
@@ -583,9 +669,11 @@ class AgentEngine(
                         b64 = ModelClient.screenshotBase64(
                             bitmap,
                             if (blackFrame) emptyList() else combinedElems,
-                            maxDetail = maxDetailShot
+                            maxDetail = maxDetailShot,
+                            goal = fastCacheGoal
                         )
                         bitmap.recycle()
+                        shotMs = (System.currentTimeMillis() - tShotStart).coerceAtLeast(0L)
                         if (blackFrame && combinedElems.isEmpty()) {
                             fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
                             return
@@ -601,9 +689,23 @@ class AgentEngine(
                         notifyStep(step, 0, goal, phaseLabel)
                         }
                     }
+                    val activeGoalForSkills = plan.activeSubgoal ?: goal
                     val tokenSaver = settings.tokenSaverEnabled
+                    val learnedLabelSet = if (tokenSaver) {
+                        try {
+                            trainingStore.spotsFor(beforePkg, screenSig, activeGoalForSkills)
+                                .mapNotNull { it.label.takeIf { s -> s.isNotBlank() } }
+                                .toSet()
+                        } catch (_: Exception) {
+                            emptySet()
+                        }
+                    } else emptySet()
                     uiPayload = if (tokenSaver) {
-                        val comp = ElementCompressor.compress(combinedElems)
+                        val comp = ElementCompressor.compress(
+                            combinedElems,
+                            goal = activeGoalForSkills,
+                            learnedLabels = learnedLabelSet
+                        )
                         TokenTracker.recordSaved(comp.estimatedSavedTokens)
                         comp.text
                     } else {
@@ -615,7 +717,6 @@ class AgentEngine(
                         history to 0L
                     }
                     if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
-                    val activeGoalForSkills = plan.activeSubgoal ?: goal
                     val activeStates = buildSet {
                         if (kbOpenThisStep) add("keyboard_open")
                         if (lastNoChange) add("no_change")
@@ -678,6 +779,12 @@ class AgentEngine(
                         rawBatch = specBatch
                     } else {
                         plannerTier = if (usedPlannerThisStep) "Planner" else "Worker"
+                        val isChatTask = chatBlock.isNotBlank()
+                        val useMinimalFast = tokenSaver && !usedPlannerThisStep && b64 == null &&
+                            !lastNoChange && !loopGuard.isStuck && !isChatTask &&
+                            !settings.approveEveryTap && !AppPolicyStore.requiresEveryTapApproval(beforePkg)
+                        val allowEarlyPreGlide = !stealth() && !settings.approveEveryTap &&
+                            !AppPolicyStore.requiresEveryTapApproval(beforePkg)
                         rawBatch = try {
                             ModelClient.nextActionBatchWithFailover(
                                 stepLanes, goal, promptHistory,
@@ -701,7 +808,26 @@ class AgentEngine(
                                 tokenSaver = tokenSaver,
                                 requireVision = b64 != null && settings.strictVisionRouting,
                                 respectTierOrder = true,
-                                allowChunking = settings.actionChunkingEnabled
+                                allowChunking = settings.actionChunkingEnabled,
+                                minimalFastProtocol = useMinimalFast,
+                                onEarlyTargetId = { earlyId ->
+                                    if (allowEarlyPreGlide && !stopRequested) {
+                                        val earlyEl = combinedElems.firstOrNull { it.id.equals(earlyId, ignoreCase = true) }
+                                        if (earlyEl != null && earlyEl.cx in 0..1000 && earlyEl.cy in 0..1000 &&
+                                            !SafetyGate.needsApproval(
+                                                AgentAction("tap", earlyEl.cx, earlyEl.cy, targetId = earlyEl.id),
+                                                goal,
+                                                earlyEl.label
+                                            )
+                                        ) {
+                                            overlay.animatePointer(
+                                                ClickPrecisionGuard.normToPx(earlyEl.cx, w),
+                                                ClickPrecisionGuard.normToPx(earlyEl.cy, h),
+                                                fastPath = true
+                                            )
+                                        }
+                                    }
+                                }
                             )
                         } catch (e: ModelException) {
                             fail("❌ ${e.message}"); return
@@ -955,6 +1081,7 @@ class AgentEngine(
                         if (stats.lastTaskCalls > 0) {
                             log("📊 Token: ${stats.lastTaskTotalTokens} used • ~${stats.lastTaskSavedTokens} saved (${stats.lastTaskSavedPercent}%)")
                         }
+                        emitTelemetrySummaryOnce()
                         uiStatus("✅ শেষ")
                         notifyStep(0, 0, action.reason.ifBlank { "কাজ শেষ" }, "সম্পন্ন")
                         log("✅ ${action.reason.ifBlank { "কাজ শেষ" }}")
@@ -1008,10 +1135,11 @@ class AgentEngine(
                 }
                 // Live re-ground + magnetic snap right before SafetyGate, pointer animation, and click.
                 // Skip redundant Accessibility tree rescan on fresh 0-LLM hits (just read < 5ms ago!).
+                val tDispatchStart = System.currentTimeMillis()
                 var execAction = action
                 var liveElemsNow: List<ScreenElement> = emptyList()
                 val snapshotTargetElem = SmartBoundRetryPlanner.resolveElementForAction(action, combinedElems)
-                val isFreshZeroLlm = plannerTier in setOf("Skydive", "ActionCache", "SkillExec")
+                val isFreshZeroLlm = plannerTier in setOf("Skydive", "ActionCache", "SkillExec", "AutoTier0", "PageSweep", "RankFast")
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
@@ -1031,7 +1159,7 @@ class AgentEngine(
                 }
                 // Keyboard Recovery: if a non-keyboard tap targets a button hidden behind an open IME window,
                 // dismiss the keyboard cleanly first and re-ground onto the newly revealed button bounds.
-                val targetElemPre = SmartBoundRetryPlanner.resolveElementForAction(execAction, liveElemsNow.ifEmpty { combinedElems })
+                var targetElemPre = SmartBoundRetryPlanner.resolveElementForAction(execAction, liveElemsNow.ifEmpty { combinedElems })
                     ?: snapshotTargetElem
                 val (kbOpenPre, kbTopPre) = a11y.keyboardBoundsNorm()
                 if (execAction.action in setOf("tap", "long_press") &&
@@ -1055,11 +1183,12 @@ class AgentEngine(
                         log("🎯 কীবোর্ড সরানোর পর নতুন অবস্থান: (${postKb.action.x},${postKb.action.y})")
                     }
                     execAction = postKb.action
+                    targetElemPre = SmartBoundRetryPlanner.resolveElementForAction(execAction, afterKbElems) ?: targetElemPre
                 }
                 // Approval gate & Wrong-Target Guard — hit-test the REAL element label under the exact target pixel.
                 val targetPxX = if (execAction.x in 0..1000) ClickPrecisionGuard.normToPx(execAction.x, w) else -1
                 val targetPxY = if (execAction.y in 0..1000) ClickPrecisionGuard.normToPx(execAction.y, h) else -1
-                val targetText = if (targetPxX >= 0 && targetPxY >= 0) a11y.nodeTextAt(targetPxX, targetPxY) else ""
+                var targetText = if (targetPxX >= 0 && targetPxY >= 0) a11y.nodeTextAt(targetPxX, targetPxY) else ""
                 val expectedClickLabel = snapshotTargetElem?.label.orEmpty()
                 if (execAction.action in setOf("tap", "long_press") &&
                     expectedClickLabel.isNotBlank() &&
@@ -1075,6 +1204,8 @@ class AgentEngine(
                     ) {
                         log("🧲 ভুল ক্লিক এড়িয়ে সঠিক বাটনে স্ন্যাপ: ${rescue.reason.ifBlank { expectedClickLabel }}")
                         execAction = rescue.action
+                        targetText = rescueText
+                        targetElemPre = rescue.matchedElement
                     } else {
                         log("🛡️ ভুল ক্লিক আটকানো হয়েছে: '$expectedClickLabel' এর জায়গায় '$targetText' ছিল — আবার স্ক্রিন দেখছি")
                         history.add("BLOCKED wrong click: intended '$expectedClickLabel' but screen showed '$targetText' at (${execAction.x},${execAction.y}); re-inspect the fresh screen before tapping")
@@ -1117,7 +1248,7 @@ class AgentEngine(
                 }
                 val isPointerTarget = !stealth() && execAction.x in 0..1000 && execAction.y in 0..1000 &&
                     execAction.action in setOf("tap", "long_press", "type")
-                val isFastTier = plannerTier in setOf("Skydive", "ActionCache", "SkillExec", "AutoTier0")
+                val isFastTier = plannerTier in setOf("Skydive", "ActionCache", "SkillExec", "AutoTier0", "PageSweep", "RankFast")
                 val targetPx = if (isPointerTarget) ClickPrecisionGuard.normToPx(execAction.x, w) else -1
                 val targetPy = if (isPointerTarget) ClickPrecisionGuard.normToPx(execAction.y, h) else -1
                 val glideStartSeq = a11y.currentUiSeq()
@@ -1154,34 +1285,45 @@ class AgentEngine(
                         fastPath = isFastTier
                     )
                     if (waitLeft > 0L) Thread.sleep(waitLeft)
-                    if (PointerMotion.shouldAbortBeforeClick(glideStartSeq, a11y.currentUiSeq(), stopRequested)) {
+                    val seqNow = a11y.currentUiSeq()
+                    val pkgNow = PilotAccessibilityService.currentPackage
+                    val pkgDrifted = beforePkg.isNotBlank() && pkgNow.isNotBlank() && pkgNow != beforePkg
+                    val labelCollision = if (seqNow != glideStartSeq && !pkgDrifted && execAction.action in setOf("tap", "long_press") && expectedClickLabel.isNotBlank()) {
+                        val liveNowLabel = a11y.nodeTextAt(targetPx, targetPy)
+                        ClickPrecisionGuard.isWrongTargetCollision(expectedClickLabel, liveNowLabel)
+                    } else false
+                    if (PointerMotion.shouldAbortBeforeClick(glideStartSeq, seqNow, stopRequested, packageChanged = pkgDrifted, targetCollision = labelCollision)) {
                         if (stopRequested) return
                         overlay.hideMarker()
                         log("↺ ক্লিকের আগেই স্ক্রিন বদলেছে — আবার যাচাই করছি")
+                        step++
                         continue
                     }
                 }
                 if (isPointerTarget) {
                     overlay.pointerClick(targetPx, targetPy)
                 }
-                if (!stealth() && (execAction.action == "swipe" || execAction.action.startsWith("scroll"))) {
-                    val sx = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.x, w) else w / 2
-                    val sy = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.y, h)
-                        else if (execAction.action == "scroll_down") (h * 0.72f).toInt() else (h * 0.30f).toInt()
-                    val ex = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.x2, w) else w / 2
-                    val ey = if (execAction.action == "swipe") ClickPrecisionGuard.normToPx(execAction.y2, h)
-                        else if (execAction.action == "scroll_down") (h * 0.30f).toInt() else (h * 0.72f).toInt()
+                if (!stealth() && (execAction.action == "swipe" || ScrollGeometry.isScrollAction(execAction.action))) {
+                    val seg = ScrollGeometry.computeNormalizedSwipe(execAction, combinedElems)
+                    val sx = ClickPrecisionGuard.normToPx(seg[0], w)
+                    val sy = ClickPrecisionGuard.normToPx(seg[1], h)
+                    val ex = ClickPrecisionGuard.normToPx(seg[2], w)
+                    val ey = ClickPrecisionGuard.normToPx(seg[3], h)
                     val startGlideMs = overlay.animatePointer(sx, sy, fastPath = true)
                     if (startGlideMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(startGlideMs, 0L, fastPath = true))
                     val sweepMs = overlay.animatePointer(ex, ey, fastPath = true)
                     if (sweepMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(sweepMs, 0L, fastPath = true))
                 }
-                val res = execute(execAction, a11y, w, h, targetElemPre)
+                val res = execute(execAction, a11y, w, h, targetElemPre, combinedElems)
                 val ok = res.ok
+                val dispatchMs = (System.currentTimeMillis() - tDispatchStart).coerceAtLeast(0L)
                 if (!stealth()) overlay.hideMarker()
+                val tSettleStart = System.currentTimeMillis()
+                var usedTapRetry = false
                 val isBrowserNow = TapStrategy.isBrowserPackage(beforePkg)
                 val settleBudgetMs = when {
                     execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 1250L
+                    ScrollGeometry.isScrollAction(execAction.action) -> 850L
                     execAction.action == "type" -> 420L
                     else -> 720L
                 }
@@ -1191,6 +1333,7 @@ class AgentEngine(
                     settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = isFastTier, beforePkg = beforePkg)
                     var finalChanged = settleOutcome.changed
                     if (!finalChanged && beforeSnap.isNotBlank()) {
+                        usedTapRetry = true
                         if (!res.viaNodeClick) {
                             val clicked = a11y.clickAt(execAction.x * w / 1000, execAction.y * h / 1000)
                             log(if (clicked) "🔁 Screen বদলায়নি — button click দিয়ে আবার চেষ্টা"
@@ -1269,11 +1412,12 @@ class AgentEngine(
                         }
                     }
                     tapFinalChanged = finalChanged
-                } else if (ok && execAction.action in setOf("swipe", "scroll_down", "scroll_up", "back", "enter")) {
+                } else if (ok && (execAction.action in setOf("swipe", "back", "enter") || ScrollGeometry.isScrollAction(execAction.action))) {
                     settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = execAction.action == "back", beforePkg = beforePkg)
                 } else if (ok && execAction.action == "type") {
                     settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = true, beforePkg = beforePkg)
                 }
+                val settleMs = (System.currentTimeMillis() - tSettleStart).coerceAtLeast(0L)
                 // Single-pass reuse: avoid re-scanning the Accessibility tree when uiSeq didn't move after settle.
                 val liveSeqAfterSettle = a11y.currentUiSeq()
                 val settledFrame = settleOutcome.frame?.takeIf { it.seq == liveSeqAfterSettle && it.pkg == PilotAccessibilityService.currentPackage }
@@ -1292,6 +1436,25 @@ class AgentEngine(
                 )
                 val reflection = ActionReflector.reflect(execAction, beforePkg, afterPkg, screenElems, afterElems, ok)
                 lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
+                val stepLlmMs = if (isFastTier) 0L else usedMs
+                val totalStepMs = (System.currentTimeMillis() - tStepStart).coerceAtLeast(1L)
+                val stepMetric = StepTiming(
+                    step = step,
+                    tier = plannerTier,
+                    treeMs = treeMs,
+                    shotMs = shotMs,
+                    llmMs = stepLlmMs,
+                    dispatchMs = dispatchMs,
+                    settleMs = settleMs,
+                    totalMs = totalStepMs,
+                    isClick = execAction.action in setOf("tap", "long_press"),
+                    firstTapAccurate = ok && !lastNoChange && !usedTapRetry,
+                    isZeroLlm = isFastTier
+                )
+                telemetry.record(stepMetric)
+                if (!isFastTier && stepLlmMs > 0L) {
+                    log(telemetry.formatStepBreakdown(stepMetric))
+                }
                 loopGuard.onStepResult(lastNoChange)
                 if (plan.isMultiStep && (reflection.verdict == ReflectionVerdict.APP_SWITCHED ||
                         (reflection.verdict == ReflectionVerdict.PROGRESSED && execAction.action in setOf("tap", "enter")))
@@ -1370,7 +1533,7 @@ class AgentEngine(
                             return@start PrefetchedPrep(skillBlock = prefSkillBlock)
                         }
                         val prefUi = if (prefTokenSaver) {
-                            ElementCompressor.compress(afterElems).text
+                            ElementCompressor.compress(afterElems, goal = prefGoalForSkills).text
                         } else {
                             afterElems.joinToString("\n") { it.toPromptLine() }
                         }
@@ -1531,9 +1694,211 @@ class AgentEngine(
                     a11y.awaitUiEvent(retrySeq, 120L)
                 }
 
-                // Safe Action Chunking: drain up to 2 follow-up steps from the same model call
-                // with strict abort-on-change, LiveRegrounder, and SafetyGate checks on every step.
-                if (queuedFollowUps.isNotEmpty() && !stopRequested) {
+                // Unlock or advance PageBatchSweeper after a verified safe list-button tap or page scroll.
+                if (execAction.action == "tap" && ok && !lastNoChange && !reflection.packageChanged) {
+                    val rowElem = matchedEl ?: targetElemPre
+                    if (activeSweepSeed == null) {
+                        val candidateSeed = PageBatchSweeper.buildSeedIfEligible(
+                            goal = goal,
+                            pkg = afterPkg.ifBlank { beforePkg },
+                            counter = taskCounter,
+                            tappedAction = execAction,
+                            tappedElement = rowElem,
+                            tappedLabel = resolvedLabel,
+                            approveEveryTap = settings.approveEveryTap,
+                            hasSensitiveOrPassword = stepGatedOrSensitive
+                        )
+                        if (candidateSeed != null) {
+                            activeSweepSeed = candidateSeed
+                            emptySweepScrolls = 0
+                            rowElem?.let { sweptRowKeys.add(PageBatchSweeper.rowKey(it)) }
+                            val visRem = PageBatchSweeper.countVisibleMatches(afterElems, candidateSeed, sweptRowKeys)
+                            if (visRem > 0) {
+                                log("⚡ পেজ সুইপ চালু (${candidateSeed.targetLabel.ifBlank { candidateSeed.role.name }}): এই স্ক্রিনে আরও ${visRem}টি বাটন পাওয়া গেছে [0 extra LLM]")
+                            }
+                        }
+                    } else if (afterPkg == activeSweepSeed?.pkg) {
+                        rowElem?.let { sweptRowKeys.add(PageBatchSweeper.rowKey(it)) }
+                        emptySweepScrolls = 0
+                    } else {
+                        activeSweepSeed = null
+                    }
+                } else if (ScrollGeometry.isScrollAction(execAction.action) && activeSweepSeed != null) {
+                    val seedNow = activeSweepSeed!!
+                    if (!ok || lastNoChange || afterPkg != seedNow.pkg) {
+                        activeSweepSeed = null
+                        if (lastNoChange && afterPkg == seedNow.pkg) {
+                            forcePlannerNext = true
+                            history.add("[PageSweep] ${execAction.action} reached end of list (NO_CHANGE). Switch scroll direction (scroll_left/right/up), pick another tab, or finish.")
+                            log("📜 পেজের শেষ প্রান্তে পৌঁছেছে — নতুন দিক বা ধাপ খুঁজছি")
+                        }
+                    } else if (PageBatchSweeper.countVisibleMatches(afterElems, seedNow, sweptRowKeys) == 0) {
+                        emptySweepScrolls++
+                    } else {
+                        emptySweepScrolls = 0
+                    }
+                }
+
+                // Live Page-Wide Sweep: tap all remaining visible matching buttons on this screen (0 LLM)
+                // using fresh live coordinates on each click so row shifts/removals never cause misclicks.
+                val sweepRunSeed = activeSweepSeed
+                val sweepCanContinue = sweepRunSeed != null &&
+                    !stopRequested &&
+                    pendingSteering.isEmpty() &&
+                    !taskCounter.isComplete &&
+                    afterPkg == sweepRunSeed.pkg &&
+                    !PageBatchSweeper.hasBlockingPopup(afterElems) &&
+                    execAction.action == "tap" &&
+                    ok &&
+                    !lastNoChange
+                if (sweepCanContinue && sweepRunSeed != null) {
+                    var sPrevElems = afterElems
+                    var sPrevPkg = afterPkg
+                    var sNoChangeStreak = 0
+                    var sCount = 0
+                    while (!stopRequested &&
+                        sCount < 12 &&
+                        pendingSteering.isEmpty() &&
+                        !taskCounter.isComplete &&
+                        !settings.approveEveryTap &&
+                        !AppPolicyStore.requiresEveryTapApproval(sPrevPkg) &&
+                        sPrevPkg == sweepRunSeed.pkg &&
+                        !PageBatchSweeper.hasBlockingPopup(sPrevElems)
+                    ) {
+                        val nextEl = PageBatchSweeper.pickNextTarget(sPrevElems, sweepRunSeed, sweptRowKeys)
+                            ?: break
+                        val nextAction = AgentAction(
+                            action = "tap",
+                            x = nextEl.cx,
+                            y = nextEl.cy,
+                            targetId = nextEl.id,
+                            reason = "⚡ PageSweep: ${nextEl.label.take(22)} (${nextEl.context.ifBlank { nextEl.id }.take(18)})",
+                            confidence = 0.97
+                        )
+                        val sxPx = ClickPrecisionGuard.normToPx(nextAction.x, w)
+                        val syPx = ClickPrecisionGuard.normToPx(nextAction.y, h)
+                        val sTargetText = a11y.nodeTextAt(sxPx, syPx)
+                        if (SafetyGate.needsApproval(nextAction, goal, sTargetText) ||
+                            (nextEl.label.isNotBlank() && ClickPrecisionGuard.isWrongTargetCollision(nextEl.label, sTargetText))
+                        ) {
+                            log("🛡️ PageSweep থামানো হলো (বাটন মেলেনি/সংবেদনশীল: '$sTargetText')")
+                            activeSweepSeed = null
+                            break
+                        }
+
+                        step++
+                        currentStep = step
+                        sCount++
+                        TokenTracker.recordZeroLlmHit(900L)
+                        log("⚡ PageSweep ($sCount): ${describe(nextAction)} [0 extra LLM]")
+                        uiStatus(
+                            if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}"
+                            else "⚡ পেজ সুইপ • ধাপ $step",
+                            showStop = true
+                        )
+                        val sGlideSeq = a11y.currentUiSeq()
+                        val sGlideStart = System.currentTimeMillis()
+                        val sGlideMs = if (!stealth()) overlay.animatePointer(sxPx, syPx, fastPath = true) else 0L
+                        val sBeforeSig = TrainingContext.signature(sPrevElems)
+                        val sSnapBefore = a11y.screenSnapshot()
+                        if (!stealth()) {
+                            val waitLeft = PointerMotion.remainingWaitMs(sGlideMs, System.currentTimeMillis() - sGlideStart, fastPath = true)
+                            if (waitLeft > 0L) Thread.sleep(waitLeft)
+                            val sSeqNow = a11y.currentUiSeq()
+                            val sPkgNow = PilotAccessibilityService.currentPackage
+                            val sPkgDrifted = sPkgNow.isNotBlank() && sPkgNow != sPrevPkg
+                            val sCollision = if (sSeqNow != sGlideSeq && !sPkgDrifted && nextEl.label.isNotBlank()) {
+                                ClickPrecisionGuard.isWrongTargetCollision(nextEl.label, a11y.nodeTextAt(sxPx, syPx))
+                            } else false
+                            if (PointerMotion.shouldAbortBeforeClick(sGlideSeq, sSeqNow, stopRequested, packageChanged = sPkgDrifted, targetCollision = sCollision)) {
+                                log("↺ PageSweep গ্লাইডের মধ্যে স্ক্রিন বদলেছে — আবার যাচাই করছি")
+                                break
+                            }
+                            overlay.pointerClick(sxPx, syPx)
+                        }
+                        val sSubStart = System.currentTimeMillis()
+                        val sRes = execute(nextAction, a11y, w, h, nextEl, sPrevElems)
+                        if (!stealth()) overlay.hideMarker()
+                        val sSettleStart = System.currentTimeMillis()
+                        val sSettle = if (sRes.ok) {
+                            waitForScreenSettle(a11y, sSnapBefore, 680L, fastMode = true, beforePkg = sPrevPkg)
+                        } else {
+                            SettleOutcome(false, null)
+                        }
+                        val sSettleMs = (System.currentTimeMillis() - sSettleStart).coerceAtLeast(0L)
+                        val sLiveSeq = a11y.currentUiSeq()
+                        val sFrame = sSettle.frame?.takeIf { it.seq == sLiveSeq && it.pkg == PilotAccessibilityService.currentPackage }
+                        val sAfterPkg = sFrame?.pkg ?: PilotAccessibilityService.currentPackage
+                        val sAfterElems = sFrame?.elements ?: a11y.screenElements()
+                        val sAfterSig = TrainingContext.signature(sAfterElems)
+                        val sReflect = ActionReflector.reflect(nextAction, sPrevPkg, sAfterPkg, sPrevElems, sAfterElems, sRes.ok)
+                        val sNoChange = sReflect.verdict == ReflectionVerdict.NO_CHANGE
+                        telemetry.record(
+                            StepTiming(
+                                step = step,
+                                tier = "PageSweep",
+                                treeMs = 0L,
+                                shotMs = 0L,
+                                llmMs = 0L,
+                                dispatchMs = (sSettleStart - sSubStart).coerceAtLeast(0L),
+                                settleMs = sSettleMs,
+                                totalMs = (System.currentTimeMillis() - sSubStart).coerceAtLeast(1L),
+                                isClick = true,
+                                firstTapAccurate = sRes.ok && !sNoChange,
+                                isZeroLlm = true
+                            )
+                        )
+                        val sLabel = nextEl.label.ifBlank { sTargetText }
+
+                        sweptRowKeys.add(PageBatchSweeper.rowKey(nextEl))
+                        history.add("${nextAction.action} ${nextAction.reason} [sweep] -> ${if (sRes.ok) "ok" else "failed"}")
+                        history.add(sReflect.note)
+                        if (taskCounter.recordAttempt(
+                                action = nextAction,
+                                ok = sRes.ok,
+                                noChange = sNoChange,
+                                targetLabel = sLabel,
+                                targetContext = nextEl.context,
+                                screenSig = sBeforeSig
+                            )
+                        ) {
+                            val cNote = taskCounter.historyNote()
+                            if (cNote.isNotBlank()) history.add(cNote)
+                            log("🔢 টাস্ক কাউন্টার: ${taskCounter.completed}/${taskCounter.targetCount} (${taskCounter.spec?.unitLabel})")
+                            uiStatus("ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}", showStop = true)
+                            notifyStep(step, 0, goal, "🔢 ${taskCounter.completed}/${taskCounter.targetCount} সম্পন্ন")
+                        }
+                        saveCheckpoint(goal, step + 1, history, "running")
+                        handedOffScreen = HandedOffScreen(
+                            pkg = sAfterPkg,
+                            elements = sAfterElems,
+                            screenSig = sAfterSig,
+                            uiSeq = sLiveSeq,
+                            kbOpen = afterKbOpen,
+                            kbTop = afterKbTop
+                        )
+                        sPrevElems = sAfterElems
+                        sPrevPkg = sAfterPkg
+                        if (sReflect.packageChanged) {
+                            activeSweepSeed = null
+                            onLiveFrameEvent("অ্যাপ বদলেছে: ${sAfterPkg.substringAfterLast('.')}", false)
+                            break
+                        }
+                        if (!sRes.ok || sNoChange) {
+                            sNoChangeStreak++
+                            if (sNoChangeStreak >= 2) {
+                                activeSweepSeed = null
+                                break
+                            }
+                        } else {
+                            sNoChangeStreak = 0
+                            emptySweepScrolls = 0
+                        }
+                    }
+                    if (taskCounter.isComplete) {
+                        activeSweepSeed = null
+                    }
+                } else if (queuedFollowUps.isNotEmpty() && !stopRequested) {
                     var prevActionForBatch = execAction
                     var prevOkForBatch = ok
                     var prevGateForBatch = needsGate
@@ -1559,7 +1924,8 @@ class AgentEngine(
 
                         val nextTargetText = if (regroundedNext.x in 0..1000 && regroundedNext.y in 0..1000)
                             a11y.nodeTextAt(regroundedNext.x * w / 1000, regroundedNext.y * h / 1000) else ""
-                        val nextNeedsGate = (settings.approveEveryTap && regroundedNext.action in setOf("tap", "long_press", "type")) ||
+                        val nextNeedsGate = ((settings.approveEveryTap || AppPolicyStore.requiresEveryTapApproval(prevPkgForBatch)) &&
+                            regroundedNext.action in setOf("tap", "long_press", "type")) ||
                             SafetyGate.needsApproval(regroundedNext, goal, nextTargetText) ||
                             (regroundedNext.action == "type" && a11y.focusedIsPassword())
 
@@ -1617,13 +1983,22 @@ class AgentEngine(
                         if (bPointerTarget) {
                             val waitLeft = PointerMotion.remainingWaitMs(bGlideMs, System.currentTimeMillis() - bGlideStartAt, fastPath = true)
                             if (waitLeft > 0L) Thread.sleep(waitLeft)
-                            if (PointerMotion.shouldAbortBeforeClick(bGlideStartSeq, a11y.currentUiSeq(), stopRequested)) {
+                            val bSeqNow = a11y.currentUiSeq()
+                            val bPkgNow = PilotAccessibilityService.currentPackage
+                            val bPkgDrifted = prevPkgForBatch.isNotBlank() && bPkgNow.isNotBlank() && bPkgNow != prevPkgForBatch
+                            val bCollision = if (bSeqNow != bGlideStartSeq && !bPkgDrifted && regroundedNext.action in setOf("tap", "long_press") && nextTargetText.isNotBlank()) {
+                                ClickPrecisionGuard.isWrongTargetCollision(nextTargetText, a11y.nodeTextAt(bTargetPx, bTargetPy))
+                            } else false
+                            if (PointerMotion.shouldAbortBeforeClick(bGlideStartSeq, bSeqNow, stopRequested, packageChanged = bPkgDrifted, targetCollision = bCollision)) {
                                 log("↺ Batch গ্লাইডের মধ্যে স্ক্রিন বদলেছে — আবার দেখছি")
                                 break
                             }
                             overlay.pointerClick(bTargetPx, bTargetPy)
                         }
-                        val bRes = execute(regroundedNext, a11y, w, h)
+                        val bSubStart = System.currentTimeMillis()
+                        val bTargetElemPre = SmartBoundRetryPlanner.resolveElementForAction(regroundedNext, liveNow.ifEmpty { prevElemsForBatch })
+                        val bRes = execute(regroundedNext, a11y, w, h, bTargetElemPre, liveNow.ifEmpty { prevElemsForBatch })
+                        val bSettleStart = System.currentTimeMillis()
                         val bWaitMs = when (regroundedNext.action) {
                             "enter" -> 2200L
                             "type" -> 700L
@@ -1634,6 +2009,7 @@ class AgentEngine(
                         } else {
                             SettleOutcome(false, null)
                         }
+                        val bSettleMs = (System.currentTimeMillis() - bSettleStart).coerceAtLeast(0L)
                         val bChanged = bSettle.changed
                         val bLiveSeq = a11y.currentUiSeq()
                         val bFrame = bSettle.frame?.takeIf { it.seq == bLiveSeq && it.pkg == PilotAccessibilityService.currentPackage }
@@ -1644,6 +2020,21 @@ class AgentEngine(
                             regroundedNext, prevPkgForBatch, bAfterPkg, prevElemsForBatch, bAfterElems, bRes.ok
                         )
                         val bNoChange = bReflect.verdict == ReflectionVerdict.NO_CHANGE
+                        telemetry.record(
+                            StepTiming(
+                                step = step,
+                                tier = "Batch",
+                                treeMs = 0L,
+                                shotMs = 0L,
+                                llmMs = 0L,
+                                dispatchMs = (bSettleStart - bSubStart).coerceAtLeast(0L),
+                                settleMs = bSettleMs,
+                                totalMs = (System.currentTimeMillis() - bSubStart).coerceAtLeast(1L),
+                                isClick = regroundedNext.action in setOf("tap", "long_press"),
+                                firstTapAccurate = bRes.ok && !bNoChange,
+                                isZeroLlm = true
+                            )
+                        )
                         val bMatchedEl = prevElemsForBatch.firstOrNull {
                             regroundedNext.targetId.isNotBlank() &&
                                 (it.id.equals(regroundedNext.targetId, ignoreCase = true) ||
@@ -1746,6 +2137,7 @@ class AgentEngine(
             }
         } finally {
             prefetcher.cancel()
+            emitTelemetrySummaryOnce()
             try { SkydiveActionCache.saveIfDirty(actionCacheFile) } catch (_: Exception) {}
             try { AutoTier0Store.saveIfDirty(autoTier0File) } catch (_: Exception) {}
             try { AppPolicyStore.saveIfDirty(appPolicyFile) } catch (_: Exception) {}
@@ -1990,6 +2382,8 @@ class AgentEngine(
         "swipe" -> "↕️ Swipe ${a.reason}"
         "scroll_down" -> "⬇️ Scroll down"
         "scroll_up" -> "⬆️ Scroll up"
+        "scroll_left" -> "⬅️ Scroll left"
+        "scroll_right" -> "➡️ Scroll right"
         "back" -> "⬅️ Back"
         "home" -> "🏠 Home"
         else -> "${a.action} ${a.reason}"
@@ -2035,7 +2429,8 @@ class AgentEngine(
         a11y: PilotAccessibilityService,
         w: Int,
         h: Int,
-        expectedElem: ScreenElement? = null
+        expectedElem: ScreenElement? = null,
+        scrollContextElems: List<ScreenElement> = emptyList()
     ): ExecResult {
         fun px(v: Int, total: Int) = ClickPrecisionGuard.normToPx(v, total).toFloat()
         return when (action.action) {
@@ -2111,14 +2506,9 @@ class AgentEngine(
                     ExecResult(attempt.ok)
                 }
             }
-            "swipe" -> ExecResult(awaitGesture { done ->
-                a11y.swipe(px(action.x, w), px(action.y, h), px(action.x2, w), px(action.y2, h), done)
-            })
-            "scroll_down" -> ExecResult(awaitGesture { done ->
-                a11y.swipe(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.30f, done)
-            })
-            "scroll_up" -> ExecResult(awaitGesture { done ->
-                a11y.swipe(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.72f, done)
+            "swipe", "scroll_down", "scroll_up", "scroll_left", "scroll_right" -> ExecResult(awaitGesture { done ->
+                val seg = ScrollGeometry.computeNormalizedSwipe(action, scrollContextElems)
+                a11y.swipe(px(seg[0], w), px(seg[1], h), px(seg[2], w), px(seg[3], h), done)
             })
             "enter" -> ExecResult(
                 a11y.enter() || DivePilotImeService.instance?.performEnterOrSearch() == true

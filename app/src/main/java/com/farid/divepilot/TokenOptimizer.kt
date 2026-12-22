@@ -104,10 +104,267 @@ data class CompressedElements(
 )
 
 /**
+ * Bilingual (Bangla / English / Banglish) candidate scorer & pre-ranker:
+ * - Expands goal words via [BanglaPhonetic] and bilingual UI synonyms
+ * - Scores elements by label/context/resId/role/focused/nav-anchor/learned signals
+ * - Lets [ElementCompressor] send top ~28-32 relevant elements to the LLM (slashing TTFT)
+ * - Lets Set-of-Marks render only top ~18 high-relevance badges instead of cluttering 110 boxes
+ */
+object CandidateRanker {
+    data class ScoredElement(
+        val element: ScreenElement,
+        val score: Int
+    )
+
+    private val nonWordRe = Regex("""[^\p{L}\p{M}\p{N}\s]+""")
+    private val wsRe = Regex("""\s+""")
+    private val stopWords = setOf(
+        "the", "a", "an", "to", "in", "on", "of", "for", "and", "or", "at", "by", "from", "with", "into",
+        "please", "tap", "click", "press", "hit", "open", "select", "go", "switch", "button", "tab", "icon",
+        "করো", "কর", "করুন", "করে", "দাও", "দিন", "যাও", "যান", "খোলো", "খুলুন", "চাপো", "চাপ",
+        "ট্যাপ", "ক্লিক", "বাটন", "বাটনে", "ট্যাব", "ট্যাবে", "আইকন", "আইকনে", "এখন", "তারপর", "এরপর",
+        "এবং", "আর", "এই", "ওই", "একটু", "দয়া", "দয়া"
+    )
+    private val sensitiveRe = Regex(
+        """(?i)\b(pay|payment|bkash|nagad|rocket|upay|send\s*money|transfer|delete|remove|uninstall|password|passcode|otp|pin|confirm\s*order|checkout|logout|sign\s*out)\b|টাকা|পেমেন্ট|ডিলিট|মুছ|আনইনস্টল|পাসওয়ার্ড|পাসওয়ার্ড|ওটিপি|পিন"""
+    )
+    private val complexIntentRe = Regex(
+        """(?i)\b(type|write|enter\s+text|reply|comment|explain|describe|summarize|first|second|third|choose|pick|compare|install|download|all|every)\b|লিখ|টাইপ|রিপ্লাই|কমেন্ট|প্রথম|দ্বিতীয়|দ্বিতীয়|তৃতীয়|যদি|এবং|তারপর|এরপর|সবগুলো|সবাই|দিয়ে\s+সার্চ|দিয়ে\s+সার্চ|খুঁজে\s+বের"""
+    )
+    private val synonymGroups: List<Set<String>> = listOf(
+        setOf("search", "find", "সার্চ", "খুঁজুন", "খোঁজ", "খোজ"),
+        setOf("settings", "preferences", "সেটিংস", "সেটিং"),
+        setOf("home", "হোম"),
+        setOf("back", "ব্যাক", "পেছনে", "পিছনে"),
+        setOf("close", "dismiss", "বন্ধ"),
+        setOf("skip", "স্কিপ", "এড়িয়ে"),
+        setOf("next", "continue", "পরবর্তী", "এগিয়ে", "নেক্সট"),
+        setOf("done", "finish", "সম্পন্ন", "শেষ", "ডান"),
+        setOf("save", "সেভ", "সংরক্ষণ"),
+        setOf("share", "শেয়ার", "শেয়ার"),
+        setOf("like", "লাইক"),
+        setOf("follow", "ফলো"),
+        setOf("add friend", "add", "এ্যাড ফ্রেন্ড", "অ্যাড ফ্রেন্ড", "ফ্রেন্ড"),
+        setOf("subscribe", "সাবস্ক্রাইব"),
+        setOf("download", "ডাউনলোড"),
+        setOf("filter", "ফিল্টার"),
+        setOf("comment", "comments", "কমেন্ট", "মন্তব্য"),
+        setOf("post", "পোস্ট"),
+        setOf("send", "সেন্ড", "পাঠাও", "পাঠান"),
+        setOf("chat", "chats", "message", "messages", "inbox", "চ্যাট", "মেসেজ", "ইনবক্স"),
+        setOf("notification", "notifications", "নোটিফিকেশন"),
+        setOf("profile", "account", "প্রোফাইল", "অ্যাকাউন্ট"),
+        setOf("people", "পিপল"),
+        setOf("reels", "reel", "রিলস"),
+        setOf("shorts", "short", "শর্টস"),
+        setOf("video", "videos", "ভিডিও"),
+        setOf("photo", "photos", "gallery", "ছবি", "ফটো", "গ্যালারি"),
+        setOf("group", "groups", "গ্রুপ"),
+        setOf("page", "pages", "পেজ"),
+        setOf("allow", "অনুমতি"),
+        setOf("cancel", "বাতিল", "ক্যানসেল"),
+        setOf("retry", "আবার"),
+        setOf("menu", "more", "মেনু", "আরও"),
+        setOf("call", "কল"),
+        setOf("play", "প্লে", "চালাও")
+    )
+
+    private fun normalize(s: String): String =
+        wsRe.replace(nonWordRe.replace(s.lowercase(), " "), " ").trim()
+
+    fun expandGoalTokens(goal: String): Set<String> {
+        val norm = normalize(goal)
+        if (norm.isBlank()) return emptySet()
+        val out = LinkedHashSet<String>()
+        val words = norm.split(' ').filter { it.length >= 2 && it !in stopWords }
+        for (w in words) {
+            out.add(w)
+            // Strip common Bengali case suffixes like -এ, -তে, -কে, -ের
+            for (suf in listOf("তে", "কে", "ের", "রা", "গুলো", "টা", "টি", "এ", "য়", "য়")) {
+                if (w.endsWith(suf) && w.length - suf.length >= 2) {
+                    out.add(w.removeSuffix(suf))
+                }
+            }
+            if (w.all { it in 'a'..'z' } && w.length >= 3) {
+                BanglaPhonetic.candidates(w).forEach { cand ->
+                    val c = normalize(cand)
+                    if (c.length >= 2 && c != w) out.add(c)
+                }
+            }
+        }
+        val snapshot = out.toList()
+        for (tok in snapshot) {
+            for (group in synonymGroups) {
+                if (tok in group || group.any { it.contains(' ') && it in norm }) {
+                    out.addAll(group)
+                }
+            }
+        }
+        return out
+    }
+
+    fun scoreElement(
+        el: ScreenElement,
+        goalTokens: Set<String>,
+        goalPhrase: String = "",
+        learnedLabels: Set<String> = emptySet()
+    ): Int {
+        val labelNorm = normalize(el.label)
+        val ctxNorm = normalize(el.context)
+        val resNorm = normalize(el.resId.replace('_', ' ').replace('-', ' '))
+        val isActionable = el.kind == "button" || el.kind == "input" ||
+            el.id.startsWith("v") || el.id.startsWith("o")
+        val disabled = el.state.contains("disabled", ignoreCase = true)
+
+        var score = when {
+            el.state.contains("focused", ignoreCase = true) -> 28
+            el.kind == "input" -> 18
+            el.kind == "button" -> 12
+            el.id.startsWith("v") -> 10
+            el.id.startsWith("o") -> 8
+            else -> 0
+        }
+        if (el.state.contains("scrollable", ignoreCase = true)) score += 6
+        if (isActionable && (el.cy <= 170 || el.cy >= 850)) score += 4
+        if (disabled) score -= 24
+        if (!isActionable && labelNorm.length < 2) score -= 12
+
+        if (goalPhrase.length >= 2 && labelNorm.isNotEmpty()) {
+            if (labelNorm == goalPhrase) score += 62
+            else if (goalPhrase in labelNorm || (labelNorm.length >= 4 && labelNorm in goalPhrase)) score += 42
+        }
+
+        if (goalTokens.isNotEmpty()) {
+            val labelWords = if (labelNorm.isNotEmpty()) labelNorm.split(' ').toSet() else emptySet()
+            val ctxWords = if (ctxNorm.isNotEmpty()) ctxNorm.split(' ').toSet() else emptySet()
+            val resWords = if (resNorm.isNotEmpty()) resNorm.split(' ').toSet() else emptySet()
+            var labelHits = 0
+            var ctxHits = 0
+            var resHits = 0
+            for (tok in goalTokens) {
+                if (tok.length < 2) continue
+                when {
+                    tok in labelWords -> { score += 44; labelHits++ }
+                    tok.length >= 4 && labelNorm.isNotEmpty() && (tok in labelNorm || labelWords.any { it.startsWith(tok) || tok.startsWith(it) }) -> {
+                        score += 24; labelHits++
+                    }
+                }
+                if (ctxWords.isNotEmpty() && (tok in ctxWords || (tok.length >= 4 && tok in ctxNorm))) {
+                    score += 18; ctxHits++
+                }
+                if (resWords.isNotEmpty() && (tok in resWords || (tok.length >= 4 && tok in resNorm))) {
+                    score += 20; resHits++
+                }
+                if (labelHits >= 3 && ctxHits >= 1 && resHits >= 1) break
+            }
+        }
+
+        if (learnedLabels.isNotEmpty()) {
+            val learnedMatch = learnedLabels.any { l ->
+                val ln = normalize(l)
+                ln.length >= 2 && (ln == labelNorm || ln == resNorm)
+            }
+            if (learnedMatch) score += 20
+        }
+        return score
+    }
+
+    fun rank(
+        elements: List<ScreenElement>,
+        goal: String,
+        learnedLabels: Set<String> = emptySet()
+    ): List<ScoredElement> {
+        if (elements.isEmpty()) return emptyList()
+        val tokens = expandGoalTokens(goal)
+        val phrase = normalize(goal)
+        return elements.map { el ->
+            ScoredElement(el, scoreElement(el, tokens, phrase, learnedLabels))
+        }.sortedWith(
+            compareByDescending<ScoredElement> { it.score }
+                .thenBy { it.element.cy }
+                .thenBy { it.element.cx }
+        )
+    }
+
+    /**
+     * Pick the top [maxBadges] interactive/visual/OCR controls for Set-of-Marks drawing
+     * so screenshots stay crisp (15-20 badges max instead of 110 overlapping boxes).
+     */
+    fun selectSoMCandidates(
+        elements: List<ScreenElement>,
+        goal: String = "",
+        maxBadges: Int = 18
+    ): List<ScreenElement> {
+        val interactive = elements.filter {
+            it.kind == "button" || it.kind == "input" || it.id.startsWith("v") || it.id.startsWith("o")
+        }.ifEmpty { elements }
+        val cap = maxBadges.coerceIn(6, 30)
+        if (interactive.size <= cap) return interactive
+        val ranked = rank(interactive, goal)
+        return ranked.take(cap)
+            .map { it.element }
+            .sortedWith(compareBy<ScreenElement> { it.top / 35 }.thenBy { it.left })
+    }
+
+    /**
+     * Conservative 0-LLM unambiguous bilingual tap matcher for goals like "সেটিংস এ যাও" or
+     * "search icon এ চাপো" when one interactive candidate clearly dominates all others.
+     */
+    fun tryHighConfidenceMatch(
+        goal: String,
+        activeSubgoal: String?,
+        elements: List<ScreenElement>,
+        recentHistory: List<String> = emptyList(),
+        lastNoChange: Boolean = false
+    ): AgentAction? {
+        if (lastNoChange || elements.isEmpty()) return null
+        val query = (activeSubgoal?.takeIf { it.isNotBlank() } ?: goal).trim()
+        if (query.length < 2 || query.length > 72) return null
+        if (sensitiveRe.containsMatchIn(goal) || sensitiveRe.containsMatchIn(query)) return null
+        if (complexIntentRe.containsMatchIn(query)) return null
+        val tokens = expandGoalTokens(query)
+        if (tokens.isEmpty()) return null
+
+        val interactive = elements.filter { el ->
+            (el.kind == "button" || el.kind == "input") &&
+                !el.state.contains("disabled", ignoreCase = true) &&
+                el.cx in 0..1000 && el.cy in 0..1000 &&
+                el.label.isNotBlank()
+        }
+        if (interactive.isEmpty()) return null
+
+        val ranked = rank(interactive, query)
+        val best = ranked[0]
+        val secondScore = ranked.getOrNull(1)?.score ?: Int.MIN_VALUE
+        // Require a crisp bilingual/label match (52+) + wide margin over any runner-up
+        if (best.score < 52 || (best.score - secondScore) < 24) return null
+
+        val bestLabel = normalize(best.element.label)
+        if (recentHistory.takeLast(3).any { line ->
+                val low = line.lowercase()
+                ("tap" in low || "র‍্যাংক" in low || "skydive" in low) &&
+                    (best.element.id.lowercase() in low || (bestLabel.length >= 3 && bestLabel in normalize(line)))
+            }
+        ) {
+            return null
+        }
+
+        return AgentAction(
+            action = "tap",
+            x = best.element.cx,
+            y = best.element.cy,
+            targetId = best.element.id,
+            reason = "⚡ দ্রুত র‍্যাংক ক্লিক: ${best.element.label.take(28)}",
+            confidence = 0.93
+        )
+    }
+}
+
+/**
  * Lossless-for-action element list compressor:
  * - Drops blank/1-char decorative text noise
  * - Deduplicates identical labels in the same screen bucket
- * - Prioritizes actionable elements (input, button, v#, o#)
+ * - When [goal] is given, uses [CandidateRanker] to keep the top relevant controls + anchors
  * - Emits compact single-line format: `e1 b 900,80 Search`
  */
 object ElementCompressor {
@@ -133,7 +390,9 @@ object ElementCompressor {
     fun compress(
         elements: List<ScreenElement>,
         maxElements: Int = 75,
-        maxChars: Int = 4600
+        maxChars: Int = 4600,
+        goal: String = "",
+        learnedLabels: Set<String> = emptySet()
     ): CompressedElements {
         if (elements.isEmpty()) return CompressedElements("", 0, 0, 0, 0L)
         val rawChars = elements.sumOf { it.toPromptLine().length + 1 }
@@ -152,9 +411,17 @@ object ElementCompressor {
             candidates.add(el)
         }
 
-        val ordered = candidates
-            .sortedWith(compareBy<ScreenElement> { priority(it) }.thenBy { it.cy }.thenBy { it.cx })
-            .take(maxElements)
+        val ordered = if (goal.isNotBlank() && candidates.size > 24) {
+            val effectiveCap = minOf(maxElements, 34)
+            CandidateRanker.rank(candidates, goal, learnedLabels)
+                .take(effectiveCap)
+                .map { it.element }
+                .sortedWith(compareBy<ScreenElement> { it.top / 35 }.thenBy { it.left })
+        } else {
+            candidates
+                .sortedWith(compareBy<ScreenElement> { priority(it) }.thenBy { it.cy }.thenBy { it.cx })
+                .take(maxElements)
+        }
 
         val sb = StringBuilder()
         var kept = 0
