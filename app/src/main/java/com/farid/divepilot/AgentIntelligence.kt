@@ -2653,7 +2653,20 @@ object PageBatchSweeper {
             if (el.cx !in 40..960 || el.cy !in 85..935) return false
             if ((el.bottom - el.top) < 14 || (el.right - el.left) < 24) return false
         }
-        val nLabel = norm(el.label)
+        val rawLabel = el.label.trim()
+        // Facebook/social rows often combine name + action in one node ("Tanvir Islam · Add friend").
+        // Check the trailing action segment so names/bios containing words like "Message" or "Cancel"
+        // never suppress a real Add friend / Follow / Subscribe / Like button.
+        val segments = rawLabel.split(Regex("""\s*[·•|]\s*""")).map { norm(it) }.filter { it.isNotEmpty() }
+        val actionLabel = if (segments.size >= 2) {
+            segments.lastOrNull { seg ->
+                seg in setOf("add friend", "add", "friend request", "follow", "follow back", "like", "react", "subscribe", "অ্যাড ফ্রেন্ড", "এ্যাড ফ্রেন্ড", "ফলো", "লাইক", "সাবস্ক্রাইব") ||
+                    seg.startsWith("add friend") || seg.startsWith("follow ")
+            } ?: segments.last()
+        } else {
+            norm(rawLabel)
+        }
+        val nLabel = actionLabel
         if (nLabel.length < 2) return false
         if (blockedButtonWords.any { bw ->
                 if (bw.all { it.code < 128 }) Regex("""(?<![a-z])${Regex.escape(bw)}(?![a-z])""").containsMatchIn(nLabel)
@@ -2707,8 +2720,11 @@ object PageBatchSweeper {
     }
 
     fun rowKey(el: ScreenElement): String {
-        val ctx = el.context.trim().lowercase()
-        return if (ctx.length >= 2) "ctx:$ctx" else "pos:${norm(el.label)}@${el.cy / 30}"
+        val ctx = norm(el.context).take(32)
+        val lbl = norm(el.label).take(24)
+        val xBucket = el.cx / 120
+        val yBucket = el.cy / 28
+        return if (ctx.length >= 2) "ctx:$ctx@$xBucket,$yBucket" else "pos:$lbl@$xBucket,$yBucket"
     }
 
     fun pickNextTarget(

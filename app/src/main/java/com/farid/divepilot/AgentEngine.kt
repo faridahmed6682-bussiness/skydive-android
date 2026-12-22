@@ -1934,10 +1934,16 @@ class AgentEngine(
                             history.add("[PageSweep] ${execAction.action} reached end of list (NO_CHANGE). Switch scroll direction (scroll_left/right/up), pick another tab, or finish.")
                             log("📜 পেজের শেষ প্রান্তে পৌঁছেছে — নতুন দিক বা ধাপ খুঁজছি")
                         }
-                    } else if (PageBatchSweeper.countVisibleMatches(afterElems, seedNow, sweptRowKeys) == 0) {
-                        emptySweepScrolls++
                     } else {
-                        emptySweepScrolls = 0
+                        // Real scroll shifted the viewport: clear old screen-slot keys so new rows
+                        // (even with identical names like "Tanvir Islam") are swept cleanly.
+                        // Already-sent buttons are naturally skipped because apps flip them to Cancel/Requested/Following.
+                        sweptRowKeys.clear()
+                        if (PageBatchSweeper.countVisibleMatches(afterElems, seedNow, sweptRowKeys) == 0) {
+                            emptySweepScrolls++
+                        } else {
+                            emptySweepScrolls = 0
+                        }
                     }
                 }
 

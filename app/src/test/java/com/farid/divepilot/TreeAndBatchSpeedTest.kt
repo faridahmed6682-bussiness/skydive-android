@@ -213,4 +213,38 @@ class TreeAndBatchSpeedTest {
             )
         )
     }
+
+    @Test
+    fun pageBatchSweeper_sweepsAllSixSameNameFacebookRowsAndSkipsCancel() {
+        val screen = listOf(
+            ScreenElement("e1", "button", "Add friend", 620, 210, 500, 188, 740, 232, context = "Tanvir Islam"),
+            ScreenElement("e2", "text", "Tanvir Islam Rudro", 400, 300, 220, 280, 620, 320),
+            ScreenElement("e3", "button", "Tanvir Islam · Cancel", 580, 390, 480, 368, 680, 412, context = "Tanvir Islam"),
+            ScreenElement("e4", "button", "Tanvir Islam · Add friend", 620, 480, 500, 458, 740, 502, context = "Tanvir Islam"),
+            ScreenElement("e5", "button", "Cancel Khan · Add friend", 620, 570, 500, 548, 740, 592, context = "Cancel Khan"),
+            ScreenElement("e6", "button", "Add friend", 620, 660, 500, 638, 740, 682, context = "Tanvir Islam"),
+            ScreenElement("e7", "button", "Add friend", 620, 750, 500, 728, 740, 772, context = "Tanvir Islam"),
+            ScreenElement("e8", "button", "Message Page · Add friend", 620, 880, 500, 858, 740, 902, context = "Tanvir Islam")
+        )
+        val seed = PageBatchSweeper.SweepSeed(
+            role = PageBatchSweeper.SweepRole.ADD_FRIEND,
+            pkg = "com.facebook.katana",
+            targetLabel = "Add friend"
+        )
+        val clicked = LinkedHashSet<String>()
+        val pickedIds = ArrayList<String>()
+        while (true) {
+            val next = PageBatchSweeper.pickNextTarget(screen, seed, clicked) ?: break
+            pickedIds.add(next.id)
+            clicked.add(PageBatchSweeper.rowKey(next))
+        }
+        assertEquals(listOf("e1", "e4", "e5", "e6", "e7", "e8"), pickedIds)
+    }
+
+    @Test
+    fun pageBatchSweeper_distinguishesTwoColumnGridRowsAtSameY() {
+        val left = ScreenElement("e1", "button", "Follow", 260, 400, 160, 380, 360, 420, context = "Alex")
+        val right = ScreenElement("e2", "button", "Follow", 740, 400, 640, 380, 840, 420, context = "Alex")
+        assertTrue(PageBatchSweeper.rowKey(left) != PageBatchSweeper.rowKey(right))
+    }
 }
