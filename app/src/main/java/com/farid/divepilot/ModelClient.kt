@@ -1303,6 +1303,74 @@ object ModelClient {
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
+    /**
+     * Produce a tight ROI JPEG (up to 960px, q=82) with Set-of-Marks remapped to crop-local coordinates.
+     * Cuts vision input size & sharpens small targets before calling the VLM.
+     */
+    fun croppedRegionBase64(
+        bitmap: Bitmap,
+        crop: ZoomCropRect,
+        marks: List<ScreenElement> = emptyList(),
+        goal: String = ""
+    ): String? {
+        if (crop.left < 0 || crop.top < 0 || crop.width < 20 || crop.height < 20 ||
+            crop.left + crop.width > bitmap.width || crop.top + crop.height > bitmap.height
+        ) {
+            return null
+        }
+        val cropped = try {
+            Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width, crop.height)
+        } catch (_: Exception) {
+            return null
+        }
+        val targetW = 960
+        val scaled = if (cropped.width > targetW) {
+            val h = (cropped.height.toFloat() * targetW / cropped.width).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(cropped, targetW, h, true)
+        } else cropped
+        val localMarks = if (marks.isNotEmpty()) {
+            RoiCropPlanner.projectElementsToCrop(marks, crop, bitmap.width, bitmap.height)
+        } else emptyList()
+        val finalBmp = if (localMarks.isNotEmpty()) {
+            drawSetOfMarks(scaled, localMarks, goal = goal, maxBadges = 14)
+        } else scaled
+        val out = ByteArrayOutputStream()
+        finalBmp.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        if (finalBmp !== scaled) finalBmp.recycle()
+        if (scaled !== cropped) scaled.recycle()
+        cropped.recycle()
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    /**
+     * Compute a fast 64-bit grayscale dHash on either the full screen (`cxNorm < 0`)
+     * or a normalized target patch around `(cxNorm, cyNorm)` for zero-LLM pixel-change verification.
+     */
+    fun bitmapDHash(
+        bitmap: Bitmap,
+        cxNorm: Int = -1,
+        cyNorm: Int = -1,
+        halfSpanNorm: Int = 180
+    ): String {
+        if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) return ""
+        return try {
+            if (cxNorm in 0..1000 && cyNorm in 0..1000) {
+                val crop = ZoomCropHelper.computeCropRect(cxNorm, cyNorm, bitmap.width, bitmap.height, halfSpanNorm)
+                    ?: return ""
+                val patch = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width, crop.height)
+                try {
+                    IconHash.computeFromBitmap(patch)
+                } finally {
+                    patch.recycle()
+                }
+            } else {
+                IconHash.computeFromBitmap(bitmap)
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     /** True when >=92% of sampled pixels are near black (typical FLAG_SECURE capture). */
     fun isNearBlack(bitmap: Bitmap): Boolean {
         return try {
