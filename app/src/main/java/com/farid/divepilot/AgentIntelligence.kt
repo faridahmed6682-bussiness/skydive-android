@@ -2210,6 +2210,259 @@ object AutoTier0Store {
         s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
 }
 
+/**
+ * Per-app execution policy inspired by Buddy:
+ * - TRUST: skips slow cloud risk checks on verified benign apps for sub-second taps
+ *   (hard SafetyGate / password / sensitive-package checks ALWAYS remain active!).
+ * - SMART: default balanced mode (cloud risk check on ambiguous actions).
+ * - HARD: requires explicit user approval for every tap/type in that app.
+ * Banking/wallet/password apps can NEVER be set to TRUST.
+ */
+enum class AppPolicyMode(val labelBn: String) {
+    TRUST("Trust (দ্রুত)"),
+    SMART("Smart (ভারসাম্য)"),
+    HARD("Hard (কঠোর)")
+}
+
+object AppPolicyStore {
+    private val modes = LinkedHashMap<String, AppPolicyMode>()
+    private var dirty = false
+    private var loadedPath: String? = null
+
+    private fun normPkg(pkg: String): String = pkg.trim().lowercase()
+
+    @Synchronized fun modeFor(pkg: String): AppPolicyMode {
+        val clean = normPkg(pkg)
+        if (clean.isBlank()) return AppPolicyMode.SMART
+        val stored = modes[clean] ?: return AppPolicyMode.SMART
+        if (stored == AppPolicyMode.TRUST && SpeculativePrefetchPolicy.isSensitivePackage(clean)) {
+            return AppPolicyMode.HARD
+        }
+        return stored
+    }
+
+    @Synchronized fun setMode(pkg: String, mode: AppPolicyMode): AppPolicyMode {
+        val clean = normPkg(pkg)
+        if (clean.isBlank()) return AppPolicyMode.SMART
+        val effective = if (mode == AppPolicyMode.TRUST && SpeculativePrefetchPolicy.isSensitivePackage(clean)) {
+            AppPolicyMode.HARD
+        } else mode
+        if (effective == AppPolicyMode.SMART) {
+            modes.remove(clean)
+        } else {
+            modes[clean] = effective
+        }
+        dirty = true
+        return effective
+    }
+
+    @Synchronized fun cycleMode(pkg: String): AppPolicyMode {
+        val clean = normPkg(pkg)
+        val cur = modeFor(clean)
+        val next = if (SpeculativePrefetchPolicy.isSensitivePackage(clean)) {
+            if (cur == AppPolicyMode.HARD) AppPolicyMode.SMART else AppPolicyMode.HARD
+        } else {
+            when (cur) {
+                AppPolicyMode.SMART -> AppPolicyMode.TRUST
+                AppPolicyMode.TRUST -> AppPolicyMode.HARD
+                AppPolicyMode.HARD -> AppPolicyMode.SMART
+            }
+        }
+        return setMode(clean, next)
+    }
+
+    fun shouldSkipCloudSafetyCheck(pkg: String): Boolean =
+        modeFor(pkg) == AppPolicyMode.TRUST && !SpeculativePrefetchPolicy.isSensitivePackage(pkg)
+
+    fun requiresEveryTapApproval(pkg: String): Boolean =
+        modeFor(pkg) == AppPolicyMode.HARD
+
+    @Synchronized fun encodeJson(): String {
+        val sb = StringBuilder("{")
+        var first = true
+        for ((k, v) in modes) {
+            if (!first) sb.append(',')
+            first = false
+            sb.append('"').append(k.replace("\"", "")).append("\":\"").append(v.name).append('"')
+        }
+        return sb.append('}').toString()
+    }
+
+    @Synchronized fun decodeAndMerge(raw: String): Int {
+        if (raw.isBlank() || raw.length > 64_000) return 0
+        var count = 0
+        val pairRe = Regex("\"([^\"]+)\"\\s*:\\s*\"(TRUST|SMART|HARD)\"")
+        for (m in pairRe.findAll(raw)) {
+            val pkg = normPkg(m.groupValues[1])
+            val mode = try { AppPolicyMode.valueOf(m.groupValues[2]) } catch (_: Exception) { continue }
+            val effective = if (mode == AppPolicyMode.TRUST && SpeculativePrefetchPolicy.isSensitivePackage(pkg)) {
+                AppPolicyMode.HARD
+            } else mode
+            if (effective != AppPolicyMode.SMART && pkg.isNotBlank()) {
+                modes[pkg] = effective
+                count++
+            }
+        }
+        return count
+    }
+
+    @Synchronized fun loadOnce(file: java.io.File) {
+        val path = file.absolutePath
+        if (loadedPath == path) return
+        loadedPath = path
+        try {
+            if (file.isFile && file.length() in 2..(64 * 1024L)) {
+                decodeAndMerge(file.readText())
+                dirty = false
+            }
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized fun saveIfDirty(file: java.io.File) {
+        if (!dirty) return
+        try {
+            file.writeText(encodeJson())
+            dirty = false
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized fun clear() {
+        modes.clear()
+        dirty = false
+        loadedPath = null
+    }
+}
+
+/**
+ * Compact local user memory inspired by JARVIS (`USER.md` concept, zero cloud upload):
+ * Tracks tiny non-sensitive app preferences & frequent target affinities (< 160 chars) so
+ * Worker/Planner clicks the right target on the first try without asking repeat questions.
+ */
+object UserMemoryStore {
+    private const val MAX_ITEMS = 24
+    private const val MAX_PROMPT_CHARS = 155
+    private val secretWordRe = Regex("""(?i)(password|passwd|pin|otp|cvv|card|secret|token|bank|bkash|nagad|rocket|wallet|pay|transfer|send\s+money)""")
+    private val prefs = LinkedHashMap<String, String>()
+    private var dirty = false
+    private var loadedPath: String? = null
+
+    private fun isSafeEntry(key: String, value: String): Boolean {
+        val k = key.trim()
+        val v = value.trim()
+        if (k.length < 2 || v.length < 2) return false
+        if (secretWordRe.containsMatchIn(k) || secretWordRe.containsMatchIn(v)) return false
+        return SkydiveActionCache.isSafeToCache("$k $v", v, k, sensitive = false) &&
+            !SpeculativePrefetchPolicy.isSensitivePackage(v)
+    }
+
+    @Synchronized fun remember(key: String, value: String): Boolean {
+        val k = key.trim().lowercase().take(32)
+        val v = value.trim().take(48)
+        if (!isSafeEntry(k, v)) return false
+        if (prefs[k] == v) return true
+        prefs.remove(k)
+        prefs[k] = v
+        while (prefs.size > MAX_ITEMS) {
+            val first = prefs.keys.firstOrNull() ?: break
+            prefs.remove(first)
+        }
+        dirty = true
+        return true
+    }
+
+    /** Records safe per-app top successful action label to bias first-try accuracy. */
+    @Synchronized fun recordAppAffinity(pkg: String, label: String, sensitive: Boolean) {
+        if (sensitive || pkg.isBlank() || SpeculativePrefetchPolicy.isSensitivePackage(pkg)) return
+        val shortPkg = pkg.substringAfterLast('.').trim().lowercase().take(20)
+        val cleanLabel = label.trim().take(32)
+        if (shortPkg.length < 2 || cleanLabel.length < 2) return
+        remember("top_$shortPkg", cleanLabel)
+    }
+
+    @Synchronized fun promptBlock(activePkg: String = ""): String {
+        if (prefs.isEmpty()) return ""
+        val shortPkg = activePkg.substringAfterLast('.').trim().lowercase()
+        val ordered = prefs.entries.sortedByDescending { (k, _) ->
+            when {
+                shortPkg.isNotBlank() && k == "top_$shortPkg" -> 2
+                !k.startsWith("top_") -> 1
+                else -> 0
+            }
+        }
+        val sb = StringBuilder("UserPrefs: ")
+        var added = 0
+        for ((k, v) in ordered) {
+            val piece = "$k=$v"
+            if (sb.length + piece.length + 2 > MAX_PROMPT_CHARS) break
+            if (added > 0) sb.append("; ")
+            sb.append(piece)
+            added++
+            if (added >= 5) break
+        }
+        return if (added > 0) sb.append('\n').toString() else ""
+    }
+
+    @Synchronized fun encodeJson(): String {
+        val sb = StringBuilder("{")
+        var first = true
+        for ((k, v) in prefs) {
+            if (!first) sb.append(',')
+            first = false
+            sb.append('"').append(esc(k)).append("\":\"").append(esc(v)).append('"')
+        }
+        return sb.append('}').toString()
+    }
+
+    @Synchronized fun decodeAndMerge(raw: String): Int {
+        if (raw.isBlank() || raw.length > 64_000) return 0
+        var loaded = 0
+        val pairRe = Regex("\"((?:\\\\.|[^\"\\\\])+)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])+)\"")
+        for (m in pairRe.findAll(raw)) {
+            val k = m.groupValues[1].replace("\\\"", "\"").replace("\\\\", "\\")
+            val v = m.groupValues[2].replace("\\\"", "\"").replace("\\\\", "\\")
+            if (isSafeEntry(k, v)) {
+                prefs[k.take(32)] = v.take(48)
+                loaded++
+            }
+        }
+        while (prefs.size > MAX_ITEMS) {
+            val first = prefs.keys.firstOrNull() ?: break
+            prefs.remove(first)
+        }
+        return loaded
+    }
+
+    @Synchronized fun loadOnce(file: java.io.File) {
+        val path = file.absolutePath
+        if (loadedPath == path) return
+        loadedPath = path
+        try {
+            if (file.isFile && file.length() in 2..(64 * 1024L)) {
+                decodeAndMerge(file.readText())
+                dirty = false
+            }
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized fun saveIfDirty(file: java.io.File) {
+        if (!dirty) return
+        try {
+            file.writeText(encodeJson())
+            dirty = false
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized fun clear() {
+        prefs.clear()
+        dirty = false
+        loadedPath = null
+    }
+
+    private fun esc(s: String): String =
+        s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+}
+
+
 
 
 

@@ -2,13 +2,19 @@ package com.farid.divepilot
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 object WindowFilter {
     /**
@@ -801,11 +807,63 @@ class PilotAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Dialog-free screenshot capture via AccessibilityService.takeScreenshot() (Android 11+/14+),
+     * inspired by Freedive. Returns null cleanly on pre-R devices, FLAG_SECURE screens, or OS
+     * screenshot rate-limits so AgentEngine falls back to text-only mode without stalling.
+     */
+    fun captureScreenshotBitmap(timeoutMs: Long = 650L): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val now = System.currentTimeMillis()
+        if (now - lastA11yShotMs < 350L) return null
+        lastA11yShotMs = now
+        val latch = CountDownLatch(1)
+        val outRef = AtomicReference<Bitmap?>(null)
+        return try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                screenshotExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hw = screenshot.hardwareBuffer
+                        try {
+                            val wrapped = Bitmap.wrapHardwareBuffer(hw, screenshot.colorSpace)
+                            if (wrapped != null) {
+                                val soft = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                wrapped.recycle()
+                                outRef.set(soft)
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            try { hw.close() } catch (_: Exception) {}
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        latch.countDown()
+                    }
+                }
+            )
+            if (latch.await(timeoutMs.coerceIn(150L, 1200L), TimeUnit.MILLISECONDS)) {
+                outRef.get()
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     companion object {
         @Volatile var instance: PilotAccessibilityService? = null
         @Volatile var currentPackage: String = ""
         @Volatile var trainingListener: ((String, String, Int, Int) -> Unit)? = null
         private val uiChangeSeq = AtomicLong(0L)
         private val uiChangeLock = Object()
+        private val screenshotExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "divepilot-a11y-shot").apply { isDaemon = true }
+        }
+        @Volatile private var lastA11yShotMs = 0L
     }
 }

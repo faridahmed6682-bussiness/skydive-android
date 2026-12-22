@@ -635,6 +635,69 @@ class SkydiveSpeedTest {
         assertNull(AutoTier0Store.lookup("com.google.android.youtube", "skip ad", movedLive))
         AutoTier0Store.clear()
     }
+
+    @Test fun appPolicyStoreEnforcesSafetyOnBankingAppsAndPersists() {
+        AppPolicyStore.clear()
+        // Normal app defaults to SMART and cycles SMART -> TRUST -> HARD -> SMART
+        assertEquals(AppPolicyMode.SMART, AppPolicyStore.modeFor("com.google.android.youtube"))
+        assertEquals(AppPolicyMode.TRUST, AppPolicyStore.cycleMode("com.google.android.youtube"))
+        assertTrue(AppPolicyStore.shouldSkipCloudSafetyCheck("com.google.android.youtube"))
+        assertEquals(AppPolicyMode.HARD, AppPolicyStore.cycleMode("com.google.android.youtube"))
+        assertTrue(AppPolicyStore.requiresEveryTapApproval("com.google.android.youtube"))
+        assertEquals(AppPolicyMode.SMART, AppPolicyStore.cycleMode("com.google.android.youtube"))
+
+        // Sensitive/banking app can NEVER be set to TRUST even via JSON injection
+        assertEquals(AppPolicyMode.HARD, AppPolicyStore.setMode("com.bkash.customerapp", AppPolicyMode.TRUST))
+        assertFalse(AppPolicyStore.shouldSkipCloudSafetyCheck("com.bkash.customerapp"))
+        AppPolicyStore.decodeAndMerge("""{"com.konasl.nagad":"TRUST","com.android.settings":"TRUST"}""")
+        assertEquals(AppPolicyMode.HARD, AppPolicyStore.modeFor("com.konasl.nagad"))
+        assertEquals(AppPolicyMode.TRUST, AppPolicyStore.modeFor("com.android.settings"))
+        val saved = AppPolicyStore.encodeJson()
+        AppPolicyStore.clear()
+        assertEquals(3, AppPolicyStore.decodeAndMerge(saved))
+        assertEquals(AppPolicyMode.HARD, AppPolicyStore.modeFor("com.bkash.customerapp"))
+        assertEquals(AppPolicyMode.HARD, AppPolicyStore.modeFor("com.konasl.nagad"))
+        assertEquals(AppPolicyMode.TRUST, AppPolicyStore.modeFor("com.android.settings"))
+        AppPolicyStore.clear()
+    }
+
+    @Test fun userMemoryStoreFiltersSecretsAndCapsPromptLength() {
+        UserMemoryStore.clear()
+        assertTrue(UserMemoryStore.remember("lang", "bn"))
+        UserMemoryStore.recordAppAffinity("com.google.android.youtube", "Shorts", sensitive = false)
+        // Must block passwords/OTP/banking targets
+        assertFalse(UserMemoryStore.remember("bank_pin", "1234"))
+        assertFalse(UserMemoryStore.remember("otp", "998877"))
+        UserMemoryStore.recordAppAffinity("com.bkash.customerapp", "Send Money", sensitive = false)
+
+        val prompt = UserMemoryStore.promptBlock("com.google.android.youtube")
+        assertTrue(prompt.startsWith("UserPrefs:"))
+        assertTrue(prompt.contains("top_youtube=Shorts"))
+        assertTrue(prompt.length <= 156)
+
+        val raw = UserMemoryStore.encodeJson()
+        UserMemoryStore.clear()
+        assertTrue(UserMemoryStore.decodeAndMerge(raw) >= 2)
+        assertTrue(UserMemoryStore.promptBlock("com.google.android.youtube").contains("Shorts"))
+        UserMemoryStore.clear()
+    }
+
+    @Test fun intentCommandParserSupportsBengaliDigitsAndHourOnlyAlarms() {
+        assertEquals("7:30", IntentCommandParser.normalizeDigits("৭:৩০"))
+        val alarmBn = IntentCommandParser.parse("সকাল ৭টায় অ্যালার্ম দাও")
+        assertTrue(alarmBn is DirectCommand.SetAlarm)
+        assertEquals(7, (alarmBn as DirectCommand.SetAlarm).hour)
+        assertEquals(0, alarmBn.minute)
+
+        val alarmPm = IntentCommandParser.parse("রাত ৯:১৫ অ্যালার্ম")
+        assertTrue(alarmPm is DirectCommand.SetAlarm)
+        assertEquals(21, (alarmPm as DirectCommand.SetAlarm).hour)
+        assertEquals(15, alarmPm.minute)
+
+        val timerBn = IntentCommandParser.parse("৫ মিনিটের টাইমার দাও")
+        assertTrue(timerBn is DirectCommand.SetTimer)
+        assertEquals(300, (timerBn as DirectCommand.SetTimer).seconds)
+    }
 }
 
 

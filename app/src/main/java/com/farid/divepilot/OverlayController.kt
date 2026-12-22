@@ -789,8 +789,14 @@ class OverlayController(private val context: Context) {
         }
     }
 
-    /** Approval gate card. Callback on main thread. */
-    fun askApproval(title: String, detail: String, onResult: (Boolean) -> Unit) {
+    /** Approval gate card with optional Buddy-style per-app Change mode toggle. Callback on main thread. */
+    fun askApproval(
+        title: String,
+        detail: String,
+        modeBadge: String = "",
+        onChangeMode: (() -> String)? = null,
+        onResult: (Boolean) -> Unit
+    ) {
         main.post {
             hideApprovalNow()
             if (!canDraw()) { onResult(false); return@post }
@@ -833,6 +839,31 @@ class OverlayController(private val context: Context) {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(10) }
             })
+            if (onChangeMode != null) {
+                card.addView(TextView(context).apply {
+                    text = "⚙ অ্যাপ মোড: ${modeBadge.ifBlank { "Smart" }}  •  বদলান"
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    textSize = 12.5f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    minHeight = dp(48)
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(12).toFloat()
+                        setColor(Color.parseColor("#1A3B82F6"))
+                        setStroke(dp(1), Color.parseColor("#553B82F6"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        val updated = onChangeMode()
+                        text = "⚙ অ্যাপ মোড: $updated  •  বদলান"
+                    }
+                })
+            }
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(

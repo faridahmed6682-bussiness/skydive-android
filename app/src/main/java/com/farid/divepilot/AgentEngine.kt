@@ -106,8 +106,12 @@ class AgentEngine(
         val runStartMs = System.currentTimeMillis()
         val actionCacheFile = java.io.File(context.filesDir, "divepilot-action-cache.json")
         val autoTier0File = java.io.File(context.filesDir, "divepilot-auto-tier0.json")
+        val appPolicyFile = java.io.File(context.filesDir, "divepilot-app-policy.json")
+        val userMemoryFile = java.io.File(context.filesDir, "divepilot-user-memory.json")
         SkydiveActionCache.loadOnce(actionCacheFile)
         AutoTier0Store.loadOnce(autoTier0File)
+        AppPolicyStore.loadOnce(appPolicyFile)
+        UserMemoryStore.loadOnce(userMemoryFile)
         val prewarmLanes = settings.lanes()
         if (prewarmLanes.isNotEmpty()) {
             ModelClient.prewarmEndpoints(prewarmLanes.map { it.baseUrl })
@@ -367,8 +371,9 @@ class AgentEngine(
                     contentApp = contentApp
                 )
                 val capture = CaptureService.instance
-                val useTextOnly = !wantScreenshot || (capture == null && screenElems.isNotEmpty())
-                if (wantScreenshot && capture == null && screenElems.isNotEmpty()) {
+                val canA11yShot = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+                val useTextOnly = !wantScreenshot || (capture == null && !canA11yShot && screenElems.isNotEmpty())
+                if (wantScreenshot && capture == null && !canA11yShot && screenElems.isNotEmpty()) {
                     log("ℹ️ Screen capture বন্ধ — Accessibility Tree দিয়েই চেষ্টা করছি")
                 }
                 val usedPlannerThisStep = forcePlannerNext || loopGuard.isStuck || consecutiveNoChange >= 1
@@ -481,7 +486,8 @@ class AgentEngine(
                         uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
                         notifyStep(step, 0, goal, phaseLabel)
                     } else {
-                        if (capture == null) {
+                        val useA11yFallbackShot = capture == null
+                        if (useA11yFallbackShot && android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
                             fail("Screen capture চালু নেই — app থেকে 'Screen চালু' করুন"); return
                         }
                         // Overlap skill pack lookup & embedding retrieval with screenshot capture/JPEG encoding.
@@ -517,13 +523,31 @@ class AgentEngine(
                         // In stealth mode no chrome/pointer/status pill exists, avoiding capture flicker & delay.
                         val needHideChrome = !stealth() || settings.showBubble
                         if (needHideChrome) overlay.prepareForCapture()
-                        var bitmap = capture.captureBitmap()
-                        if (bitmap == null) { Thread.sleep(250); bitmap = capture.captureBitmap() }
+                        var bitmap = if (capture != null) {
+                            capture.captureBitmap()
+                        } else {
+                            // Freedive-style dialog-free fallback via AccessibilityService.takeScreenshot()
+                            a11y.captureScreenshotBitmap()
+                        }
+                        if (bitmap == null && capture != null) {
+                            Thread.sleep(200)
+                            bitmap = capture.captureBitmap()
+                        }
                         if (needHideChrome) overlay.restoreAfterCapture()
-                        if (bitmap == null) {
+                        if (bitmap == null && useA11yFallbackShot && screenElems.isNotEmpty()) {
+                            // Fallback cleanly to text-only if OS denied/rate-limited a11y screenshot.
+                            val realSize = a11y.realScreenSize()
+                            w = realSize.first; h = realSize.second
+                            if (!stealth()) overlay.startPointerThinking()
+                            if (visionSkillLatch.await(300L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                                parallelSkillBlock = visionSkillRef.get()
+                            }
+                            uiStatus("ধাপ $step", showStop = true)
+                            notifyStep(step, 0, goal, "দ্রুত দেখছি…")
+                        } else if (bitmap == null) {
                             fail("Screen পড়া যাচ্ছে না — Screen দেখা আবার চালু করে পুরো screen (entire screen) বেছে নিন")
                             return
-                        }
+                        } else {
                         // Coordinate scaling must match physical screen dimensions for accurate gestures.
                         val realSize = a11y.realScreenSize()
                         w = realSize.first; h = realSize.second
@@ -575,6 +599,7 @@ class AgentEngine(
                         val phaseLabel = counterPrefix + (plan.activeSubgoal?.let { "🪂 ${it.take(22)}" } ?: "স্ক্রিন দেখছি…")
                         uiStatus(if (taskCounter.isTracking) "ধাপ $step • ${taskCounter.completed}/${taskCounter.targetCount}" else "ধাপ $step", showStop = true)
                         notifyStep(step, 0, goal, phaseLabel)
+                        }
                     }
                     val tokenSaver = settings.tokenSaverEnabled
                     uiPayload = if (tokenSaver) {
@@ -659,6 +684,7 @@ class AgentEngine(
                                 "Pkg: $beforePkg\n" +
                                     plan.promptBlock() +
                                     taskCounter.promptBlock() +
+                                    UserMemoryStore.promptBlock(beforePkg) +
                                     (if (kbOpenThisStep) "Keyboard: OPEN covering bottom y>=$kbTopThisStep..1000. If your target is obscured beneath the keyboard, press enter or back to close keyboard.\n" else "") +
                                     skillBlock +
                                     blacklistBlock +
@@ -1067,11 +1093,13 @@ class AgentEngine(
                     step++
                     continue
                 }
-                var needsGate = settings.approveEveryTap && execAction.action in setOf("tap", "long_press", "type") ||
+                var needsGate = (settings.approveEveryTap || AppPolicyStore.requiresEveryTapApproval(beforePkg)) &&
+                    execAction.action in setOf("tap", "long_press", "type") ||
                     SafetyGate.needsApproval(execAction, goal, targetText) ||
                     (execAction.action == "type" && a11y.focusedIsPassword())
                 val effectiveTargetLabel = targetText.ifBlank { targetElemPre?.label.orEmpty() }
                 if (!needsGate &&
+                    !AppPolicyStore.shouldSkipCloudSafetyCheck(beforePkg) &&
                     DecisionProtocol.shouldCheckSafety(execAction, goal, effectiveTargetLabel) &&
                     settings.geminiKey().isNotBlank() && GeminiDecisionClient.isAvailable()
                 ) {
@@ -1420,6 +1448,7 @@ class AgentEngine(
                         if (promoted && plannerTier != "AutoTier0") {
                             log("⚡ AutoTier0 প্রোমোট হয়েছে: ${resolvedLabel.take(24)} (পরেরবার 0 LLM)")
                         }
+                        UserMemoryStore.recordAppAffinity(beforePkg, resolvedLabel, stepGatedOrSensitive)
                         pendingSpots.recordCandidate(
                             PendingLearnedSpot(
                                 pkg = beforePkg,
@@ -1719,6 +1748,8 @@ class AgentEngine(
             prefetcher.cancel()
             try { SkydiveActionCache.saveIfDirty(actionCacheFile) } catch (_: Exception) {}
             try { AutoTier0Store.saveIfDirty(autoTier0File) } catch (_: Exception) {}
+            try { AppPolicyStore.saveIfDirty(appPolicyFile) } catch (_: Exception) {}
+            try { UserMemoryStore.saveIfDirty(userMemoryFile) } catch (_: Exception) {}
             try { skillPackStore.flushHealthIfDirty() } catch (_: Exception) {}
             if (outcome == "done" || outcome == "stopped") {
                 try { checkpoints.clear() } catch (_: Exception) {}
@@ -1967,12 +1998,24 @@ class AgentEngine(
     private fun awaitApproval(action: AgentAction, targetText: String): Boolean {
         val latch = CountDownLatch(1)
         var result = false
+        val pkg = PilotAccessibilityService.currentPackage
         speak("অনুমতি লাগবে")
         val detail = buildString {
             if (targetText.isNotBlank()) append("বাটন/জায়গা: \"$targetText\"\n")
             append(action.reason)
         }
-        overlay.askApproval(describe(action), detail) { approved ->
+        overlay.askApproval(
+            title = describe(action),
+            detail = detail,
+            modeBadge = AppPolicyStore.modeFor(pkg).labelBn,
+            onChangeMode = if (pkg.isNotBlank()) {
+                {
+                    val next = AppPolicyStore.cycleMode(pkg)
+                    log("⚙ অ্যাপ মোড বদলানো হয়েছে (${pkg.substringAfterLast('.')}): ${next.labelBn}")
+                    next.labelBn
+                }
+            } else null
+        ) { approved ->
             result = approved; latch.countDown()
         }
         // 60s timeout = deny; STOP also releases the gate.

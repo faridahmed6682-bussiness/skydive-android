@@ -38,8 +38,15 @@ object IntentCommandParser {
         .replace(Regex("^(?:for|on|in|এ|তে|-এ|-তে)\\s+", RegexOption.IGNORE_CASE), "")
         .trim(' ', '-', '—', ',', '.', '।', '"', '\'')
 
+    fun normalizeDigits(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            if (ch in '০'..'৯') append(('0'.code + (ch.code - '০'.code)).toChar())
+            else append(ch)
+        }
+    }
+
     fun parse(goal: String): DirectCommand? {
-        val g = goal.trim()
+        val g = normalizeDigits(goal.trim())
         val low = g.lowercase()
 
         // 0) Flashlight / torch toggle (zero LLM)
@@ -119,13 +126,16 @@ object IntentCommandParser {
             }
         }
 
-        // 2) Alarm (24h/12h HH:MM)
+        // 2) Alarm (24h/12h HH:MM or hour-only like "সকাল ৭টায় অ্যালার্ম" / "7 pm alarm")
         if ("alarm" in low || "অ্যালার্ম" in low) {
-            val m = Regex("(\\d{1,2})[:.](\\d{2})").find(low)
-            if (m != null) {
-                var hour = m.groupValues[1].toIntOrNull() ?: -1
-                val minute = m.groupValues[2].toIntOrNull() ?: -1
-                if (("pm" in low || "রাত" in low || "বিকাল" in low || "দুপুর" in low) && hour in 1..11) {
+            val hm = Regex("(\\d{1,2})[:.](\\d{2})").find(low)
+            val hourOnly = if (hm == null) {
+                Regex("(\\d{1,2})\\s*(?:am|pm|টায়|টায়|টা|o'?clock)(?=\\s|$|[.,।])", RegexOption.IGNORE_CASE).find(low)
+            } else null
+            if (hm != null || hourOnly != null) {
+                var hour = (hm ?: hourOnly)!!.groupValues[1].toIntOrNull() ?: -1
+                val minute = hm?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                if (("pm" in low || "রাত" in low || "বিকাল" in low || "বিকেল" in low || "দুপুর" in low) && hour in 1..11) {
                     hour += 12
                 } else if (("am" in low || "ভোর" in low || "সকাল" in low) && hour == 12) {
                     hour = 0
