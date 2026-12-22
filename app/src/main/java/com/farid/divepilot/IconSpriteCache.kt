@@ -138,6 +138,34 @@ object IconCandidateSelector {
         )
         return keywords.any { it in g }
     }
+
+    /**
+     * True when the tree already exposes a clearly matching labeled button/input for [goal],
+     * meaning we should NOT waste ~1.5s probing unrelated unlabeled icons via a Sprite Strip LLM call.
+     */
+    fun hasStrongLabeledMatch(goal: String, elements: List<ScreenElement>, minScore: Int = 48): Boolean {
+        if (goal.isBlank() || elements.isEmpty()) return false
+        val labeledActionable = elements.filter {
+            (it.kind == "button" || it.kind == "input") &&
+                it.label.isNotBlank() &&
+                !it.state.contains("disabled", ignoreCase = true)
+        }
+        if (labeledActionable.isEmpty()) return false
+        val best = CandidateRanker.rank(labeledActionable, goal).firstOrNull() ?: return false
+        return best.score >= minScore
+    }
+
+    /** Decides whether running a Sprite Strip vision probe is worth the latency on this step. */
+    fun shouldRunSpriteProbe(
+        goal: String,
+        elements: List<ScreenElement>,
+        remainingIcons: List<ScreenElement>,
+        alreadyTriedThisScreen: Boolean
+    ): Boolean {
+        if (alreadyTriedThisScreen || remainingIcons.isEmpty()) return false
+        if (hasStrongLabeledMatch(goal, elements)) return false
+        return goalMentionsIconTarget(goal) || remainingIcons.size >= 3
+    }
 }
 
 /**

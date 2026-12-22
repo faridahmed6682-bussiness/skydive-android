@@ -175,4 +175,42 @@ class TreeAndBatchSpeedTest {
         assertTrue(IconCandidateSelector.goalMentionsIconTarget("সার্চ আইকনে চাপো"))
         assertFalse(IconCandidateSelector.goalMentionsIconTarget("স্ক্রল ডাউন"))
     }
+
+    @Test
+    fun iconSpriteProbe_isSkippedWhenStrongLabeledTargetAlreadyExists() {
+        val searchBtn = ScreenElement("e1", "button", "Search", 880, 90, 810, 60, 950, 120)
+        val unknownIcons = listOf(
+            ScreenElement("e2", "button", "", 920, 200, 880, 175, 960, 225),
+            ScreenElement("e3", "button", "", 920, 300, 880, 275, 960, 325),
+            ScreenElement("e4", "button", "", 920, 400, 880, 375, 960, 425)
+        )
+        // Even though goal mentions "Search" and 3 unlabeled icons exist, the labeled Search button wins -> DO NOT stall!
+        assertTrue(IconCandidateSelector.hasStrongLabeledMatch("Search চাপো", listOf(searchBtn) + unknownIcons))
+        assertFalse(
+            IconCandidateSelector.shouldRunSpriteProbe(
+                goal = "Search চাপো",
+                elements = listOf(searchBtn) + unknownIcons,
+                remainingIcons = unknownIcons,
+                alreadyTriedThisScreen = false
+            )
+        )
+        // When NO matching labeled button exists, Sprite Strip probe SHOULD run.
+        assertTrue(
+            IconCandidateSelector.shouldRunSpriteProbe(
+                goal = "সার্চ আইকনে চাপো",
+                elements = unknownIcons,
+                remainingIcons = unknownIcons,
+                alreadyTriedThisScreen = false
+            )
+        )
+        // Never repeat on the same screen signature.
+        assertFalse(
+            IconCandidateSelector.shouldRunSpriteProbe(
+                goal = "সার্চ আইকনে চাপো",
+                elements = unknownIcons,
+                remainingIcons = unknownIcons,
+                alreadyTriedThisScreen = true
+            )
+        )
+    }
 }

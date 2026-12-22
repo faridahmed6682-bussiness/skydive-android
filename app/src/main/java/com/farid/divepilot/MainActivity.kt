@@ -1053,6 +1053,23 @@ class MainActivity : ComponentActivity() {
                 toast(desc)
                 return desc
             }
+            // Instant zero-LLM global navigation ("back", "home", "recents") before API/Capture gates.
+            val a11yFast = PilotAccessibilityService.instance
+            val quickNav = FastLocalPlanner.matchSingleStep(g)
+            if (a11yFast != null && quickNav != null && quickNav.action in setOf("back", "home", "recents")) {
+                val ok = when (quickNav.action) {
+                    "back" -> a11yFast.back()
+                    "home" -> a11yFast.home()
+                    "recents" -> a11yFast.recents()
+                    else -> false
+                }
+                if (ok) {
+                    TokenTracker.recordZeroLlmHit(700L)
+                    appendLog("⚡ Fast-path: ${quickNav.reason} (0 LLM)")
+                    refreshAllState()
+                    return quickNav.reason
+                }
+            }
         }
         if (settings.lanes().isEmpty()) {
             toast("আগে Model ট্যাবে API key সেভ করুন")
@@ -1062,7 +1079,8 @@ class MainActivity : ComponentActivity() {
             toast("Setup ট্যাবে Accessibility চালু করুন")
             return "Accessibility চালু নেই, ব্যবহারকারীকে চালু করতে বলো"
         }
-        if (CaptureService.instance == null) {
+        val canA11yOnly = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+        if (CaptureService.instance == null && !canA11yOnly) {
             if (isActivityResumed && !isFinishing && !isDestroyed) {
                 toast("আগে 'Screen দেখা চালু' করুন, তারপর আবার শুরু করুন")
                 requestCapture()
@@ -1249,14 +1267,24 @@ class MainActivity : ComponentActivity() {
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {}
-                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    if (partial.isNotBlank()) {
+                        updateState { it.copy(goalText = partial) }
+                    }
+                }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
         }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, settings.voiceLang)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 600L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 400L)
         }
         recognizer?.startListening(intent)
     }

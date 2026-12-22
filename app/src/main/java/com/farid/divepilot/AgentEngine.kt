@@ -123,6 +123,7 @@ class AgentEngine(
         val macroRecorder = if (resumeHistory.isEmpty() && settings.macrosEnabled) MacroRecorder(goal) else null
         val telemetry = StepTelemetry()
         var telemetrySummaryLogged = false
+        var initialQuickFrame: PilotAccessibilityService.ScreenFrame? = null
         fun emitTelemetrySummaryOnce() {
             if (!telemetrySummaryLogged && telemetry.count > 0) {
                 telemetrySummaryLogged = true
@@ -187,8 +188,8 @@ class AgentEngine(
                 }
                 // Zero-LLM direct label match (e.g. "Search চাপো", "tap Play") — still runs SafetyGate!
                 if (a11yQuick != null) {
-                    val liveElems = a11yQuick.screenElements()
-                    val directTap = DirectLabelMatcher.match(resolvedGoal, liveElems)
+                    val quickFrame = a11yQuick.screenFrame()
+                    val directTap = DirectLabelMatcher.match(resolvedGoal, quickFrame.elements)
                     if (directTap != null && directTap.x in 0..1000 && directTap.y in 0..1000) {
                         val (dw, dh) = a11yQuick.realScreenSize()
                         val targetText = a11yQuick.nodeTextAt(directTap.x * dw / 1000, directTap.y * dh / 1000)
@@ -211,6 +212,8 @@ class AgentEngine(
                             log("🛑 অনুমতি মেলেনি — থামলাম")
                             return
                         }
+                    } else {
+                        initialQuickFrame = quickFrame
                     }
                 }
             }
@@ -316,17 +319,26 @@ class AgentEngine(
                 allLanes, settings.plannerModel, settings.strictVisionRouting
             )
             var plan = HierarchicalPlanner.decompose(goal)
+            val asyncPlannedSubgoals = java.util.concurrent.atomic.AtomicReference<List<String>?>(null)
+            var asyncPlanAdopted = false
+            // Run LLM task decomposition in parallel so Step 1 clicks immediately without a +1-2.5s blocking wait.
             if (resumeHistory.isEmpty() && (plan.isMultiStep || (goal.length > 70 && hasFollowUpAction(goal))) && plannerLanes.isNotEmpty()) {
-                val planned = ModelClient.planTask(
-                    plannerLanes, goal, PilotAccessibilityService.currentPackage,
-                    isStopped = { stopRequested }
-                )
-                if (planned.size >= 2) {
-                    plan = TaskPlan(subgoals = planned, currentIndex = 0)
-                    log("🧭 Planner (${planned.size} ধাপ): ${planned.joinToString(" → ")}")
-                } else if (plan.isMultiStep) {
+                if (plan.isMultiStep) {
                     log("🧭 Plan (${plan.subgoals.size} ধাপ): ${plan.subgoals.joinToString(" → ")}")
                 }
+                Thread({
+                    try {
+                        if (!stopRequested) {
+                            val planned = ModelClient.planTask(
+                                plannerLanes, goal, PilotAccessibilityService.currentPackage,
+                                isStopped = { stopRequested }
+                            )
+                            if (planned.size >= 2 && !stopRequested) {
+                                asyncPlannedSubgoals.set(planned)
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }, "divepilot-async-planner").apply { isDaemon = true; start() }
             } else if (plan.isMultiStep) {
                 log("🧭 Plan (${plan.subgoals.size} ধাপ): ${plan.subgoals.joinToString(" → ")}")
             }
@@ -353,7 +365,17 @@ class AgentEngine(
             var verifyRejectCount = 0
             var lastVerifySig = ""
             var lastStalledScrollPkgSig: Pair<String, String>? = null
-            var handedOffScreen: HandedOffScreen? = null
+            var handedOffScreen: HandedOffScreen? = initialQuickFrame?.let { qf ->
+                val (qKbOpen, qKbTop) = PilotAccessibilityService.instance?.keyboardBoundsNorm() ?: (false to 1000)
+                HandedOffScreen(
+                    pkg = qf.pkg,
+                    elements = qf.elements,
+                    screenSig = TrainingContext.signature(qf.elements),
+                    uiSeq = qf.seq,
+                    kbOpen = qKbOpen,
+                    kbTop = qKbTop
+                )
+            }
             var activeSweepSeed: PageBatchSweeper.SweepSeed? = null
             val sweptRowKeys = LinkedHashSet<String>()
             val spriteTriedSigs = HashSet<String>()
@@ -380,6 +402,8 @@ class AgentEngine(
                 }
                 if (steers.isNotEmpty()) {
                     prefetcher.cancel()
+                    asyncPlannedSubgoals.set(null)
+                    asyncPlanAdopted = true
                     handedOffScreen = null
                     activeSweepSeed = null
                     sweptRowKeys.clear()
@@ -391,6 +415,14 @@ class AgentEngine(
                     forceScreenshot = CaptureService.instance != null
                     forcePlannerNext = true
                     notifyStep(step, 0, goal, "নির্দেশ বদলানো হচ্ছে…")
+                } else if (!asyncPlanAdopted && step > resumeStep) {
+                    asyncPlannedSubgoals.getAndSet(null)?.let { planned ->
+                        if (planned.size >= 2) {
+                            plan = TaskPlan(subgoals = planned, currentIndex = 0)
+                            asyncPlanAdopted = true
+                            log("🧭 Planner (${planned.size} ধাপ): ${planned.joinToString(" → ")}")
+                        }
+                    }
                 }
 
                 val tStepStart = System.currentTimeMillis()
@@ -608,15 +640,18 @@ class AgentEngine(
                         if (cacheByRes.isNotEmpty()) {
                             combinedElems = IconSpriteBuilder.applyHints(combinedElems, cacheByRes)
                         }
-                        // 2) If unlabeled icons remain and matter for this goal, crop ONLY those icons into a tiny Sprite Strip.
+                        // 2) Smart-gate Sprite Strip probe: NEVER stall fast voice commands when a clear labeled button already matches!
                         val remainingIcons = IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10)
                         val spriteKey = "$beforePkg|$screenSig"
-                        val shouldSpriteProbe = remainingIcons.isNotEmpty() &&
-                            canA11yShot &&
+                        val shouldSpriteProbe = canA11yShot &&
                             !SpeculativePrefetchPolicy.isSensitivePackage(beforePkg) &&
-                            spriteTriedSigs.add(spriteKey) &&
-                            (IconCandidateSelector.goalMentionsIconTarget(goal) || remainingIcons.size >= 3)
-                        if (shouldSpriteProbe && !stopRequested) {
+                            IconCandidateSelector.shouldRunSpriteProbe(
+                                goal = plan.activeSubgoal ?: goal,
+                                elements = combinedElems,
+                                remainingIcons = remainingIcons,
+                                alreadyTriedThisScreen = spriteKey in spriteTriedSigs
+                            )
+                        if (shouldSpriteProbe && spriteTriedSigs.add(spriteKey) && !stopRequested) {
                             val needHideProbe = !stealth() || settings.showBubble
                             if (needHideProbe) overlay.prepareForCapture()
                             val probeBmp = try {
@@ -766,7 +801,13 @@ class AgentEngine(
                                 if (strip.cachedLabels.isNotEmpty()) {
                                     combinedElems = IconSpriteBuilder.applyHints(combinedElems, strip.cachedLabels)
                                 }
-                                if (strip.stripJpegBase64 != null && strip.unknownEntries.isNotEmpty() &&
+                                val wantStripCall = IconCandidateSelector.shouldRunSpriteProbe(
+                                    goal = plan.activeSubgoal ?: goal,
+                                    elements = combinedElems,
+                                    remainingIcons = IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10),
+                                    alreadyTriedThisScreen = spriteKey in spriteTriedSigs
+                                )
+                                if (wantStripCall && strip.stripJpegBase64 != null && strip.unknownEntries.isNotEmpty() &&
                                     spriteTriedSigs.add(spriteKey) && !stopRequested
                                 ) {
                                     val labeled = ModelClient.labelIconStrip(
@@ -1404,8 +1445,8 @@ class AgentEngine(
                     }
                 }
                 if (stopRequested) return
-                // Overlap real screenSnapshot capture with the crisp pointer glide to avoid added latency.
-                val beforeSnap = a11y.screenSnapshot()
+                // Reuse already-collected elements for the pre-click snapshot (eliminates a redundant 420-node tree scan).
+                val beforeSnap = PilotAccessibilityService.buildSnapshot(beforePkg, combinedElems)
                 if (isPointerTarget && !needsGate) {
                     val waitLeft = PointerMotion.remainingWaitMs(
                         glideMs = glideMs,
