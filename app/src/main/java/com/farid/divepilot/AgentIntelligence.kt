@@ -3081,86 +3081,7 @@ object PageBatchSweeper {
     ): Int = elements.count { matchesRole(it, seed) && rowKey(it) !in clickedRowKeys }
 }
 
-/**
- * Per-step elapsed time router enforcing ~1-2s latency targets:
- * trims optional cloud probes/secondary grounding when elapsed budget grows,
- * while NEVER bypassing local SafetyGate or fail-closed approval rules.
- */
-class StepDeadlineRouter(
-    private val stepStartMs: Long,
-    val softBudgetMs: Long = 1_200L,
-    val hardBudgetMs: Long = 1_850L
-) {
-    fun elapsedMs(nowMs: Long = System.currentTimeMillis()): Long =
-        (nowMs - stepStartMs).coerceAtLeast(0L)
-
-    fun isPastSoft(nowMs: Long = System.currentTimeMillis()): Boolean =
-        elapsedMs(nowMs) >= softBudgetMs
-
-    fun isPastHard(nowMs: Long = System.currentTimeMillis()): Boolean =
-        elapsedMs(nowMs) >= hardBudgetMs
-
-    fun allowExtraSpriteProbe(nowMs: Long = System.currentTimeMillis()): Boolean =
-        elapsedMs(nowMs) < 550L
-
-    fun allowSecondaryGrounding(lastNoChange: Boolean, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val elapsed = elapsedMs(nowMs)
-        return if (lastNoChange) elapsed < 1_350L else elapsed < 650L
-    }
-
-    fun allowCloudDecisionVerify(nowMs: Long = System.currentTimeMillis()): Boolean =
-        elapsedMs(nowMs) < softBudgetMs
-
-    fun allowSpeculativePrefetch(nowMs: Long = System.currentTimeMillis()): Boolean =
-        elapsedMs(nowMs) < hardBudgetMs
-
-    fun effectiveSettleBudgetMs(
-        baseMs: Long,
-        isBrowser: Boolean,
-        isEnter: Boolean,
-        nowMs: Long = System.currentTimeMillis()
-    ): Long {
-        val elapsed = elapsedMs(nowMs)
-        if (isEnter || isBrowser) {
-            return if (elapsed >= hardBudgetMs) (baseMs * 65 / 100).coerceAtLeast(520L) else baseMs
-        }
-        return when {
-            elapsed >= hardBudgetMs -> (baseMs / 2).coerceAtLeast(240L)
-            elapsed >= softBudgetMs -> (baseMs * 72 / 100).coerceAtLeast(300L)
-            else -> baseMs
-        }
-    }
-}
-
-data class VisualVerifyResult(
-    val changed: Boolean,
-    val globalBits: Int,
-    val patchBits: Int
-)
-
-/**
- * Pure JVM-testable zero-LLM pixel-hash verifier using 64-bit dHash Hamming distance.
- * Confirms WebView/Canvas/icon taps locally when Accessibility reports NO_CHANGE.
- */
-object LocalVisualVerifier {
-    fun verifyVisualDelta(
-        beforeGlobalHash: String,
-        afterGlobalHash: String,
-        beforePatchHash: String = "",
-        afterPatchHash: String = ""
-    ): VisualVerifyResult {
-        val globalBits = if (beforeGlobalHash.length == 16 && afterGlobalHash.length == 16) {
-            IconHash.hammingDistance(beforeGlobalHash, afterGlobalHash)
-        } else 0
-        val patchBits = if (beforePatchHash.length == 16 && afterPatchHash.length == 16) {
-            IconHash.hammingDistance(beforePatchHash, afterPatchHash)
-        } else 0
-        val changed = patchBits >= 6 || globalBits >= 5
-        return VisualVerifyResult(changed = changed, globalBits = globalBits, patchBits = patchBits)
-    }
-}
-
-/** Per-step phase latency & click-accuracy record for real p50/p95, stale-abort & recovery telemetry. */
+/** Per-step phase latency & click-accuracy record for real p50/p95 telemetry. */
 data class StepTiming(
     val step: Int,
     val tier: String,
@@ -3172,15 +3093,12 @@ data class StepTiming(
     val totalMs: Long,
     val isClick: Boolean,
     val firstTapAccurate: Boolean,
-    val isZeroLlm: Boolean,
-    val staleAborted: Boolean = false,
-    val recovered: Boolean = false
+    val isZeroLlm: Boolean
 )
 
 /**
  * Pure JVM-testable rolling step telemetry collecting per-phase latency (`tree`, `shot`, `llm`,
- * `act`, `settle`), exact `p50` / `p95` step completion times, 0-LLM ratio, first-tap accuracy,
- * stale-abort rate, and recovery rate.
+ * `act`, `settle`), exact `p50` / `p95` step completion times, 0-LLM ratio, and first-tap accuracy.
  */
 class StepTelemetry {
     private val items = ArrayList<StepTiming>()
@@ -3219,21 +3137,6 @@ class StepTelemetry {
         return (z * 100) / items.size
     }
 
-    @Synchronized fun staleAbortCount(): Int = items.count { it.staleAborted }
-
-    @Synchronized fun staleRatePct(): Int {
-        if (items.isEmpty()) return 0
-        return (staleAbortCount() * 100) / items.size
-    }
-
-    @Synchronized fun recoveryCount(): Int = items.count { it.recovered }
-
-    @Synchronized fun recoveryRatePct(): Int {
-        val clicks = items.count { it.isClick || it.recovered }
-        if (clicks == 0) return 0
-        return (recoveryCount() * 100) / clicks
-    }
-
     fun formatStepBreakdown(m: StepTiming): String {
         val parts = ArrayList<String>(5)
         if (m.treeMs > 0L) parts.add("tree:${m.treeMs}")
@@ -3251,15 +3154,11 @@ class StepTelemetry {
         val clicks = clickStepsCount()
         val acc = firstTapAccuracyPct()
         val zPct = zeroLlmPct()
-        val stales = staleAbortCount()
-        val recs = recoveryCount()
         return buildString {
             append("📊 স্পিড রিপোর্ট (${items.size} ধাপ): ")
             append("p50=${p50}ms · p95=${p95}ms")
             if (clicks > 0) append(" · ১ম ক্লিক নির্ভুলতা=${acc}% ($clicks)")
             append(" · 0-LLM=${zPct}%")
-            if (stales > 0) append(" · স্টেল-রক্ষা=${stales}টি (${staleRatePct()}%)")
-            if (recs > 0) append(" · রিকভারি=${recs}টি")
         }
     }
 

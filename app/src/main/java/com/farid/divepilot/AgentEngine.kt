@@ -384,9 +384,6 @@ class AgentEngine(
             val pendingCachePayloads = ArrayList<SkydiveActionCache.Entry>()
             var lastZeroLlmCacheTap: Triple<String, String, String>? = null
             var lastZeroLlmAutoTier0Key: Pair<String, String>? = null
-            var lastPromptPkg = ""
-            var lastPromptElems: List<ScreenElement> = emptyList()
-            var lastTapPointForRoi: Pair<Int, Int>? = null
             var emptySweepScrolls = 0
             var step = resumeStep
             while (!stopRequested) {
@@ -434,8 +431,6 @@ class AgentEngine(
                 }
 
                 val tStepStart = System.currentTimeMillis()
-                val deadlineRouter = StepDeadlineRouter(tStepStart)
-                val prevStepNoChange = lastNoChange
                 val beforePkg = PilotAccessibilityService.currentPackage
                 val liveSeqNow = a11y.currentUiSeq()
                 val reusedFrame = handedOffScreen?.takeIf {
@@ -483,10 +478,6 @@ class AgentEngine(
                 var cleanJpegForGrounding: String? = null
                 var deferredGroundingBitmap: android.graphics.Bitmap? = null
                 var blackFrame = false
-                var preCallRoiCrop: ZoomCropRect? = null
-                var preCallRoiImgSize: Pair<Int, Int> = 0 to 0
-                var preStepGlobalHash = ""
-                var preTapPatchHash = ""
                 var combinedElems: List<ScreenElement> = screenElems
                 var usedLane = ""
                 var usedMs = 0L
@@ -686,7 +677,6 @@ class AgentEngine(
                         val remainingIcons = IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10)
                         val spriteKey = "$beforePkg|$screenSig"
                         val shouldSpriteProbe = canA11yShot &&
-                            deadlineRouter.allowExtraSpriteProbe() &&
                             !SpeculativePrefetchPolicy.isSensitivePackage(beforePkg) &&
                             IconCandidateSelector.shouldRunSpriteProbe(
                                 goal = plan.activeSubgoal ?: goal,
@@ -809,7 +799,6 @@ class AgentEngine(
                         val realSize = a11y.realScreenSize()
                         w = realSize.first; h = realSize.second
                         blackFrame = isNearBlack(bitmap)
-                        if (!blackFrame) preStepGlobalHash = ModelClient.bitmapDHash(bitmap)
                         val effGroundingUrl = settings.effectiveGroundingBaseUrl()
                         val wantOmniShot = !blackFrame && !richTree && settings.omniParserUrl.isNotBlank()
                         val rawJpeg = if (wantOmniShot) ModelClient.screenshotBase64(bitmap, emptyList()) else null
@@ -839,13 +828,12 @@ class AgentEngine(
                                 if (strip.cachedLabels.isNotEmpty()) {
                                     combinedElems = IconSpriteBuilder.applyHints(combinedElems, strip.cachedLabels)
                                 }
-                                val wantStripCall = deadlineRouter.allowExtraSpriteProbe() &&
-                                    IconCandidateSelector.shouldRunSpriteProbe(
-                                        goal = plan.activeSubgoal ?: goal,
-                                        elements = combinedElems,
-                                        remainingIcons = IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10),
-                                        alreadyTriedThisScreen = spriteKey in spriteTriedSigs
-                                    )
+                                val wantStripCall = IconCandidateSelector.shouldRunSpriteProbe(
+                                    goal = plan.activeSubgoal ?: goal,
+                                    elements = combinedElems,
+                                    remainingIcons = IconCandidateSelector.selectUnlabeledIcons(combinedElems, 10),
+                                    alreadyTriedThisScreen = spriteKey in spriteTriedSigs
+                                )
                                 if (wantStripCall && strip.stripJpegBase64 != null && strip.unknownEntries.isNotEmpty() &&
                                     spriteTriedSigs.add(spriteKey) && !stopRequested
                                 ) {
@@ -870,36 +858,14 @@ class AgentEngine(
                                 }
                             }
                         }
-                        val roiCandidate = if (!blackFrame && (!usedPlannerThisStep || lastNoChange)) {
-                            RoiCropPlanner.selectRoiRect(
-                                goal = fastCacheGoal,
-                                elements = combinedElems,
-                                imgW = bitmap.width,
-                                imgH = bitmap.height,
-                                lastNoChange = lastNoChange,
-                                isStuck = loopGuard.isStuck,
-                                lastTapX = lastTapPointForRoi?.first ?: -1,
-                                lastTapY = lastTapPointForRoi?.second ?: -1,
-                                richTree = richTree
-                            )
-                        } else null
-                        val roiShot = roiCandidate?.let { crop ->
-                            ModelClient.croppedRegionBase64(bitmap, crop, combinedElems, goal = fastCacheGoal)
-                        }
-                        if (roiShot != null && roiCandidate != null) {
-                            b64 = roiShot
-                            preCallRoiCrop = roiCandidate
-                            preCallRoiImgSize = bitmap.width to bitmap.height
-                        } else {
-                            val maxDetailShot = !settings.tokenSaverEnabled || loopGuard.isStuck || lastNoChange ||
-                                usedPlannerThisStep || step == resumeStep || ModelClient.shouldUseHighDetail(combinedElems)
-                            b64 = ModelClient.screenshotBase64(
-                                bitmap,
-                                if (blackFrame) emptyList() else combinedElems,
-                                maxDetail = maxDetailShot,
-                                goal = fastCacheGoal
-                            )
-                        }
+                        val maxDetailShot = !settings.tokenSaverEnabled || loopGuard.isStuck || lastNoChange ||
+                            usedPlannerThisStep || step == resumeStep || ModelClient.shouldUseHighDetail(combinedElems)
+                        b64 = ModelClient.screenshotBase64(
+                            bitmap,
+                            if (blackFrame) emptyList() else combinedElems,
+                            maxDetail = maxDetailShot,
+                            goal = fastCacheGoal
+                        )
                         // Lazy-grounding optimization: keep bitmap only if needed for fallback grounding,
                         // avoiding eager double-JPEG compression on every step.
                         if (!blackFrame && settings.groundingEnabled && effGroundingUrl.isNotBlank()) {
@@ -935,33 +901,16 @@ class AgentEngine(
                         }
                     } else emptySet()
                     uiPayload = if (tokenSaver) {
-                        val deltaComp = if (b64 == null && !usedPlannerThisStep && !lastNoChange &&
-                            !loopGuard.isStuck && lastPromptPkg == beforePkg && lastPromptElems.isNotEmpty()
-                        ) {
-                            ElementCompressor.compressDelta(
-                                previous = lastPromptElems,
-                                current = combinedElems,
-                                goal = activeGoalForSkills,
-                                learnedLabels = learnedLabelSet
-                            )
-                        } else null
-                        if (deltaComp != null) {
-                            TokenTracker.recordSaved(deltaComp.estimatedSavedTokens)
-                            deltaComp.text
-                        } else {
-                            val comp = ElementCompressor.compress(
-                                combinedElems,
-                                goal = activeGoalForSkills,
-                                learnedLabels = learnedLabelSet
-                            )
-                            TokenTracker.recordSaved(comp.estimatedSavedTokens)
-                            comp.text
-                        }
+                        val comp = ElementCompressor.compress(
+                            combinedElems,
+                            goal = activeGoalForSkills,
+                            learnedLabels = learnedLabelSet
+                        )
+                        TokenTracker.recordSaved(comp.estimatedSavedTokens)
+                        comp.text
                     } else {
                         combinedElems.joinToString("\n") { it.toPromptLine() }
                     }
-                    lastPromptPkg = beforePkg
-                    lastPromptElems = combinedElems
                     val (promptHistory, savedHistTok) = if (tokenSaver) {
                         HistoryPruner.prune(history, maxRecent = 10)
                     } else {
@@ -1051,7 +1000,6 @@ class AgentEngine(
                                     skillBlock +
                                     blacklistBlock +
                                     chatBlock +
-                                    (if (preCallRoiCrop != null) RoiCropPlanner.formatRoiPromptHint(preCallRoiCrop, preCallRoiImgSize.first, preCallRoiImgSize.second) else "") +
                                     (if (blackFrame) "NOTE: screenshot is black (secure/hidden content). Use ONLY the screen elements list below with exact IDs/centres; do not guess coordinates.\n" else "") +
                                     learnedText(
                                         goalQuery = plan.activeSubgoal ?: goal,
@@ -1101,15 +1049,7 @@ class AgentEngine(
                     deferredGroundingBitmap = null
                     return
                 }
-                val roiRemap = preCallRoiCrop
-                val rawActionFirst = if (roiRemap != null && preCallRoiImgSize.first > 0 && preCallRoiImgSize.second > 0) {
-                    val a0 = rawBatch.first()
-                    if (a0.action in setOf("tap", "long_press", "type") && a0.targetId.isBlank() && a0.x in 0..1000 && a0.y in 0..1000) {
-                        val (sx, sy) = ZoomCropHelper.mapCropPointToScreen(roiRemap, a0.x, a0.y, preCallRoiImgSize.first, preCallRoiImgSize.second)
-                        a0.copy(x = sx, y = sy)
-                    } else a0
-                } else rawBatch.first()
-                val rawAction = rawActionFirst
+                val rawAction = rawBatch.first()
                 val queuedFollowUps = if (settings.actionChunkingEnabled && rawBatch.size > 1) {
                     rawBatch.drop(1).map { ActionParser.resolveTarget(it, combinedElems) }
                 } else emptyList()
@@ -1120,7 +1060,6 @@ class AgentEngine(
                 val groundingUrl = settings.effectiveGroundingBaseUrl()
                 val groundingModelName = settings.effectiveGroundingModel()
                 if (settings.groundingEnabled && groundingUrl.isNotBlank() &&
-                    deadlineRouter.allowSecondaryGrounding(lastNoChange) &&
                     GroundingClient.shouldGroundFast(
                         action = action,
                         lastNoChange = lastNoChange,
@@ -1187,14 +1126,6 @@ class AgentEngine(
                             action = action.copy(x = finalX, y = finalY, targetId = "")
                             visuallyGrounded = true
                         }
-                    }
-                }
-                if (!blackFrame && action.action in setOf("tap", "long_press") && action.x in 0..1000 && action.y in 0..1000 &&
-                    (!richTree || contentApp || action.targetId.isBlank())
-                ) {
-                    deferredGroundingBitmap?.takeIf { !it.isRecycled }?.let { bmp ->
-                        if (preStepGlobalHash.isEmpty()) preStepGlobalHash = ModelClient.bitmapDHash(bmp)
-                        preTapPatchHash = ModelClient.bitmapDHash(bmp, action.x, action.y)
                     }
                 }
                 deferredGroundingBitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -1559,7 +1490,6 @@ class AgentEngine(
                     (execAction.action == "type" && a11y.focusedIsPassword())
                 val effectiveTargetLabel = targetText.ifBlank { targetElemPre?.label.orEmpty() }
                 if (!needsGate &&
-                    deadlineRouter.allowCloudDecisionVerify() &&
                     !AppPolicyStore.shouldSkipCloudSafetyCheck(beforePkg) &&
                     DecisionProtocol.shouldCheckSafety(execAction, goal, effectiveTargetLabel) &&
                     settings.geminiKey().isNotBlank() && GeminiDecisionClient.isAvailable()
@@ -1625,22 +1555,6 @@ class AgentEngine(
                     if (PointerMotion.shouldAbortBeforeClick(glideStartSeq, seqNow, stopRequested, packageChanged = pkgDrifted, targetCollision = labelCollision)) {
                         if (stopRequested) return
                         overlay.hideMarker()
-                        telemetry.record(
-                            StepTiming(
-                                step = step,
-                                tier = plannerTier,
-                                treeMs = treeMs,
-                                shotMs = shotMs,
-                                llmMs = if (isFastTier) 0L else usedMs,
-                                dispatchMs = (System.currentTimeMillis() - tDispatchStart).coerceAtLeast(0L),
-                                settleMs = 0L,
-                                totalMs = (System.currentTimeMillis() - tStepStart).coerceAtLeast(1L),
-                                isClick = execAction.action in setOf("tap", "long_press"),
-                                firstTapAccurate = false,
-                                isZeroLlm = isFastTier,
-                                staleAborted = true
-                            )
-                        )
                         log("↺ ক্লিকের আগেই স্ক্রিন বদলেছে — আবার যাচাই করছি")
                         step++
                         continue
@@ -1660,28 +1574,6 @@ class AgentEngine(
                     val sweepMs = overlay.animatePointer(ex, ey, fastPath = true)
                     if (sweepMs > 0L) Thread.sleep(PointerMotion.remainingWaitMs(sweepMs, 0L, fastPath = true))
                 }
-                if (!blackFrame && execAction.action in setOf("tap", "long_press") &&
-                    execAction.x in 0..1000 && execAction.y in 0..1000 &&
-                    (!richTree || contentApp || execAction.targetId.isBlank()) &&
-                    preTapPatchHash.isEmpty()
-                ) {
-                    val verifyPreCap = CaptureService.instance
-                    if (verifyPreCap != null) {
-                        val needHidePre = !stealth() || settings.showBubble
-                        if (needHidePre) overlay.prepareForCapture()
-                        val preBmp = try { verifyPreCap.captureBitmap() } finally { if (needHidePre) overlay.restoreAfterCapture() }
-                        if (preBmp != null) {
-                            try {
-                                if (!isNearBlack(preBmp)) {
-                                    if (preStepGlobalHash.isEmpty()) preStepGlobalHash = ModelClient.bitmapDHash(preBmp)
-                                    preTapPatchHash = ModelClient.bitmapDHash(preBmp, execAction.x, execAction.y)
-                                }
-                            } finally {
-                                preBmp.recycle()
-                            }
-                        }
-                    }
-                }
                 val seqBeforeExec = a11y.currentUiSeq()
                 val res = execute(execAction, a11y, w, h, targetElemPre, combinedElems)
                 val ok = res.ok
@@ -1690,18 +1582,13 @@ class AgentEngine(
                 val tSettleStart = System.currentTimeMillis()
                 var usedTapRetry = false
                 val isBrowserNow = TapStrategy.isBrowserPackage(beforePkg)
-                val rawSettleBudgetMs = when {
+                val settleBudgetMs = when {
                     execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 1100L
                     ScrollGeometry.isScrollAction(execAction.action) -> 620L
                     execAction.action == "type" -> 320L
                     isFastTier || execAction.targetId.isNotBlank() -> 440L
                     else -> 560L
                 }
-                val settleBudgetMs = deadlineRouter.effectiveSettleBudgetMs(
-                    baseMs = rawSettleBudgetMs,
-                    isBrowser = isBrowserNow,
-                    isEnter = execAction.action == "enter"
-                )
                 var tapFinalChanged = false
                 var learnedTouchFallback = false
                 var settleOutcome = SettleOutcome(changed = false, reacted = false, frame = null)
@@ -1824,46 +1711,7 @@ class AgentEngine(
                     kbTop = afterKbTop
                 )
                 val reflection = ActionReflector.reflect(execAction, beforePkg, afterPkg, screenElems, afterElems, ok)
-                var lastNoChangeResolved = reflection.verdict == ReflectionVerdict.NO_CHANGE
-                if (ok && lastNoChangeResolved && execAction.action in setOf("tap", "long_press") &&
-                    (!richTree || contentApp || execAction.targetId.isBlank()) && !blackFrame && !stopRequested
-                ) {
-                    val verifyAfterCap = CaptureService.instance
-                    if (verifyAfterCap != null && (preStepGlobalHash.isNotEmpty() || preTapPatchHash.isNotEmpty())) {
-                        val needHideV = !stealth() || settings.showBubble
-                        if (needHideV) overlay.prepareForCapture()
-                        val afterBmp = try { verifyAfterCap.captureBitmap() } finally { if (needHideV) overlay.restoreAfterCapture() }
-                        if (afterBmp != null) {
-                            try {
-                                if (!isNearBlack(afterBmp)) {
-                                    val afterGlobal = if (preStepGlobalHash.isNotEmpty()) ModelClient.bitmapDHash(afterBmp) else ""
-                                    val afterPatch = if (preTapPatchHash.isNotEmpty()) {
-                                        ModelClient.bitmapDHash(afterBmp, execAction.x, execAction.y)
-                                    } else ""
-                                    val visDelta = LocalVisualVerifier.verifyVisualDelta(
-                                        beforeGlobalHash = preStepGlobalHash,
-                                        afterGlobalHash = afterGlobal,
-                                        beforePatchHash = preTapPatchHash,
-                                        afterPatchHash = afterPatch
-                                    )
-                                    if (visDelta.changed) {
-                                        lastNoChangeResolved = false
-                                        tapFinalChanged = true
-                                        log("👁️‍🗨️ লোকাল পিক্সেল ভেরিফাই: পরিবর্তন নিশ্চিত (${visDelta.patchBits}b/${visDelta.globalBits}b)")
-                                    }
-                                }
-                            } finally {
-                                afterBmp.recycle()
-                            }
-                        }
-                    }
-                }
-                lastNoChange = lastNoChangeResolved
-                lastTapPointForRoi = if (execAction.action in setOf("tap", "long_press") &&
-                    execAction.x in 0..1000 && execAction.y in 0..1000
-                ) {
-                    execAction.x to execAction.y
-                } else null
+                lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
                 val stepLlmMs = if (isFastTier) 0L else usedMs
                 val totalStepMs = (System.currentTimeMillis() - tStepStart).coerceAtLeast(1L)
                 val stepMetric = StepTiming(
@@ -1877,8 +1725,7 @@ class AgentEngine(
                     totalMs = totalStepMs,
                     isClick = execAction.action in setOf("tap", "long_press"),
                     firstTapAccurate = ok && !lastNoChange && !usedTapRetry,
-                    isZeroLlm = isFastTier,
-                    recovered = ok && !lastNoChange && (usedTapRetry || prevStepNoChange)
+                    isZeroLlm = isFastTier
                 )
                 telemetry.record(stepMetric)
                 if (!isFastTier && stepLlmMs > 0L) {
@@ -1886,7 +1733,7 @@ class AgentEngine(
                 }
                 loopGuard.onStepResult(lastNoChange)
                 if (plan.isMultiStep && (reflection.verdict == ReflectionVerdict.APP_SWITCHED ||
-                        (!lastNoChange && reflection.verdict == ReflectionVerdict.PROGRESSED && execAction.action in setOf("tap", "enter")))
+                        (reflection.verdict == ReflectionVerdict.PROGRESSED && execAction.action in setOf("tap", "enter")))
                 ) {
                     plan = plan.advance()
                 }
@@ -1901,21 +1748,19 @@ class AgentEngine(
                     add("${execAction.action} ${execAction.reason} -> ${if (ok) "ok" else "failed"}")
                     add(reflection.note)
                 }
-                val nextCanPrefetch = !stopRequested &&
-                    deadlineRouter.allowSpeculativePrefetch() &&
-                    SpeculativePrefetchPolicy.canPrefetch(
-                        actionOk = ok,
-                        actionChanged = !lastNoChange,
-                        stepSensitive = needsGate || execAction.sensitive,
-                        hasFollowUps = queuedFollowUps.isNotEmpty(),
-                        steeringPending = pendingSteering.isNotEmpty(),
-                        isStuck = loopGuard.isStuck,
-                        trackingCount = taskCounter.isTracking,
-                        richTree = TreePolicy.isRichTree(afterElems),
-                        contentApp = TreePolicy.isContentDependentPackage(afterPkg),
-                        afterPkg = afterPkg,
-                        afterElements = afterElems
-                    )
+                val nextCanPrefetch = !stopRequested && SpeculativePrefetchPolicy.canPrefetch(
+                    actionOk = ok,
+                    actionChanged = !lastNoChange,
+                    stepSensitive = needsGate || execAction.sensitive,
+                    hasFollowUps = queuedFollowUps.isNotEmpty(),
+                    steeringPending = pendingSteering.isNotEmpty(),
+                    isStuck = loopGuard.isStuck,
+                    trackingCount = taskCounter.isTracking,
+                    richTree = TreePolicy.isRichTree(afterElems),
+                    contentApp = TreePolicy.isContentDependentPackage(afterPkg),
+                    afterPkg = afterPkg,
+                    afterElements = afterElems
+                )
                 if (nextCanPrefetch) {
                     val prefGoalForSkills = nextPlanSnap.activeSubgoal ?: goal
                     val prefStates = if (afterKbOpen) setOf("keyboard_open") else emptySet()
@@ -2152,7 +1997,7 @@ class AgentEngine(
                 if (reflection.verdict == ReflectionVerdict.APP_SWITCHED) {
                     onLiveFrameEvent("অ্যাপ বদলেছে: ${afterPkg.substringAfterLast('.')}", false)
                 }
-                if (lastNoChange) {
+                if (reflection.verdict == ReflectionVerdict.NO_CHANGE) {
                     consecutiveNoChange++
                     blacklist.recordFailure(screenSig, execAction, matchedEl?.label?.ifBlank { targetText } ?: targetText)
                     if (execAction.action in setOf("tap", "long_press") && !stepGatedOrSensitive) {
@@ -2315,24 +2160,6 @@ class AgentEngine(
                                 PageBatchSweeper.isWrongSweepTargetCollision(nextEl, a11y.nodeTextAt(sxPx, syPx), sweepRunSeed.role)
                             } else false
                             if (PointerMotion.shouldAbortBeforeClick(sGlideSeq, sSeqNow, stopRequested, packageChanged = sPkgDrifted, targetCollision = sCollision)) {
-                                if (!stopRequested) {
-                                    telemetry.record(
-                                        StepTiming(
-                                            step = step,
-                                            tier = "PageSweep",
-                                            treeMs = 0L,
-                                            shotMs = 0L,
-                                            llmMs = 0L,
-                                            dispatchMs = 0L,
-                                            settleMs = 0L,
-                                            totalMs = 1L,
-                                            isClick = true,
-                                            firstTapAccurate = false,
-                                            isZeroLlm = true,
-                                            staleAborted = true
-                                        )
-                                    )
-                                }
                                 log("↺ PageSweep গ্লাইডের মধ্যে স্ক্রিন বদলেছে — আবার যাচাই করছি")
                                 break
                             }
@@ -2538,24 +2365,6 @@ class AgentEngine(
                                 ClickPrecisionGuard.isWrongTargetCollision(nextTargetText, a11y.nodeTextAt(bTargetPx, bTargetPy))
                             } else false
                             if (PointerMotion.shouldAbortBeforeClick(bGlideStartSeq, bSeqNow, stopRequested, packageChanged = bPkgDrifted, targetCollision = bCollision)) {
-                                if (!stopRequested) {
-                                    telemetry.record(
-                                        StepTiming(
-                                            step = step,
-                                            tier = "Batch",
-                                            treeMs = 0L,
-                                            shotMs = 0L,
-                                            llmMs = 0L,
-                                            dispatchMs = 0L,
-                                            settleMs = 0L,
-                                            totalMs = 1L,
-                                            isClick = regroundedNext.action in setOf("tap", "long_press"),
-                                            firstTapAccurate = false,
-                                            isZeroLlm = true,
-                                            staleAborted = true
-                                        )
-                                    )
-                                }
                                 log("↺ Batch গ্লাইডের মধ্যে স্ক্রিন বদলেছে — আবার দেখছি")
                                 break
                             }
