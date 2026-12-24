@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android's network security config cannot express "RFC1918 LAN only":
+  domain matching is by hostname suffix, so 192.168.0.0/16 / 10.0.0.0/8
+  cannot be allowlisted here without enumerating every address. A
+  self-hosted OmniParser/grounding box on the user's own LAN is a normal
+  setup and only speaks plain HTTP, so cleartext is permitted at the
+  platform layer and enforced in code instead: every user-configured
+  endpoint (OmniParser, grounding, skill packs, model lanes) must pass
+  HostAllowlist, which allows HTTP only for the exact localhost/LAN host
+  the user typed, refuses credentials in URLs, metadata/link-local/CGNAT
+  and non-canonical IP forms, and requires HTTPS for everything else.
+  Built-in provider endpoints are hardcoded HTTPS. Do not add a new
+  outbound client that skips HostAllowlist.
+-->
 <network-security-config>
-    <!-- Never allow cleartext HTTP to arbitrary internet hosts; only loopback/emulator hosts. -->
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">10.0.2.2</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

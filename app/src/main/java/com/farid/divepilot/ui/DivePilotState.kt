@@ -22,6 +22,9 @@ data class DivePilotUiState(
     val captureReady: Boolean = false,
     val batteryExempt: Boolean = false,
     val shizukuInstalled: Boolean = false,
+    val shizukuStatusBn: String = "",
+    val shizukuEnabled: Boolean = true,
+    val scheduleSummaryBn: String = "কোনো সময়সূচি নেই",
     val imeEnabled: Boolean = false,
     val imeSelected: Boolean = false,
 
@@ -165,5 +168,9 @@ class DivePilotActions(
     val onRunBenchmark: () -> Unit,
     val onUploadGithub: (repo: String, token: String) -> Unit,
     val onImportGithub: (repo: String, token: String) -> Unit,
-    val onClearLogs: () -> Unit
+    val onClearLogs: () -> Unit,
+    val onRequestShizukuPermission: () -> Unit = {},
+    val onToggleShizuku: (Boolean) -> Unit = {},
+    val onScheduleReminder: () -> Unit = {},
+    val onCancelSchedules: () -> Unit = {}
 )

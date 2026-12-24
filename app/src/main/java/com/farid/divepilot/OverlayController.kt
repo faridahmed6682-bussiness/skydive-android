@@ -273,7 +273,29 @@ class OverlayController(private val context: Context) {
     var onCursorAiChipSelected: ((reply: String, autoSend: Boolean, alreadyInserted: Boolean, previousInserted: String) -> Unit)? = null
     var onCursorBarClose: (() -> Unit)? = null
 
+    // Skyfall bubble state: explicit listening/working/speaking/confirm/
+    // paused/done/error machine rendered as the bubble glyph + description.
+    private val bubbleMachine = BubbleStateMachine()
+    val bubbleState: BubbleState get() = bubbleMachine.state
+
     fun canDraw(): Boolean = AndroidSettings.canDrawOverlays(context)
+
+    /** Drive the bubble through the Skyfall state machine (glyph + a11y label). */
+    fun onBubbleEvent(event: BubbleEvent) {
+        val next = bubbleMachine.onEvent(event)
+        main.post {
+            bubble?.text = SkyfallBubble.glyph(next)
+            bubble?.contentDescription = SkyfallBubble.contentDescriptionBn(next)
+        }
+    }
+
+    fun setBubbleState(state: BubbleState) {
+        bubbleMachine.set(state)
+        main.post {
+            bubble?.text = SkyfallBubble.glyph(state)
+            bubble?.contentDescription = SkyfallBubble.contentDescriptionBn(state)
+        }
+    }
 
     private fun params(w: Int, h: Int, focusable: Boolean = false): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= 26)
@@ -314,7 +336,8 @@ class OverlayController(private val context: Context) {
                 setStroke(dp(2), Color.parseColor("#A5F3FC"))
             }
             elevation = dp(6).toFloat()
-            contentDescription = "DivePilot bubble: tap to talk, long press to stop"
+            text = SkyfallBubble.glyph(bubbleMachine.state)
+            contentDescription = SkyfallBubble.contentDescriptionBn(bubbleMachine.state)
         }
         val p = params(dp(56), dp(56)).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -443,7 +466,7 @@ class OverlayController(private val context: Context) {
                     maxWidth = dp(160)
                 }
                 val stop = TextView(context).apply {
-                    this.text = "STOP"
+                    this.text = SkyfallBubble.STOP_LABEL_BN
                     setTextColor(Color.parseColor("#FB7185"))
                     textSize = 10.5f
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -1295,7 +1318,7 @@ class OverlayController(private val context: Context) {
                 ).apply { topMargin = dp(12) }
             }
             val cancelBtn = TextView(context).apply {
-                text = "বাতিল"
+                text = SkyfallBubble.CANCEL_LABEL_BN
                 gravity = Gravity.CENTER
                 setTextColor(Color.parseColor("#FB7185"))
                 textSize = 13.5f
@@ -1316,7 +1339,7 @@ class OverlayController(private val context: Context) {
                 }
             }
             val resumeBtn = TextView(context).apply {
-                text = "সম্পন্ন — চালিয়ে যাও"
+                text = "সম্পন্ন — " + SkyfallBubble.RESUME_LABEL_BN
                 gravity = Gravity.CENTER
                 setTextColor(Color.parseColor("#042F2E"))
                 textSize = 13.5f

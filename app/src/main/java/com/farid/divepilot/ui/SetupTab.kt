@@ -308,28 +308,100 @@ fun SetupTab(
             }
         }
 
-        // Optional Shizuku / ADB awareness card
+        // Shizuku control card: real status, permission request, restart guide.
         Card(
             colors = CardDefaults.cardColors(containerColor = CockpitSurface),
             border = BorderStroke(1.dp, CockpitBorder),
             shape = MaterialTheme.shapes.large
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Rounded.Terminal, contentDescription = null, tint = if (state.shizukuInstalled) PilotEmerald else PilotMuted, modifier = Modifier.size(22.dp))
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Shizuku / Wireless ADB (ঐচ্ছিক)", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        if (state.shizukuInstalled) "Shizuku ইনস্টল পাওয়া গেছে — উন্নত কন্ট্রোলের জন্য প্রস্তুত।"
-                        else "সাধারণ ব্যবহারে লাগে না। Accessibility আটকে গেলে ভবিষ্যৎ ADB মোডের জন্য ঐচ্ছিক।",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = PilotMuted
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Terminal, contentDescription = null, tint = if (state.shizukuInstalled) PilotEmerald else PilotMuted, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Shizuku উন্নত কন্ট্রোল (ঐচ্ছিক)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            state.shizukuStatusBn.ifBlank {
+                                if (state.shizukuInstalled) "Shizuku ইনস্টল পাওয়া গেছে।"
+                                else "সাধারণ ব্যবহারে লাগে না — Accessibility দিয়েই কাজ চলবে।"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                }
+                Text(
+                    "টাকা/OTP/পাসওয়ার্ডের ধাপে Shizuku কখনো অনুমতি বা নিজে-করুন ধাপ এড়াতে পারবে না।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = actions.onRequestShizukuPermission,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("setup_shizuku_permission_btn")
+                    ) { Text("Shizuku অনুমতি দিন") }
+                    OutlinedButton(
+                        onClick = { actions.onToggleShizuku(!state.shizukuEnabled) },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("setup_shizuku_toggle_btn")
+                    ) { Text(if (state.shizukuEnabled) "বন্ধ করুন" else "চালু করুন") }
+                }
+                Text(
+                    "ফোন রিস্টার্টের পর: Settings → Developer options → Wireless debugging চালু করুন, " +
+                        "তারপর Shizuku অ্যাপ খুলে Start চাপুন। প্রথমবার pairing code লাগতে পারে। " +
+                        "Shizuku চালু হলে এখানে এসে ‘Shizuku অনুমতি দিন’ চাপুন।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+            }
+        }
+
+        // Scheduled automation card (notify; UI-action goals stay gated).
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, CockpitBorder),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("সময়সূচি (Scheduled automation)", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    state.scheduleSummaryBn,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+                Text(
+                    "হোমে লেখা কাজটা ১ ঘণ্টা পর মনে করিয়ে দেবে। ফোন লক থাকলে বা টাকা/OTP-র কাজ হলে নিজে চালাবে না, শুধু জানাবে।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = actions.onScheduleReminder,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("setup_schedule_reminder_btn")
+                    ) { Text("১ ঘণ্টা পর মনে করাও") }
+                    OutlinedButton(
+                        onClick = actions.onCancelSchedules,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("setup_schedule_cancel_btn")
+                    ) { Text("বাতিল") }
                 }
             }
         }

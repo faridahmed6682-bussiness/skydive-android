@@ -18,6 +18,11 @@ import java.util.concurrent.TimeUnit
 object OmniParserClient {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val client = OkHttpClient.Builder()
+        // Redirects are followed manually with an allowlist re-check per
+        // hop: an auto-redirect could bounce the screenshot POST to a
+        // host the user never configured.
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .callTimeout(12, TimeUnit.SECONDS)
@@ -29,23 +34,79 @@ object OmniParserClient {
         return if (clean.endsWith("/parse")) "$clean/" else "$clean/parse/"
     }
 
+    /** Last allowlist rejection reason, for surfacing in the engine log. */
+    @Volatile var lastBlockReason: String? = null
+        private set
+
+    fun clearBlockReason() {
+        lastBlockReason = null
+    }
+
     /** Calls OmniParser server; returns visual ScreenElements (v1, v2, ...) or emptyList on error. */
     fun parseScreenshot(serverUrl: String, jpegBase64: String): List<ScreenElement> {
         val url = parseEndpoint(serverUrl)
         if (url.isBlank() || jpegBase64.isBlank()) return emptyList()
-        if (!url.startsWith("https://") && !url.startsWith("http://")) return emptyList()
+        // Deny-default host allowlist: the exact host the user configured
+        // (HTTPS, or HTTP for an exact localhost/LAN self-hosted box);
+        // credentials and non-configured private IPs are refused. The
+        // rejection is surfaced via [lastBlockReason], never silent.
+        val configured = HostAllowlist.configuredHost(serverUrl)
+        val rejection = if (configured == null) "bad_url"
+            else HostAllowlist.rejectionReason(url, setOf(configured))
+        lastBlockReason = rejection
+        if (rejection != null) return emptyList()
+        val configuredHost: String = configured ?: return emptyList()
         return try {
             val escaped = jpegBase64.replace("\\", "\\\\").replace("\"", "\\\"")
             val payload = "{\"base64_image\":\"$escaped\"}"
-            val req = Request.Builder()
-                .url(url)
-                .post(payload.toRequestBody(jsonType))
-                .build()
-            client.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return emptyList()
-                val body = res.body?.string().orEmpty()
-                parseResponse(body)
+            var currentUrl = url
+            var hops = 0
+            var result: List<ScreenElement>? = null
+            while (result == null) {
+                val req = Request.Builder()
+                    .url(currentUrl)
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+                val outcome = client.newCall(req).execute().use { res ->
+                    if (res.code in setOf(301, 302, 307, 308)) {
+                        val location = res.header("Location").orEmpty()
+                        val next = try {
+                            java.net.URI(currentUrl).resolve(location).toString()
+                        } catch (_: Exception) {
+                            ""
+                        }
+                        // Re-check the redirect target against the same
+                        // exact configured host before resending anything.
+                        val hopRejection = if (next.isBlank()) "bad_redirect"
+                            else HostAllowlist.rejectionReason(next, setOf(configuredHost))
+                        if (hopRejection != null || hops >= 3) {
+                            lastBlockReason = hopRejection ?: "too_many_redirects"
+                            null
+                        } else {
+                            next
+                        }
+                    } else if (!res.isSuccessful) {
+                        ""
+                    } else {
+                        parseResponse(res.body?.string().orEmpty())
+                    }
+                }
+                when (outcome) {
+                    is List<*> -> {
+                        @Suppress("UNCHECKED_CAST")
+                        result = outcome as List<ScreenElement>
+                    }
+                    is String -> {
+                        if (outcome.isEmpty()) result = emptyList()
+                        else {
+                            currentUrl = outcome
+                            hops++
+                        }
+                    }
+                    else -> result = emptyList()
+                }
             }
+            result
         } catch (_: Exception) {
             emptyList()
         }
@@ -55,23 +116,39 @@ object OmniParserClient {
     fun parseResponse(jsonBody: String, limit: Int = 50): List<ScreenElement> {
         return try {
             val objRegex = Regex("\\{[^{}]*\"bbox\"\\s*:\\s*\\[[^\\]]+][^{}]*}")
-            val bboxRegex = Regex("\"bbox\"\\s*:\\s*\\[\\s*([0-9.]+)\\s*,\\s*([0-9.]+)\\s*,\\s*([0-9.]+)\\s*,\\s*([0-9.]+)")
+            // Signed values: a partially offscreen box may carry negative
+            // left/top; it is clipped below, never misread as positive.
+            val bboxRegex = Regex("\"bbox\"\\s*:\\s*\\[\\s*(-?[0-9.]+)\\s*,\\s*(-?[0-9.]+)\\s*,\\s*(-?[0-9.]+)\\s*,\\s*(-?[0-9.]+)")
             val out = ArrayList<ScreenElement>()
             for (match in objRegex.findAll(jsonBody)) {
-                if (out.size >= limit) break
+                // Collect extra candidates; dedupe/cap below trims to [limit].
+                if (out.size >= limit.coerceAtLeast(1) * 3) break
                 val chunk = match.value
                 val bm = bboxRegex.find(chunk) ?: continue
                 val rawL = bm.groupValues[1].toDoubleOrNull() ?: continue
                 val rawT = bm.groupValues[2].toDoubleOrNull() ?: continue
                 val rawR = bm.groupValues[3].toDoubleOrNull() ?: continue
                 val rawB = bm.groupValues[4].toDoubleOrNull() ?: continue
-                if (rawL < 0 || rawT < 0 || rawR <= rawL || rawB <= rawT) continue
-                val isNormalized = rawR <= 1.01 && rawB <= 1.01
+                if (rawR <= rawL || rawB <= rawT) continue
+                val isNormalized = rawR <= 1.01 && rawB <= 1.01 &&
+                    rawL >= -1.01 && rawT >= -1.01
                 val scale = if (isNormalized) 1000.0 else 1.0
-                val left = (rawL * scale).toInt().coerceIn(0, 1000)
-                val top = (rawT * scale).toInt().coerceIn(0, 1000)
-                val right = (rawR * scale).toInt().coerceIn(0, 1000)
-                val bottom = (rawB * scale).toInt().coerceIn(0, 1000)
+                val scaledL = rawL * scale
+                val scaledT = rawT * scale
+                val scaledR = rawR * scale
+                val scaledB = rawB * scale
+                // Fully offscreen boxes are dropped; partially offscreen
+                // boxes are clipped to their visible part by dedupeAndCap.
+                // A box wildly larger than the screen is not a control.
+                if (scaledR <= 0.0 || scaledB <= 0.0 ||
+                    scaledL >= 1000.0 || scaledT >= 1000.0 ||
+                    scaledR - scaledL > 1200.0 || scaledB - scaledT > 1200.0
+                ) continue
+                val left = scaledL.toInt()
+                val top = scaledT.toInt()
+                val right = scaledR.toInt()
+                val bottom = scaledB.toInt()
+                if (right <= left || bottom <= top) continue
                 val cx = (left + right) / 2
                 val cy = (top + bottom) / 2
                 val rawType = (ActionParser.stringField(chunk, "type") ?: "icon").lowercase()
@@ -95,7 +172,9 @@ object OmniParserClient {
                     )
                 )
             }
-            out
+            // OmniParser often emits icon+text duplicates for one control.
+            OmniGroundingValidator.dedupeAndCap(out, limit)
+                .mapIndexed { idx, el -> el.copy(id = "v${idx + 1}") }
         } catch (_: Exception) {
             emptyList()
         }

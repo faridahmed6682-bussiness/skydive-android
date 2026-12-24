@@ -86,6 +86,7 @@ class AgentEngine(
         prefetcher.cancel()
         ModelClient.cancelActive()
         overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval(); overlay.hideTakeover(); overlay.hideDebugElements()
+        overlay.onBubbleEvent(BubbleEvent.STOP_REQUESTED)
         uiStatus("🛑 থামানো হয়েছে", showStop = false)
         notifyStep(0, 0, "থামানো হয়েছে", "idle")
         log("🛑 STOP — কাজ থামানো হয়েছে")
@@ -122,13 +123,18 @@ class AgentEngine(
         }
         val macroRecorder = if (resumeHistory.isEmpty() && settings.macrosEnabled) MacroRecorder(goal) else null
         val telemetry = StepTelemetry()
+        val timingRecorder = TimingRecorder()
         var telemetrySummaryLogged = false
         var initialQuickFrame: PilotAccessibilityService.ScreenFrame? = null
         fun emitTelemetrySummaryOnce() {
-            if (!telemetrySummaryLogged && telemetry.count > 0) {
+            if (!telemetrySummaryLogged &&
+                (telemetry.count > 0 || timingRecorder.count > 0)
+            ) {
                 telemetrySummaryLogged = true
                 val report = telemetry.formatTaskSummaryBn()
                 if (report.isNotBlank()) log(report)
+                val receipt = timingRecorder.receipt().format()
+                if (receipt.isNotBlank()) log(receipt)
             }
         }
         TokenTracker.resetTask()
@@ -168,15 +174,55 @@ class AgentEngine(
             if (goalAliasHint.isNotBlank()) {
                 log("🧠 মেমোরি থেকে চিনলাম: ${goalAliasHint.removePrefix("Aliases: ")}")
             }
-            // Fast local path: simple navigation/scroll commands execute with 0 LLM calls.
+            // Handoff detector BEFORE any fast-path: a focused password/OTP
+            // field, CAPTCHA or human-only goal on the CURRENT screen goes
+            // to the user first — quick/direct/macro taps must never race
+            // ahead of it. After a resume, tap fast-paths are skipped for
+            // this run; the main loop re-observes the updated screen.
+            var preLoopHandoffResumed = false
             if (resumeHistory.isEmpty()) {
+                val a11yPre = PilotAccessibilityService.instance
+                val preDecision = if (a11yPre == null) null else try {
+                    HandoffDetector.detect(
+                        signals = a11yPre.handoffSignals(),
+                        hasUsableElements = a11yPre.screenElements().isNotEmpty(),
+                        activeSubgoal = goal
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+                if (preDecision != null) {
+                    val resumedPre = performHandoff(
+                        decision = preDecision,
+                        goal = goal,
+                        step = resumeStep,
+                        subgoal = "",
+                        pkg = PilotAccessibilityService.currentPackage,
+                        history = history
+                    )
+                    if (!resumedPre || stopRequested) {
+                        if (!stopRequested) outcome = "paused"
+                        return
+                    }
+                    preLoopHandoffResumed = true
+                }
+            }
+            // Fast local path: simple navigation/scroll commands execute with 0 LLM calls.
+            if (resumeHistory.isEmpty() && !preLoopHandoffResumed) {
                 val quick = FastLocalPlanner.matchSingleStep(goal)
                 val a11yQuick = PilotAccessibilityService.instance
                 if (quick != null && a11yQuick != null && !SafetyGate.needsApproval(quick, goal)) {
                     val (qw, qh) = a11yQuick.realScreenSize()
                     log("⚡ Fast-path: ${describe(quick)}")
-                    val qRes = execute(quick, a11yQuick, qw, qh)
+                    val qRes = execute(quick, a11yQuick, qw, qh, goal = goal)
                     if (qRes.ok) {
+                        timingRecorder.record(
+                            TimingSample(
+                                ClickTier.TIER0_LOCAL,
+                                (System.currentTimeMillis() - runStartMs).coerceAtLeast(1L),
+                                modelCalls = 0
+                            )
+                        )
                         TokenTracker.recordZeroLlmHit(700L)
                         outcome = "done"
                         uiStatus("✅ শেষ")
@@ -197,8 +243,19 @@ class AgentEngine(
                         val approved = if (needsGate) awaitApproval(directTap, targetText) else true
                         overlay.hideMarker()
                         if (approved && !stopRequested) {
-                            val dRes = execute(directTap, a11yQuick, dw, dh)
+                            val dRes = execute(
+                                directTap, a11yQuick, dw, dh,
+                                goal = goal, targetText = targetText
+                            )
                             if (dRes.ok) {
+                                timingRecorder.record(
+                                    TimingSample(
+                                        ClickTier.TIER0_LOCAL,
+                                        (System.currentTimeMillis() - runStartMs)
+                                            .coerceAtLeast(1L),
+                                        modelCalls = 0
+                                    )
+                                )
                                 TokenTracker.recordZeroLlmHit(850L)
                                 outcome = "done"
                                 uiStatus("✅ ${directTap.reason}")
@@ -344,10 +401,10 @@ class AgentEngine(
             }
             // AppAgentX Macro Replay: zero-LLM replay of previously learned safe multi-step workflows
             // (including parameterized 1-2 slot macros and alias-resolved goals).
-            if (resumeHistory.isEmpty() && settings.macrosEnabled) {
+            if (resumeHistory.isEmpty() && !preLoopHandoffResumed && settings.macrosEnabled) {
                 val matchedMacro = macroStore.findMatch(resolvedGoal) ?: macroStore.findMatch(goal)
                 if (matchedMacro != null) {
-                    val replayOk = replayMacro(matchedMacro, resolvedGoal)
+                    val replayOk = replayMacro(matchedMacro, resolvedGoal, timingRecorder)
                     if (replayOk) return
                     if (stopRequested) return
                     history.add("macro replay did not complete; continue cleanly with the live model")
@@ -362,6 +419,11 @@ class AgentEngine(
                 allLanes, settings.plannerModel, settings.strictVisionRouting
             )
             var plan = HierarchicalPlanner.decompose(goal)
+            // Mobile-Agent state layer: subgoal status/evidence, A/B/C
+            // reflection, capped important notes, 2-failure replan escalation.
+            val mobileTracker = MobileAgentTracker(plan)
+            var lastHandoffSignature = ""
+            if (!stealth()) overlay.onBubbleEvent(BubbleEvent.WORK_STARTED)
             val asyncPlannedSubgoals = java.util.concurrent.atomic.AtomicReference<List<String>?>(null)
             var asyncPlanAdopted = false
             // Run LLM task decomposition in parallel so Step 1 clicks immediately without a +1-2.5s blocking wait.
@@ -408,6 +470,11 @@ class AgentEngine(
             var verifyRejectCount = 0
             var lastVerifySig = ""
             var lastStalledScrollPkgSig: Pair<String, String>? = null
+            var lastRefreshBundle: RefreshBundle? = null
+            var lastTierLogged: ClickTier? = null
+            var suppressGroundingNextStep = false
+            var omniBlockLogged = false
+            var groundingBlockLogged = false
             var handedOffScreen: HandedOffScreen? = initialQuickFrame?.let { qf ->
                 val (qKbOpen, qKbTop) = PilotAccessibilityService.instance?.keyboardBoundsNorm() ?: (false to 1000)
                 HandedOffScreen(
@@ -467,9 +534,13 @@ class AgentEngine(
                 } else if (!asyncPlanAdopted && step > resumeStep) {
                     asyncPlannedSubgoals.getAndSet(null)?.let { planned ->
                         if (planned.size >= 2) {
-                            plan = TaskPlan(subgoals = planned, currentIndex = 0)
+                            // Preserve earned progress: adopting the async plan
+                            // must not reset currentIndex to 0 and repeat a
+                            // subgoal step 1 already completed.
+                            mobileTracker.adoptPlan(planned)
+                            plan = mobileTracker.toTaskPlan()
                             asyncPlanAdopted = true
-                            log("🧭 Planner (${planned.size} ধাপ): ${planned.joinToString(" → ")}")
+                            log("🧭 Planner (${planned.size} ধাপ, ধাপ ${plan.currentIndex + 1} থেকে): ${planned.joinToString(" → ")}")
                         }
                     }
                 }
@@ -477,8 +548,11 @@ class AgentEngine(
                 val tStepStart = System.currentTimeMillis()
                 val beforePkg = PilotAccessibilityService.currentPackage
                 val liveSeqNow = a11y.currentUiSeq()
-                val reusedFrame = handedOffScreen?.takeIf {
-                    it.isReusable(beforePkg, liveSeqNow, steers.isNotEmpty())
+                val reusedFrame = handedOffScreen?.takeIf { frame ->
+                    frame.isReusable(beforePkg, liveSeqNow, steers.isNotEmpty()) &&
+                        (lastRefreshBundle == null || lastRefreshBundle!!.isReusable(
+                            beforePkg, liveSeqNow, frame.screenSig, steers.isNotEmpty()
+                        ))
                 }
                 handedOffScreen = null
                 val (kbOpenThisStep, kbTopThisStep) = if (reusedFrame != null) {
@@ -489,6 +563,48 @@ class AgentEngine(
                 val screenElems = reusedFrame?.elements ?: a11y.screenElements()
                 val richTree = TreePolicy.isRichTree(screenElems)
                 val screenSig = reusedFrame?.screenSig ?: TrainingContext.signature(screenElems)
+                // AutoGLM handoff BEFORE fast-path/cache/model: a focused
+                // password/OTP field, CAPTCHA, split OTP boxes or a human-only
+                // subgoal goes to the user deterministically, even if a weak
+                // model would have tried to type into it.
+                val handoffDecision = try {
+                    HandoffDetector.detect(
+                        signals = a11y.handoffSignals(),
+                        hasUsableElements = screenElems.isNotEmpty(),
+                        // Goal + subgoal: planner wording cannot hide a
+                        // human-only user goal from the detector.
+                        activeSubgoal = goal + " | " + (plan.activeSubgoal ?: "")
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+                if (handoffDecision != null &&
+                    !HandoffDetector.shouldSuppress(
+                        handoffDecision, beforePkg,
+                        screenSig + "#" + screenElems.size, lastHandoffSignature
+                    )
+                ) {
+                    lastHandoffSignature = handoffDecision.signature(
+                        beforePkg, screenSig + "#" + screenElems.size
+                    )
+                    val resumed = performHandoff(
+                        decision = handoffDecision,
+                        goal = goal,
+                        step = step,
+                        subgoal = plan.activeSubgoal.orEmpty(),
+                        pkg = beforePkg,
+                        history = history
+                    )
+                    if (!resumed || stopRequested) {
+                        if (!stopRequested) outcome = "paused"
+                        return
+                    }
+                    forceScreenshot = true
+                    lastNoChange = false
+                    handedOffScreen = null
+                    step++
+                    continue
+                }
                 val richCacheSig = ActionCacheScreenFingerprint.build(
                     beforePkg,
                     PilotAccessibilityService.currentActivity,
@@ -504,7 +620,7 @@ class AgentEngine(
                 val appVersionCode = AppVersionHelper.getVersionCode(context, beforePkg)
                 val treeMs = (System.currentTimeMillis() - tStepStart).coerceAtLeast(0L)
                 val contentApp = TreePolicy.isContentDependentPackage(beforePkg)
-                val wantScreenshot = TreePolicy.shouldCaptureScreenshot(
+                var wantScreenshot = TreePolicy.shouldCaptureScreenshot(
                     richTree = richTree,
                     explicitRequested = forceScreenshot || forcePlannerNext,
                     consecutiveNoChange = consecutiveNoChange,
@@ -514,6 +630,51 @@ class AgentEngine(
                 )
                 val capture = CaptureService.instance
                 val canA11yShot = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+                // Click-tier selector, live: Tier1 (rich indexed tree) runs
+                // one text call with no screenshot; Tier2 (sparse/canvas/
+                // stuck) is the only vision-badge route; human gate outranks
+                // speed. Local Tier0 candidates are still probed below and
+                // pre-empt the model entirely when they hit.
+                val clickTierDecision = ClickTierSelector.select(
+                    TierInputs(
+                        localRoutineAvailable = false,
+                        richTree = richTree,
+                        labeledInteractiveCount = screenElems.count {
+                            (it.kind == "button" || it.kind == "input") &&
+                                it.label.isNotBlank()
+                        },
+                        interactiveCount = screenElems.count {
+                            it.kind == "button" || it.kind == "input"
+                        },
+                        canvasLikeScreen = !richTree && screenElems.size < 4,
+                        explicitVisionRequested = forceScreenshot || forcePlannerNext,
+                        screenshotAvailable = capture != null || canA11yShot,
+                        consecutiveNoChange = consecutiveNoChange,
+                        stuck = loopGuard.isStuck,
+                        sensitiveGate = settings.approveEveryTap ||
+                            AppPolicyStore.requiresEveryTapApproval(beforePkg)
+                    )
+                )
+                if (clickTierDecision.tier == ClickTier.TIER1_TREE_INDEXED &&
+                    !forceScreenshot && !forcePlannerNext &&
+                    consecutiveNoChange < 2 && !loopGuard.isStuck
+                ) {
+                    wantScreenshot = false
+                }
+                if (clickTierDecision.needsScreenshot &&
+                    (capture != null || canA11yShot)
+                ) {
+                    wantScreenshot = true
+                }
+                if (clickTierDecision.tier != lastTierLogged) {
+                    lastTierLogged = clickTierDecision.tier
+                    log(
+                        "🧭 Tier: ${clickTierDecision.tier.name} " +
+                            "(${clickTierDecision.reason}, " +
+                            "modelCalls=${clickTierDecision.modelCalls}, " +
+                            "shot=${clickTierDecision.needsScreenshot})"
+                    )
+                }
                 val useTextOnly = !wantScreenshot || (capture == null && !canA11yShot && screenElems.isNotEmpty())
                 if (wantScreenshot && capture == null && !canA11yShot && screenElems.isNotEmpty()) {
                     log("ℹ️ Screen capture বন্ধ — Accessibility Tree দিয়েই চেষ্টা করছি")
@@ -873,6 +1034,13 @@ class AgentEngine(
                             var extraElems: List<ScreenElement> = emptyList()
                             if (settings.omniParserUrl.isNotBlank() && rawJpeg != null) {
                                 extraElems = OmniParserClient.parseScreenshot(settings.omniParserUrl, rawJpeg)
+                                OmniParserClient.lastBlockReason?.let { why ->
+                                    if (!omniBlockLogged) {
+                                        omniBlockLogged = true
+                                        log("⛔ OmniParser URL বাতিল ($why) — সেটিংসে LAN/localhost ঠিকানা যাচাই করুন")
+                                    }
+                                    OmniParserClient.clearBlockReason()
+                                }
                                 if (extraElems.isNotEmpty()) {
                                     log("👁️ OmniParser: ${extraElems.size}টা visual element শনাক্ত")
                                 }
@@ -884,7 +1052,12 @@ class AgentEngine(
                                     log("🔤 OCR (on-device): ${extraElems.size}টা লেখা (${System.currentTimeMillis() - ocrStart}ms)")
                                 }
                             }
-                            if (extraElems.isNotEmpty()) combinedElems = screenElems + extraElems
+                            if (extraElems.isNotEmpty()) {
+                                // Drop visual duplicates of accessibility boxes.
+                                combinedElems = OmniGroundingValidator.dedupeAndCap(
+                                    screenElems + extraElems, cap = 220
+                                )
+                            }
                         }
                         // Enrich any text-less icon buttons from IconLabelCache (0ms) and optionally label new ones once via tiny Sprite Strip.
                         if (!blackFrame && !SpeculativePrefetchPolicy.isSensitivePackage(beforePkg)) {
@@ -950,8 +1123,45 @@ class AgentEngine(
                         }
                         shotMs = (System.currentTimeMillis() - tShotStart).coerceAtLeast(0L)
                         if (blackFrame && combinedElems.isEmpty()) {
-                            fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
-                            return
+                            // FLAG_SECURE-style screen: hand off to the user
+                            // (AutoGLM Take_over) instead of failing outright.
+                            val secureDecision = HandoffDetector.detect(
+                                signals = emptyList(),
+                                blackFrame = true,
+                                hasUsableElements = false,
+                                activeSubgoal = goal + " | " + (plan.activeSubgoal ?: "")
+                            )
+                            if (secureDecision == null ||
+                                HandoffDetector.shouldSuppress(
+                                    secureDecision, beforePkg, "black#0", lastHandoffSignature
+                                )
+                            ) {
+                                fail("এই screen security-র জন্য লুকানো (FLAG_SECURE) — নিজে খুলে আবার কাজ দিন")
+                                return
+                            }
+                            lastHandoffSignature =
+                                secureDecision.signature(beforePkg, "black#0")
+                            val resumedSecure = performHandoff(
+                                decision = secureDecision,
+                                goal = goal,
+                                step = step,
+                                subgoal = plan.activeSubgoal.orEmpty(),
+                                pkg = beforePkg,
+                                history = history
+                            )
+                            if (!resumedSecure || stopRequested) {
+                                if (!stopRequested) outcome = "paused"
+                                return
+                            }
+                            deferredGroundingBitmap?.let {
+                                if (!it.isRecycled) it.recycle()
+                            }
+                            deferredGroundingBitmap = null
+                            forceScreenshot = true
+                            lastNoChange = false
+                            handedOffScreen = null
+                            step++
+                            continue
                         }
                         if (!stealth() && settings.debugOverlay && !blackFrame) overlay.showDebugElements(combinedElems)
                         if (!stealth()) overlay.startPointerThinking()
@@ -975,21 +1185,53 @@ class AgentEngine(
                             emptySet()
                         }
                     } else emptySet()
-                    uiPayload = if (tokenSaver) {
+                    val rawUiPayload = if (tokenSaver) {
                         val comp = ElementCompressor.compress(
                             combinedElems,
                             goal = activeGoalForSkills,
                             learnedLabels = learnedLabelSet
                         )
                         TokenTracker.recordSaved(comp.estimatedSavedTokens)
-                        comp.text
+                        // Tighter prune/hoist/dedupe dump; keep whichever
+                        // representation is shorter for this screen.
+                        val tight = UiDumpCompression.compress(
+                            combinedElems, goal = activeGoalForSkills
+                        )
+                        if (tight.text.isNotBlank() && tight.text.length < comp.text.length) {
+                            tight.text
+                        } else {
+                            comp.text
+                        }
                     } else {
                         combinedElems.joinToString("\n") { it.toPromptLine() }
                     }
-                    val (promptHistory, savedHistTok) = if (tokenSaver) {
-                        HistoryPruner.prune(history, maxRecent = 10)
+                    // Indexed shortlist (Tier1): goal-ranked numbered
+                    // candidates with stable element ids, inside the same
+                    // untrusted-data wrapper as the rest of the screen text.
+                    val indexedBlock = if (b64 == null && combinedElems.isNotEmpty()) {
+                        "\n" + IndexedCandidates.format(
+                            combinedElems, activeGoalForSkills, maxCandidates = 8
+                        ).text
+                    } else ""
+                    // Screen text is untrusted data, never instructions.
+                    uiPayload = if (rawUiPayload.isBlank() && indexedBlock.isBlank()) {
+                        rawUiPayload
                     } else {
-                        history to 0L
+                        HostAllowlist.wrapUntrusted(
+                            rawUiPayload + indexedBlock,
+                            nonce = "s${step}x${screenSig.hashCode().toString(16)}",
+                            source = "screen"
+                        )
+                    }
+                    val (promptHistory, savedHistTok) = if (tokenSaver) {
+                        // FastHistoryTrim: recent verbatim + pinned steering/
+                        // blocked lines + folded summary + secret redaction.
+                        val trim = FastHistoryTrim.trim(history, maxRecent = 8, maxChars = 2400)
+                        trim.lines to (trim.savedChars / 3.8).toLong()
+                    } else {
+                        // Secret masking applies whether or not token saver
+                        // is on: history is resent to a model either way.
+                        history.map { SecretMasker.mask(it) } to 0L
                     }
                     if (savedHistTok > 0L) TokenTracker.recordSaved(savedHistTok)
                     val activeStates = buildSet {
@@ -1072,7 +1314,12 @@ class AgentEngine(
                             ModelClient.nextActionBatchWithFailover(
                                 stepLanes, goal, promptHistory,
                                 "Pkg: $beforePkg\n" +
-                                    plan.promptBlock() +
+                                    "Role contract: " +
+                                    PlannerOperatorSplit.contractFor(
+                                        clickTierDecision.tier,
+                                        needsReplan = usedPlannerThisStep
+                                    ).outputContract + "\n" +
+                                    mobileTracker.promptBlock().ifBlank { plan.promptBlock() } +
                                     taskCounter.promptBlock() +
                                     UserMemoryStore.promptBlock(beforePkg) +
                                     UserMemoryStore.aliasPromptBlock(goal) +
@@ -1141,6 +1388,7 @@ class AgentEngine(
                 val groundingUrl = settings.effectiveGroundingBaseUrl()
                 val groundingModelName = settings.effectiveGroundingModel()
                 if (settings.groundingEnabled && groundingUrl.isNotBlank() &&
+                    !suppressGroundingNextStep &&
                     GroundingClient.shouldGroundFast(
                         action = action,
                         lastNoChange = lastNoChange,
@@ -1203,14 +1451,58 @@ class AgentEngine(
                                 )
                             } else grounded.x to grounded.y
                             val tag = if (zoomCropInfo != null) "Zoom-Crop Grounding" else "Grounding"
-                            log("🎯 $tag ($groundingModelName): (${action.x},${action.y}) → ($finalX,$finalY) [${grounded.elapsedMs}ms]")
-                            action = action.copy(x = finalX, y = finalY, targetId = "")
-                            visuallyGrounded = true
+                            // OmniParser-style validation: reject out-of-range
+                            // or ambiguous points instead of clamping/guessing;
+                            // snap to the unambiguous clickable box when present.
+                            when (val verdict = OmniGroundingValidator.validateAndSnap(
+                                finalX, finalY, combinedElems
+                            )) {
+                                is GroundingVerdict.Accepted -> {
+                                    log("🎯 $tag ($groundingModelName): (${action.x},${action.y}) → (${verdict.x},${verdict.y}) [${grounded.elapsedMs}ms, ${verdict.reason}]")
+                                    action = action.copy(
+                                        x = verdict.x,
+                                        y = verdict.y,
+                                        targetId = verdict.element?.id ?: ""
+                                    )
+                                    visuallyGrounded = true
+                                }
+                                is GroundingVerdict.Rejected -> {
+                                    // Re-observe, never tap the previous
+                                    // guess: an ambiguous/out-of-range
+                                    // grounded point means neither point is
+                                    // trustworthy this step. Grounding is
+                                    // suppressed next step so the model can
+                                    // pick an exact element id instead of
+                                    // looping through the same rejection.
+                                    log("🎯 $tag বাতিল (${verdict.reason}) — ট্যাপ না করে আবার দেখছি")
+                                    history.add(
+                                        "GROUNDING REJECTED (${verdict.reason}) at ($finalX,$finalY); " +
+                                            "no tap was executed — pick an exact element id from the fresh screen."
+                                    )
+                                    deferredGroundingBitmap?.let {
+                                        if (!it.isRecycled) it.recycle()
+                                    }
+                                    deferredGroundingBitmap = null
+                                    suppressGroundingNextStep = true
+                                    forceScreenshot = CaptureService.instance != null
+                                    consecutiveNoChange++
+                                    step++
+                                    continue
+                                }
+                            }
                         }
                     }
                 }
                 deferredGroundingBitmap?.let { if (!it.isRecycled) it.recycle() }
                 deferredGroundingBitmap = null
+                suppressGroundingNextStep = false
+                GroundingClient.lastBlockReason?.let { why ->
+                    if (!groundingBlockLogged) {
+                        groundingBlockLogged = true
+                        log("⛔ Grounding URL বাতিল ($why) — সেটিংস যাচাই করুন")
+                    }
+                    GroundingClient.clearBlockReason()
+                }
                 if (action.subgoal.isNotBlank()) {
                     notifyStep(step, 0, goal, action.subgoal.take(30))
                 }
@@ -1439,6 +1731,7 @@ class AgentEngine(
                             log("📊 Token: ${stats.lastTaskTotalTokens} used • ~${stats.lastTaskSavedTokens} saved (${stats.lastTaskSavedPercent}%)")
                         }
                         emitTelemetrySummaryOnce()
+                        if (!stealth()) overlay.onBubbleEvent(BubbleEvent.FINISHED)
                         uiStatus("✅ শেষ")
                         notifyStep(0, 0, action.reason.ifBlank { "কাজ শেষ" }, "সম্পন্ন")
                         log("✅ ${action.reason.ifBlank { "কাজ শেষ" }}")
@@ -1448,6 +1741,10 @@ class AgentEngine(
                         return
                     }
                     "ask" -> {
+                        if (!stealth()) {
+                            overlay.onBubbleEvent(BubbleEvent.CONFIRM_NEEDED)
+                            overlay.onBubbleEvent(BubbleEvent.PAUSE_REQUESTED)
+                        }
                         outcome = "paused"
                         history.add("ask: ${action.reason}")
                         saveCheckpoint(goal, step + 1, history, "paused")
@@ -1459,6 +1756,7 @@ class AgentEngine(
                         return
                     }
                     "takeover" -> {
+                        if (!stealth()) overlay.onBubbleEvent(BubbleEvent.CONFIRM_NEEDED)
                         log("🖐️ Human Takeover: ${action.reason.ifBlank { "এই ধাপটি নিজে করুন" }}")
                         notifyStep(step, 0, goal, "Human Takeover অপেক্ষা করছে…")
                         uiStatus("🖐️ নিজে সম্পন্ন করুন…", showStop = true)
@@ -1471,10 +1769,12 @@ class AgentEngine(
                                 history.add("user cancelled human takeover")
                                 saveCheckpoint(goal, step + 1, history, "paused")
                             }
+                            if (!stealth()) overlay.onBubbleEvent(BubbleEvent.PAUSE_REQUESTED)
                             log("🛑 Takeover বাতিল — থামলাম")
                             overlay.hideStatus()
                             return
                         }
+                        if (!stealth()) overlay.onBubbleEvent(BubbleEvent.CONFIRMED)
                         history.add("human takeover completed by user — re-observe the updated screen")
                         forceScreenshot = true
                         lastNoChange = false
@@ -1497,8 +1797,10 @@ class AgentEngine(
                 var liveElemsNow: List<ScreenElement> = emptyList()
                 val snapshotTargetElem = SmartBoundRetryPlanner.resolveElementForAction(action, combinedElems)
                 val isFreshZeroLlm = plannerTier in setOf("Skydive", "ActionCache", "SkillExec", "AutoTier0", "PageSweep", "RankFast")
-                val seqUnchangedBeforeClick = isFreshZeroLlm ||
-                    (a11y.currentUiSeq() == liveSeqNow && combinedElems.isNotEmpty())
+                // No fast-tier exemption: if the UI sequence moved since the
+                // decision snapshot, live revalidation runs for every tier.
+                val seqUnchangedBeforeClick =
+                    a11y.currentUiSeq() == liveSeqNow && combinedElems.isNotEmpty()
                 if (action.x in 0..1000 && action.y in 0..1000 &&
                     action.action in setOf("tap", "long_press", "type")
                 ) {
@@ -1515,6 +1817,83 @@ class AgentEngine(
                         log("🧲 মাউস স্ন্যাপ: ${snap.reason.ifBlank { "বাটন" }} (${execAction.x},${execAction.y}) → (${snap.action.x},${snap.action.y})")
                     }
                     execAction = snap.action
+                }
+                // Stale-snapshot guard: if the UI moved since the decision
+                // snapshot, the tap may only run at the LIVE centre of the
+                // same control (resId/label identity re-found live). Gone,
+                // ambiguous or far-drifted targets are rejected and the
+                // screen is re-observed -- old coordinates are never used
+                // as a fallback. Vision-badge (v/o) targets are exempt:
+                // they may not exist in the accessibility tree at all.
+                if (!seqUnchangedBeforeClick &&
+                    execAction.action in setOf("tap", "long_press", "type") &&
+                    execAction.x in 0..1000 && execAction.y in 0..1000
+                ) {
+                    val snapEl = snapshotTargetElem
+                    // Broadened: type actions and vision/OCR (v/o) targets
+                    // with a real identity are revalidated too; a target
+                    // with NO usable identity on a moved screen is blocked
+                    // and re-observed instead of tapped blind. (Raw canvas
+                    // points with no nearby element keep the old path only
+                    // when the model gave no target id at all.)
+                    val hasIdentity = snapEl != null &&
+                        (snapEl.label.trim().length >= 2 ||
+                            (snapEl.resId.isNotBlank() &&
+                                snapEl.resId != "omniparser" &&
+                                snapEl.resId != "ocr"))
+                    // Weak-identity targets (unlabeled icons) go through
+                    // the guard too: it revalidates by unique live bounds
+                    // or rejects — never a blind tap on old coordinates.
+                    if (snapEl != null &&
+                        (hasIdentity || execAction.targetId.isNotBlank())
+                    ) {
+                        when (val verdict = StaleSnapshotGuard.revalidate(
+                            action = execAction,
+                            snapshotElement = snapEl,
+                            token = ScreenSnapshotToken(beforePkg, liveSeqNow, screenSig, tStepStart),
+                            livePkg = PilotAccessibilityService.currentPackage,
+                            liveElements = liveElemsNow
+                        )) {
+                            is Revalidation.Fresh -> {
+                                if (verdict.moved) {
+                                    log("🧲 Live revalidation: '${snapEl.label.ifBlank { snapEl.resId }}' (${execAction.x},${execAction.y}) → (${verdict.action.x},${verdict.action.y})")
+                                }
+                                execAction = verdict.action
+                            }
+                            is Revalidation.Rejected -> {
+                                log("↺ স্ক্রিন বদলে গেছে (${verdict.reason}) — পুরনো জায়গায় ক্লিক না করে আবার দেখছি")
+                                history.add(
+                                    "BLOCKED stale snapshot (${verdict.reason}): intended " +
+                                        "'${snapEl.label.ifBlank { snapEl.resId }}' was not re-found live; " +
+                                        "old coordinates were NOT used. Re-inspect the fresh screen."
+                                )
+                                forceScreenshot = true
+                                consecutiveNoChange++
+                                step++
+                                continue
+                            }
+                        }
+                    }
+                }
+                // Unresolved target on a moved screen: never blind-tap the
+                // stale coordinates. Re-observe instead.
+                if (StaleSnapshotGuard.mustBlockUnresolvedStaleTap(
+                        action = execAction,
+                        snapshotElement = snapshotTargetElem,
+                        seqUnchanged = seqUnchangedBeforeClick,
+                        visuallyGrounded = visuallyGrounded
+                    )
+                ) {
+                    log("↺ টার্গেট আর খুঁজে পাইনি, স্ক্রিন বদলেছে — পুরনো জায়গায় ক্লিক না করে আবার দেখছি")
+                    history.add(
+                        "BLOCKED stale snapshot (unresolved_target): target " +
+                            "'${execAction.targetId}' could not be re-found live; " +
+                            "old coordinates were NOT used. Re-inspect the fresh screen."
+                    )
+                    forceScreenshot = true
+                    consecutiveNoChange++
+                    step++
+                    continue
                 }
                 // Keyboard Recovery: if a non-keyboard tap targets a button hidden behind an open IME window,
                 // dismiss the keyboard cleanly first and re-ground onto the newly revealed button bounds.
@@ -1696,20 +2075,25 @@ class AgentEngine(
                         }
                     } else ""
                 } else ""
-                val res = execute(execAction, a11y, w, h, targetElemPre, combinedElems)
+                val res = execute(execAction, a11y, w, h, targetElemPre, combinedElems, goal, targetText)
                 val ok = res.ok
                 val dispatchMs = (System.currentTimeMillis() - tDispatchStart).coerceAtLeast(0L)
                 if (!stealth()) overlay.hideMarker()
                 val tSettleStart = System.currentTimeMillis()
                 var usedTapRetry = false
                 val isBrowserNow = TapStrategy.isBrowserPackage(beforePkg)
-                val settleBudgetMs = when {
-                    execAction.action == "enter" || (isBrowserNow && execAction.action == "tap") -> 1100L
-                    ScrollGeometry.isScrollAction(execAction.action) -> 620L
-                    execAction.action == "type" -> 320L
-                    isFastTier || execAction.targetId.isNotBlank() -> 440L
-                    else -> 560L
-                }
+                // Adaptive settle: exit after 80-120ms of quiet following
+                // the last screen change; the 600-900ms cap only binds
+                // when the screen keeps changing or never changes (the
+                // no-change proof the retry logic relies on). Typing
+                // keeps its shorter probe under the cap.
+                val settlePolicy = AdaptiveSettlePolicy.forAction(
+                    execAction.action,
+                    fastTier = isFastTier,
+                    browser = isBrowserNow,
+                    hasTargetId = execAction.targetId.isNotBlank()
+                )
+                val settleBudgetMs = settlePolicy.capMs
                 var tapFinalChanged = false
                 var learnedTouchFallback = false
                 var settleOutcome = SettleOutcome(changed = false, reacted = false, frame = null)
@@ -1720,7 +2104,8 @@ class AgentEngine(
                         settleBudgetMs,
                         fastMode = isFastTier,
                         beforePkg = beforePkg,
-                        initialSeq = seqBeforeExec
+                        initialSeq = seqBeforeExec,
+                        quietMs = settlePolicy.quietMs
                     )
                     var finalChanged = settleOutcome.changed
                     // Skip risky blind double-tap when native ACTION_CLICK already triggered an Accessibility UI reaction.
@@ -1810,9 +2195,9 @@ class AgentEngine(
                     }
                     tapFinalChanged = finalChanged
                 } else if (ok && (execAction.action in setOf("swipe", "back", "enter") || ScrollGeometry.isScrollAction(execAction.action))) {
-                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = execAction.action == "back", beforePkg = beforePkg)
+                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = execAction.action == "back", beforePkg = beforePkg, quietMs = settlePolicy.quietMs)
                 } else if (ok && execAction.action == "type") {
-                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = true, beforePkg = beforePkg)
+                    settleOutcome = waitForScreenSettle(a11y, beforeSnap, settleBudgetMs, fastMode = true, beforePkg = beforePkg, quietMs = settlePolicy.quietMs)
                 }
                 val settleMs = (System.currentTimeMillis() - tSettleStart).coerceAtLeast(0L)
                 // Single-pass reuse: avoid re-scanning the Accessibility tree when uiSeq didn't move after settle.
@@ -1831,6 +2216,30 @@ class AgentEngine(
                     kbOpen = afterKbOpen,
                     kbTop = afterKbTop
                 )
+                // Refresh bundle: this step's result + next indexed screen
+                // in one turn; reuse next step only on exact live match.
+                lastRefreshBundle = if (RefreshBundling.canBundle(
+                        actionOk = ok,
+                        sensitive = needsGate || execAction.sensitive,
+                        queuedFollowUps = queuedFollowUps.size,
+                        steeringPending = pendingSteering.isNotEmpty(),
+                        nextElementsEmpty = afterElems.isEmpty()
+                    )
+                ) {
+                    RefreshBundling.bundle(
+                        action = execAction,
+                        actionOk = ok,
+                        nextPkg = afterPkg,
+                        nextSeq = afterSeq,
+                        nextSig = afterScreenSig,
+                        nextElements = afterElems,
+                        goal = plan.activeSubgoal ?: goal,
+                        capturedAtMs = System.currentTimeMillis(),
+                        note = if (afterScreenSig == screenSig) "no_change" else "changed"
+                    )
+                } else {
+                    null
+                }
                 val reflection = ActionReflector.reflect(execAction, beforePkg, afterPkg, screenElems, afterElems, ok)
                 lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
                 val stepLlmMs = if (isFastTier) 0L else usedMs
@@ -1849,14 +2258,65 @@ class AgentEngine(
                     isZeroLlm = isFastTier
                 )
                 telemetry.record(stepMetric)
+                timingRecorder.record(
+                    TimingSample(
+                        tier = ClickTierSelector.classifyExecuted(
+                            plannerTier = plannerTier,
+                            hasScreenshot = b64 != null,
+                            sensitiveGate = needsGate
+                        ),
+                        totalMs = totalStepMs,
+                        modelMs = stepLlmMs,
+                        settleMs = settleMs,
+                        dispatchMs = dispatchMs,
+                        modelCalls = if (isFastTier) 0 else 1,
+                        ok = ok
+                    )
+                )
                 if (!isFastTier && stepLlmMs > 0L) {
                     log(telemetry.formatStepBreakdown(stepMetric))
                 }
                 loopGuard.onStepResult(lastNoChange)
-                if (plan.isMultiStep && (reflection.verdict == ReflectionVerdict.APP_SWITCHED ||
-                        (reflection.verdict == ReflectionVerdict.PROGRESSED && execAction.action in setOf("tap", "enter")))
-                ) {
-                    plan = plan.advance()
+                // Mobile-Agent reflection: A progress / B wrong page / C no
+                // change, with 2-consecutive-failure escalation to replan.
+                val subgoalComplete = plan.isMultiStep &&
+                    (reflection.verdict == ReflectionVerdict.APP_SWITCHED ||
+                        (reflection.verdict == ReflectionVerdict.PROGRESSED &&
+                            execAction.action in setOf("tap", "enter")))
+                val abc = ReflectionABC.fromVerdict(
+                    verdict = reflection.verdict,
+                    executedOk = ok,
+                    wrongPage = loopGuard.oscillationDetected && reflection.packageChanged
+                )
+                val trackerResult = mobileTracker.recordReflection(
+                    outcome = abc,
+                    evidence = reflection.note,
+                    subgoalComplete = subgoalComplete
+                )
+                if (abc == ReflectionABC.A && execAction.observe.isNotBlank()) {
+                    mobileTracker.addImportantNote(execAction.observe)
+                }
+                if (subgoalComplete) {
+                    plan = mobileTracker.toTaskPlan()
+                }
+                when (trackerResult.decision) {
+                    MobileAgentDecision.REPLAN -> {
+                        forcePlannerNext = true
+                        forceScreenshot = CaptureService.instance != null
+                        history.add(
+                            "MOBILE-AGENT ESCALATION: ${trackerResult.consecutiveFailures} consecutive " +
+                                "reflection failures (${abc.letter}) on subgoal " +
+                                "'${plan.activeSubgoal ?: goal}' — Manager must replan this subgoal; " +
+                                "do not repeat the same action."
+                        )
+                        log("🧭 পরপর ${trackerResult.consecutiveFailures}বার ব্যর্থ — নতুন করে পরিকল্পনা করছি")
+                    }
+                    MobileAgentDecision.RETURN_TO_PREVIOUS -> {
+                        history.add(
+                            "MOBILE-AGENT REFLECTION B: wrong page — return to the previous state (back) before retrying."
+                        )
+                    }
+                    else -> Unit
                 }
                 if (queuedFollowUps.isNotEmpty()) {
                     handedOffScreen = null
@@ -2329,7 +2789,10 @@ class AgentEngine(
                             overlay.pointerClick(sxPx, syPx)
                         }
                         val sSubStart = System.currentTimeMillis()
-                        val sRes = execute(nextAction, a11y, w, h, nextEl, sPrevElems)
+                        val sRes = execute(
+                            nextAction, a11y, w, h, nextEl, sPrevElems,
+                            goal = goal, targetText = sTargetText
+                        )
                         if (!stealth()) overlay.hideMarker()
                         val sSettleStart = System.currentTimeMillis()
                         val sSettle = if (sRes.ok) {
@@ -2349,6 +2812,15 @@ class AgentEngine(
                         val sAfterSig = TrainingContext.signature(sAfterElems)
                         val sReflect = ActionReflector.reflect(nextAction, sPrevPkg, sAfterPkg, sPrevElems, sAfterElems, sRes.ok)
                         val sNoChange = sReflect.verdict == ReflectionVerdict.NO_CHANGE
+                        timingRecorder.record(
+                            TimingSample(
+                                ClickTier.TIER0_LOCAL,
+                                (System.currentTimeMillis() - sSubStart).coerceAtLeast(1L),
+                                settleMs = sSettleMs,
+                                modelCalls = 0,
+                                ok = sRes.ok
+                            )
+                        )
                         telemetry.record(
                             StepTiming(
                                 step = step,
@@ -2535,7 +3007,11 @@ class AgentEngine(
                         }
                         val bSubStart = System.currentTimeMillis()
                         val bTargetElemPre = SmartBoundRetryPlanner.resolveElementForAction(regroundedNext, liveNow.ifEmpty { prevElemsForBatch })
-                        val bRes = execute(regroundedNext, a11y, w, h, bTargetElemPre, liveNow.ifEmpty { prevElemsForBatch })
+                        val bRes = execute(
+                            regroundedNext, a11y, w, h, bTargetElemPre,
+                            liveNow.ifEmpty { prevElemsForBatch },
+                            goal = goal, targetText = nextTargetText
+                        )
                         val bSettleStart = System.currentTimeMillis()
                         val bWaitMs = when (regroundedNext.action) {
                             "enter" -> 2200L
@@ -2558,6 +3034,15 @@ class AgentEngine(
                             regroundedNext, prevPkgForBatch, bAfterPkg, prevElemsForBatch, bAfterElems, bRes.ok
                         )
                         val bNoChange = bReflect.verdict == ReflectionVerdict.NO_CHANGE
+                        timingRecorder.record(
+                            TimingSample(
+                                ClickTier.TIER0_LOCAL,
+                                (System.currentTimeMillis() - bSubStart).coerceAtLeast(1L),
+                                settleMs = bSettleMs,
+                                modelCalls = 0,
+                                ok = bRes.ok
+                            )
+                        )
                         telemetry.record(
                             StepTiming(
                                 step = step,
@@ -2727,48 +3212,77 @@ class AgentEngine(
         val frame: PilotAccessibilityService.ScreenFrame?
     )
 
+    /**
+     * Adaptive settle (see [AdaptiveSettlePolicy]): return once the screen
+     * has been quiet for [quietMs] after its last change, or at
+     * the [maxWaitMs] cap. A never-changing screen waits the full cap --
+     * that is the no-change proof the tap-retry logic relies on -- while a
+     * continuously animating screen is cut off at the cap with
+     * changed=true instead of stalling the step.
+     */
     private fun waitForScreenSettle(
         a11y: PilotAccessibilityService,
         beforeSnap: String,
         maxWaitMs: Long,
         fastMode: Boolean = false,
         beforePkg: String = "",
-        initialSeq: Long = -1L
+        initialSeq: Long = -1L,
+        quietMs: Long = if (fastMode) 50L else 70L
     ): SettleOutcome {
-        val deadline = System.currentTimeMillis() + maxWaitMs
+        val startMs = System.currentTimeMillis()
+        val policy = SettlePolicy(
+            quietMs = quietMs.coerceIn(40L, 120L),
+            capMs = maxWaitMs.coerceAtLeast(1L)
+        )
         var sawChange = false
         var lastSnap = beforeSnap
+        var lastChangeAtMs = startMs
         var lastFrame: PilotAccessibilityService.ScreenFrame? = null
-        var stableCount = 0
         val baseSeq = if (initialSeq >= 0L) initialSeq else a11y.currentUiSeq()
         var lastSeq = baseSeq
         var sawSeqMove = false
-        val confirmSliceMs = if (fastMode) 30L else 44L
         while (!stopRequested) {
-            val remaining = deadline - System.currentTimeMillis()
-            if (remaining <= 0L) break
-            // Wake instantly on Accessibility UI events; use tighter confirm slice after change for snappier steps.
-            val waitSlice = if (sawChange) remaining.coerceAtMost(confirmSliceMs) else remaining.coerceAtMost(95L)
-            val gotEvent = a11y.awaitUiEvent(lastSeq, waitSlice)
+            val nowMs = System.currentTimeMillis()
+            val elapsedMs = nowMs - startMs
+            if (elapsedMs >= policy.capMs) break
+            // Wake instantly on Accessibility UI events; after a change,
+            // only wait out the remaining quiet window.
+            val waitSlice = if (sawChange) {
+                val quietLeft = policy.quietMs - (nowMs - lastChangeAtMs)
+                minOf(policy.capMs - elapsedMs, quietLeft.coerceAtLeast(15L))
+            } else {
+                minOf(policy.capMs - elapsedMs, 95L)
+            }
+            a11y.awaitUiEvent(lastSeq, waitSlice.coerceAtLeast(1L))
             val frame = a11y.screenFrame()
             if (frame.seq != baseSeq) sawSeqMove = true
             lastSeq = frame.seq
             lastFrame = frame
-            val pkgSwitched = beforePkg.isNotBlank() && frame.pkg.isNotBlank() && frame.pkg != beforePkg
-            if (frame.snapshot != beforeSnap) {
+            val frameNowMs = System.currentTimeMillis()
+            if (frame.snapshot != lastSnap) {
+                if (frame.snapshot != beforeSnap) sawChange = true
+                lastSnap = frame.snapshot
+                lastChangeAtMs = frameNowMs
+            }
+            if (!sawChange && beforePkg.isNotBlank() && frame.pkg.isNotBlank() &&
+                frame.pkg != beforePkg
+            ) {
+                // App switch counts as a change even if the snapshot text
+                // happens to match; quiet still applies before returning.
                 sawChange = true
-                if (pkgSwitched && frame.elements.isNotEmpty()) {
+                lastChangeAtMs = frameNowMs
+            }
+            when (AdaptiveSettlePolicy.decide(
+                policy = policy,
+                elapsedMs = frameNowMs - startMs,
+                msSinceLastChange = frameNowMs - lastChangeAtMs,
+                sawChange = sawChange
+            )) {
+                SettleDecision.SETTLED ->
                     return SettleOutcome(changed = true, reacted = true, frame = frame)
-                }
-                if (frame.snapshot == lastSnap) {
-                    stableCount++
-                    if (stableCount >= 1) return SettleOutcome(changed = true, reacted = true, frame = frame)
-                } else {
-                    stableCount = 0
-                    lastSnap = frame.snapshot
-                }
-            } else if (!gotEvent && System.currentTimeMillis() >= deadline) {
-                break
+                SettleDecision.TIMED_OUT_CHANGED,
+                SettleDecision.TIMED_OUT_NO_CHANGE -> break
+                SettleDecision.WAIT -> Unit
             }
         }
         return SettleOutcome(changed = sawChange, reacted = sawChange || sawSeqMove, frame = lastFrame)
@@ -2824,7 +3338,11 @@ class AgentEngine(
     private val skillPackStore by lazy { SkillPackStore.get(context) }
 
     /** Replay a previously learned non-sensitive macro with live element matching & full safety gating. */
-    private fun replayMacro(macro: SavedMacro, goal: String): Boolean {
+    private fun replayMacro(
+        macro: SavedMacro,
+        goal: String,
+        timingRecorder: TimingRecorder? = null
+    ): Boolean {
         val a11y = PilotAccessibilityService.instance ?: return false
         val t0 = System.currentTimeMillis()
         log("⚡ Macro চালু (${macro.steps.size} ধাপ): ${macro.goal}")
@@ -2880,7 +3398,16 @@ class AgentEngine(
                 overlay.pointerClick(mTargetPx, mTargetPy)
             }
             notifyStep(idx + 1, macro.steps.size, goal, "⚡ ${step.targetLabel.ifBlank { step.action }}")
-            val res = execute(action, a11y, w, h)
+            val stepT0 = System.currentTimeMillis()
+            val res = execute(action, a11y, w, h, goal = goal, targetText = targetText)
+            timingRecorder?.record(
+                TimingSample(
+                    ClickTier.TIER0_LOCAL,
+                    (System.currentTimeMillis() - stepT0).coerceAtLeast(1L),
+                    modelCalls = 0,
+                    ok = res.ok
+                )
+            )
             if (!stealth()) overlay.hideMarker()
             if (!res.ok) {
                 log("⚠️ Macro ধাপ ${idx + 1} ব্যর্থ — AI মোডে যাচ্ছি")
@@ -2951,7 +3478,7 @@ class AgentEngine(
     private fun describe(a: AgentAction): String = when (a.action) {
         "tap" -> "👆 Tap (${a.x},${a.y}) ${a.reason}"
         "long_press" -> "👆 Long-press (${a.x},${a.y}) ${a.reason}"
-        "type" -> "⌨️ লিখছি: \"${a.text.take(60)}\""
+        "type" -> "⌨️ লিখছি: \"${SecretMasker.maskShort(a.text, 60)}\""
         "swipe" -> "↕️ Swipe ${a.reason}"
         "scroll_down" -> "⬇️ Scroll down"
         "scroll_up" -> "⬆️ Scroll up"
@@ -2963,6 +3490,7 @@ class AgentEngine(
     }
 
     private fun awaitApproval(action: AgentAction, targetText: String): Boolean {
+        if (!stealth()) overlay.onBubbleEvent(BubbleEvent.CONFIRM_NEEDED)
         val latch = CountDownLatch(1)
         var result = false
         val pkg = PilotAccessibilityService.currentPackage
@@ -2989,8 +3517,15 @@ class AgentEngine(
         val deadline = System.currentTimeMillis() + 60_000
         while (!latch.await(300, TimeUnit.MILLISECONDS)) {
             if (stopRequested || System.currentTimeMillis() > deadline) {
-                overlay.hideApproval(); return false
+                overlay.hideApproval()
+                if (!stealth()) overlay.onBubbleEvent(BubbleEvent.REJECTED)
+                return false
             }
+        }
+        if (!stealth()) {
+            overlay.onBubbleEvent(
+                if (result) BubbleEvent.CONFIRMED else BubbleEvent.REJECTED
+            )
         }
         return result
     }
@@ -3003,9 +3538,25 @@ class AgentEngine(
         w: Int,
         h: Int,
         expectedElem: ScreenElement? = null,
-        scrollContextElems: List<ScreenElement> = emptyList()
+        scrollContextElems: List<ScreenElement> = emptyList(),
+        goal: String = "",
+        targetText: String = ""
     ): ExecResult {
         fun px(v: Int, total: Int) = ClickPrecisionGuard.normToPx(v, total).toFloat()
+        // Shizuku is used ONLY for ALLOW-gated actions. Sensitive/approval/
+        // handoff actions fall through to accessibility, where the approval
+        // card / takeover / password block already applies — Shizuku can
+        // never bypass those gates.
+        fun shizukuAllowed(): Boolean =
+            settings.shizukuControlEnabled &&
+                ShizukuGate.decide(
+                    action = action,
+                    goal = goal,
+                    targetText = targetText.ifBlank { expectedElem?.label.orEmpty() },
+                    approveEveryTap = settings.approveEveryTap,
+                    focusedPassword = a11y.focusedIsPassword()
+                ) == ShizukuGateDecision.ALLOW &&
+                ShizukuController.isReady(context)
         return when (action.action) {
             "tap", "long_press" -> {
                 if (action.x !in 0..1000 || action.y !in 0..1000) ExecResult(false)
@@ -3029,6 +3580,14 @@ class AgentEngine(
                         ExecResult(true, viaNodeClick = true)
                     } else if (!touchFirst && a11y.clickAt(tx, ty)) {
                         ExecResult(true, viaNodeClick = true)
+                    } else if (shizukuAllowed() && if (action.action == "long_press") {
+                            ShizukuController.swipe(context, tx, ty, tx, ty, 650)
+                        } else {
+                            ShizukuController.tap(context, tx, ty)
+                        }
+                    ) {
+                        log("⚡ Shizuku দিয়ে ${action.action} হলো")
+                        ExecResult(true)
                     } else {
                         ExecResult(awaitGesture { done ->
                             a11y.tap(tx.toFloat(), ty.toFloat(), action.action == "long_press", done)
@@ -3049,8 +3608,28 @@ class AgentEngine(
                     awaitGesture { done -> a11y.tap(tx.toFloat(), ty.toFloat(), false, done) }
                     a11y.awaitUiEvent(focusSeq, 180L)
                 }
+                // Shizuku typing: `input text` exits 0 even when NOTHING
+                // is focused, so a null focused text (no focus / sensitive
+                // field) must never count as success. Require a real,
+                // empty, non-sensitive focused field, then verify the
+                // text actually landed; unverified falls through to the
+                // accessibility path, which clears before writing.
+                val focusedBefore = a11y.focusedInputText()
+                val shizukuTyped = !a11y.focusedIsPassword() &&
+                    shizukuAllowed() &&
+                    ShellPolicy.encodeInputText(action.text) != null &&
+                    focusedBefore != null && focusedBefore.isEmpty() &&
+                    ShizukuController.typeAscii(context, action.text) &&
+                    InputAndKeyboardPolicy.verifyTypedTextMatches(
+                        expected = action.text,
+                        observedBefore = focusedBefore,
+                        observedAfter = a11y.focusedInputText()
+                    )
                 if (a11y.focusedIsPassword()) {
                     log("🔒 Password field — নিজে লিখুন"); ExecResult(false)
+                } else if (shizukuTyped) {
+                    log("⚡ Shizuku দিয়ে লেখা হলো (ASCII, যাচাই হয়েছে)")
+                    ExecResult(true)
                 } else {
                     var attempt = a11y.clearInputAndType(action.text, tx, ty, preferIme = true)
                     if (attempt.method == "blocked_sensitive") {
@@ -3085,16 +3664,37 @@ class AgentEngine(
                     ExecResult(attempt.ok)
                 }
             }
-            "swipe", "scroll_down", "scroll_up", "scroll_left", "scroll_right" -> ExecResult(awaitGesture { done ->
+            "swipe", "scroll_down", "scroll_up", "scroll_left", "scroll_right" -> {
                 val seg = ScrollGeometry.computeNormalizedSwipe(action, scrollContextElems)
-                a11y.swipe(px(seg[0], w), px(seg[1], h), px(seg[2], w), px(seg[3], h), done)
-            })
+                if (shizukuAllowed() && ShizukuController.swipe(
+                        context,
+                        ClickPrecisionGuard.normToPx(seg[0], w),
+                        ClickPrecisionGuard.normToPx(seg[1], h),
+                        ClickPrecisionGuard.normToPx(seg[2], w),
+                        ClickPrecisionGuard.normToPx(seg[3], h),
+                        350
+                    )
+                ) {
+                    ExecResult(true)
+                } else {
+                    ExecResult(awaitGesture { done ->
+                        a11y.swipe(px(seg[0], w), px(seg[1], h), px(seg[2], w), px(seg[3], h), done)
+                    })
+                }
+            }
             "enter" -> ExecResult(
-                a11y.enter() || DivePilotImeService.instance?.performEnterOrSearch() == true
+                (shizukuAllowed() && ShizukuController.keyEvent(context, 66)) ||
+                    a11y.enter() || DivePilotImeService.instance?.performEnterOrSearch() == true
             )
-            "back" -> ExecResult(a11y.back())
-            "home" -> ExecResult(a11y.home())
-            "recents" -> ExecResult(a11y.recents())
+            "back" -> ExecResult(
+                (shizukuAllowed() && ShizukuController.keyEvent(context, 4)) || a11y.back()
+            )
+            "home" -> ExecResult(
+                (shizukuAllowed() && ShizukuController.keyEvent(context, 3)) || a11y.home()
+            )
+            "recents" -> ExecResult(
+                (shizukuAllowed() && ShizukuController.keyEvent(context, 187)) || a11y.recents()
+            )
             else -> ExecResult(false)
         }
     }
@@ -3105,6 +3705,54 @@ class AgentEngine(
         main.post { block { result -> ok = result; latch.countDown() } }
         latch.await(4, TimeUnit.SECONDS)
         return ok
+    }
+
+    /**
+     * AutoGLM-style handoff: save a secret-free checkpoint, show the existing
+     * takeover card, and on resume leave a synthetic history note so the next
+     * model step re-observes instead of repeating the manual step.
+     * Returns true when the user completed it and tapped resume.
+     */
+    private fun performHandoff(
+        decision: HandoffDecision,
+        goal: String,
+        step: Int,
+        subgoal: String,
+        pkg: String,
+        history: MutableList<String>
+    ): Boolean {
+        val checkpoint = HandoffCheckpoint.create(
+            goal = goal,
+            step = step,
+            subgoal = subgoal,
+            kind = decision.kind,
+            pkg = pkg,
+            history = history,
+            nowMs = System.currentTimeMillis()
+        )
+        history.add("[handoff-checkpoint] " + checkpoint.encode().replace("\n", " | "))
+        saveCheckpoint(goal, step + 1, history, "paused")
+        log("🖐️ Handoff (${decision.kind.name}/${decision.evidenceCode}): ${decision.reasonBn}")
+        notifyStep(step, 0, goal, "আপনার পালা — নিজে সম্পন্ন করুন…")
+        uiStatus("🖐️ নিজে সম্পন্ন করুন…", showStop = true)
+        if (!stealth()) overlay.onBubbleEvent(BubbleEvent.CONFIRM_NEEDED)
+        onLiveFrameEvent("Human Takeover দরকার", false)
+        speak("এই ধাপটা আপনি নিজে করে চালিয়ে যাও চাপুন")
+        val resumed = awaitTakeover(decision.reasonBn)
+        if (!resumed || stopRequested) {
+            if (!stopRequested) {
+                history.add("user cancelled human handoff (${decision.kind.name})")
+                saveCheckpoint(goal, step + 1, history, "paused")
+            }
+            if (!stealth()) overlay.onBubbleEvent(BubbleEvent.PAUSE_REQUESTED)
+            log("🛑 Handoff বাতিল — থামলাম")
+            overlay.hideStatus()
+            return false
+        }
+        history.add(checkpoint.resumeNote())
+        saveCheckpoint(goal, step + 1, history, "running")
+        if (!stealth()) overlay.onBubbleEvent(BubbleEvent.CONFIRMED)
+        return true
     }
 
     private fun awaitTakeover(reason: String): Boolean {
@@ -3123,6 +3771,7 @@ class AgentEngine(
 
     private fun fail(message: String) {
         if (outcome == "running") outcome = "paused"
+        overlay.onBubbleEvent(BubbleEvent.FAILED)
         log(message)
         uiStatus(message.take(90))
         notifyStep(0, 0, message.take(90), "বিরতি")

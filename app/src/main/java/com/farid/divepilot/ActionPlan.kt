@@ -603,8 +603,28 @@ object SafetyGate {
         if (action.action == "type") {
             return secretWords.any { containsWord(hay, it) }
         }
-        if (action.action in setOf("wait", "done", "ask", "scroll_down", "scroll_up", "scroll_left", "scroll_right", "back", "home", "recents")) {
+        if (action.action in setOf("wait", "done", "ask")) {
             return false
+        }
+        if (action.action in setOf(
+                "back", "home", "recents",
+                // Enter submits the form in front of it (payment / OTP /
+                // delete confirmation), swipe can be swipe-to-pay or
+                // swipe-to-delete, and scroll moves through a sensitive
+                // flow: none of these may bypass the gate just because
+                // the model wrote a benign reason. Routine enter/scroll/
+                // swipe on a benign goal stays free.
+                "enter", "swipe",
+                "scroll_down", "scroll_up", "scroll_left", "scroll_right"
+            )
+        ) {
+            // Routine navigation is free, but acting inside a
+            // payment/OTP/delete flow is a consequential step: gate it
+            // when the GOAL (not only model prose / target label) or
+            // the on-screen target is sensitive.
+            val navHay = (goal + " " + hay).lowercase()
+            return sensitiveWords.any { containsWord(navHay, it) } ||
+                secretWords.any { containsWord(navHay, it) }
         }
         // The real element label is the strongest signal.
         val target = targetText.lowercase()

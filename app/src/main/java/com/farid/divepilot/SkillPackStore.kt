@@ -1240,18 +1240,46 @@ class SkillPackStore(context: Context) {
         return SkillRetriever.formatPromptBlock(finalSelected)
     }
 
-    private fun downloadHttpsJson(url: String, maxBytes: Int): Pair<String?, String?> {
+    /**
+     * Fetch with the deny-default host allowlist: built-in hosts (GitHub
+     * raw) or the exact host(s) the user configured as the sync seed.
+     * A remote manifest therefore cannot direct fetches to arbitrary
+     * hosts, and redirects are re-checked hop by hop instead of being
+     * followed blindly. HTTPS only, no credentials, no private IPs.
+     */
+    private fun downloadHttpsJson(
+        url: String,
+        maxBytes: Int,
+        userConfiguredHosts: Set<String> = emptySet(),
+        redirectsLeft: Int = 3
+    ): Pair<String?, String?> {
         if (!url.startsWith("https://", ignoreCase = true)) {
             return null to "❌ কেবল HTTPS লিংক অনুমোদিত"
+        }
+        val rejection = HostAllowlist.rejectionReason(url, userConfiguredHosts)
+        if (rejection != null) {
+            return null to "❌ হোস্ট অনুমোদিত নয় ($rejection): " +
+                (HostAllowlist.configuredHost(url) ?: "unknown")
         }
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             setRequestProperty("Accept", "application/json")
             connectTimeout = 12_000
             readTimeout = 20_000
+            instanceFollowRedirects = false
         }
         return try {
             val code = conn.responseCode
+            if (code in setOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                conn.disconnect()
+                if (location.isBlank() || redirectsLeft <= 0) {
+                    return null to "❌ স্কিল প্যাক নামানো যায়নি (HTTP $code redirect)"
+                }
+                return downloadHttpsJson(
+                    location, maxBytes, userConfiguredHosts, redirectsLeft - 1
+                )
+            }
             if (code !in 200..299) {
                 null to "❌ স্কিল প্যাক নামানো যায়নি (HTTP $code)"
             } else {
@@ -1301,11 +1329,16 @@ class SkillPackStore(context: Context) {
         val allManifestCore = LinkedHashSet<String>()
         val allManifestRoutes = LinkedHashMap<String, List<String>>()
 
+        // Only the seed host(s) the user typed (+ built-ins) may be fetched;
+        // manifest-listed packs on other hosts are refused.
+        val seedHosts = seeds.mapNotNull { HostAllowlist.configuredHost(it) }.toSet()
         for (seed in seeds) {
             if (!visited.add(seed)) continue
             val remainingBytes = (MAX_TOTAL_BYTES - totalBytes).coerceAtLeast(0)
             if (remainingBytes < 1024) break
-            val (body, err) = downloadHttpsJson(seed, minOf(MAX_PACK_BYTES, remainingBytes))
+            val (body, err) = downloadHttpsJson(
+                seed, minOf(MAX_PACK_BYTES, remainingBytes), seedHosts
+            )
             if (err != null || body == null) {
                 lastError = err ?: "❌ স্কিল প্যাক নামানো যায়নি"
                 continue
@@ -1332,7 +1365,9 @@ class SkillPackStore(context: Context) {
             if (!visited.add(url)) continue
             val remainingBytes = (MAX_TOTAL_BYTES - totalBytes).coerceAtLeast(0)
             if (remainingBytes < 1024) break
-            val (body, err) = downloadHttpsJson(url, minOf(MAX_PACK_BYTES, remainingBytes))
+            val (body, err) = downloadHttpsJson(
+                url, minOf(MAX_PACK_BYTES, remainingBytes), seedHosts
+            )
             if (err != null || body == null) {
                 lastError = err ?: "❌ স্কিল প্যাক নামানো যায়নি"
                 continue
@@ -1397,9 +1432,16 @@ class SkillPackStore(context: Context) {
         }
         if (toFetch.isEmpty()) return
 
+        // Lazy packs were vetted against the seed host at sync time; the
+        // core/loaded URLs carry that host. Anything else is refused.
+        val vettedHosts = synchronized(this) {
+            val m = manifest
+            ((m?.coreUrls ?: emptyList()) + (m?.loadedUrls ?: emptySet()))
+                .mapNotNull { HostAllowlist.configuredHost(it) }.toSet()
+        }
         Thread({
             for (url in toFetch) {
-                val (body, err) = downloadHttpsJson(url, MAX_PACK_BYTES)
+                val (body, err) = downloadHttpsJson(url, MAX_PACK_BYTES, vettedHosts)
                 if (err != null || body == null) {
                     synchronized(this) {
                         inFlightUrls.remove(url)

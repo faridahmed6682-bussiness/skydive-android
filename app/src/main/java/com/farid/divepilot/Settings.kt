@@ -622,6 +622,10 @@ class Settings(context: Context) {
     var omniParserUrl: String
         get() = prefs.getString("omniParserUrl", "") ?: ""
         set(v) = prefs.edit().putString("omniParserUrl", v.trim()).apply()
+    /** Use Shizuku (when running + permitted) for ALLOW-gated tap/swipe/type. */
+    var shizukuControlEnabled: Boolean
+        get() = prefs.getBoolean("shizukuControlEnabled", true)
+        set(v) = prefs.edit().putBoolean("shizukuControlEnabled", v).apply()
     var debugOverlay: Boolean
         get() = prefs.getBoolean("debugOverlayV3", false)
         set(v) = prefs.edit().putBoolean("debugOverlayV3", v).apply()

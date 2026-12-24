@@ -12,12 +12,15 @@ data class GroundedPoint(val x: Int, val y: Int, val elapsedMs: Long = 0L)
 
 /** Pure coordinate parser supporting JSON, UI-TARS start_box, and <point> formats. */
 object GroundingParser {
-    private val pointTagRegex = Regex("<point>\\s*([0-9.]+)\\s+([0-9.]+)\\s*</point>", RegexOption.IGNORE_CASE)
-    private val startBoxRegex = Regex("start_box\\s*=\\s*['\"]?\\(\\s*([0-9.]+)\\s*,\\s*([0-9.]+)\\s*\\)['\"]?", RegexOption.IGNORE_CASE)
-    private val barePairRegex = Regex("\\(\\s*([0-9.]+)\\s*,\\s*([0-9.]+)\\s*\\)")
+    // Signed captures so a negative coordinate is REJECTED by
+    // toNormalized instead of being silently read as its positive twin.
+    private val pointTagRegex = Regex("<point>\\s*(-?[0-9.]+)\\s+(-?[0-9.]+)\\s*</point>", RegexOption.IGNORE_CASE)
+    private val startBoxRegex = Regex("start_box\\s*=\\s*['\"]?\\(\\s*(-?[0-9.]+)\\s*,\\s*(-?[0-9.]+)\\s*\\)['\"]?", RegexOption.IGNORE_CASE)
+    private val barePairRegex = Regex("\\(\\s*(-?[0-9.]+)\\s*,\\s*(-?[0-9.]+)\\s*\\)")
 
     private fun toNormalized(raw: String): Int? {
         val v = raw.toDoubleOrNull() ?: return null
+        if (v < 0.0) return null
         val isFrac = '.' in raw && v > 0.0 && v <= 1.0
         val scaled = if (isFrac) (v * 1000.0).toInt() else v.toInt()
         return if (scaled in 0..1000) scaled else null
@@ -33,8 +36,11 @@ object GroundingParser {
             val json = text.substring(start, end + 1)
             val x = ActionParser.intField(json, "x")
             val y = ActionParser.intField(json, "y")
-            if (x != null && y != null && x in 0..1000 && y in 0..1000) {
-                return GroundedPoint(x, y)
+            if (x != null && y != null) {
+                // Explicit JSON point out of range (incl. negative): reject
+                // outright, never fall through to a bare-pair guess.
+                return if (x in 0..1000 && y in 0..1000) GroundedPoint(x, y)
+                else null
             }
         }
         // 2. UI-TARS style: click(start_box='(512,340)') or <point>512 340</point>
@@ -54,8 +60,21 @@ object GroundingParser {
  * planner lacks a reliable Accessibility/OCR element ID or after a stalled tap.
  */
 object GroundingClient {
+    /** Last allowlist rejection reason, for surfacing in the engine log. */
+    @Volatile var lastBlockReason: String? = null
+        private set
+
+    fun clearBlockReason() {
+        lastBlockReason = null
+    }
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val httpClient = OkHttpClient.Builder()
+        // Manual redirects with allowlist re-check per hop (see below):
+        // auto-redirect could resend the screenshot + Authorization to a
+        // host the user never configured.
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -99,7 +118,15 @@ object GroundingClient {
     ): GroundedPoint? {
         val cleanBase = baseUrl.trim().trimEnd('/')
         if (cleanBase.isBlank() || model.isBlank() || cleanJpegBase64.isBlank()) return null
-        if (!cleanBase.startsWith("https://") && !cleanBase.startsWith("http://")) return null
+        // Deny-default host allowlist (built-in providers or the exact
+        // user-configured host; HTTP only for exact localhost/LAN;
+        // no credentials). Rejection is surfaced, never silent.
+        val configured = HostAllowlist.configuredHost(cleanBase)
+        val rejection = if (configured == null) "bad_url"
+            else HostAllowlist.rejectionReason(cleanBase, setOf(configured))
+        lastBlockReason = rejection
+        if (rejection != null) return null
+        val configuredHost: String = configured ?: return null
         val url = "$cleanBase/chat/completions"
         val prompt = """
 Find the exact center of this UI target on the Android screenshot.
@@ -126,30 +153,69 @@ Reply with ONE JSON object only, coordinates 0..1000 from top-left:
                 })
             })
         }
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .post(body.toString().toRequestBody(jsonMediaType))
-            .header("X-Title", "DivePilot-Grounding")
-        if (apiKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer $apiKey")
+        val bodyText = body.toString()
         val t0 = System.currentTimeMillis()
         return try {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code !in 200..299) return null
-                val raw = resp.body?.string().orEmpty()
-                val msg = JSONObject(raw).getJSONArray("choices")
-                    .getJSONObject(0).getJSONObject("message")
-                val content = when (val c = msg.opt("content")) {
-                    is String -> c
-                    is JSONArray -> buildString {
-                        for (i in 0 until c.length()) {
-                            c.optJSONObject(i)?.optString("text", "")?.let { append(it) }
+            var currentUrl = url
+            var hops = 0
+            var result: GroundedPoint? = null
+            while (result == null) {
+                val reqBuilder = Request.Builder()
+                    .url(currentUrl)
+                    .post(bodyText.toRequestBody(jsonMediaType))
+                    .header("X-Title", "DivePilot-Grounding")
+                if (apiKey.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $apiKey")
+                }
+                val nextUrl = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    when {
+                        resp.code in setOf(301, 302, 307, 308) -> {
+                            val location = resp.header("Location").orEmpty()
+                            val next = try {
+                                java.net.URI(currentUrl).resolve(location).toString()
+                            } catch (_: Exception) {
+                                ""
+                            }
+                            val hopRejection = if (next.isBlank()) "bad_redirect"
+                                else HostAllowlist.rejectionReason(next, setOf(configuredHost))
+                            if (hopRejection != null || hops >= 3) {
+                                lastBlockReason =
+                                    hopRejection ?: "too_many_redirects"
+                                null
+                            } else {
+                                next
+                            }
+                        }
+                        resp.code !in 200..299 -> null
+                        else -> {
+                            val raw = resp.body?.string().orEmpty()
+                            val msg = JSONObject(raw).getJSONArray("choices")
+                                .getJSONObject(0).getJSONObject("message")
+                            val content = when (val c = msg.opt("content")) {
+                                is String -> c
+                                is JSONArray -> buildString {
+                                    for (i in 0 until c.length()) {
+                                        c.optJSONObject(i)?.optString("text", "")
+                                            ?.let { append(it) }
+                                    }
+                                }
+                                else -> ""
+                            }
+                            val parsed = GroundingParser.parsePoint(content)
+                            if (parsed != null) {
+                                result = parsed.copy(
+                                    elapsedMs = System.currentTimeMillis() - t0
+                                )
+                            }
+                            null
                         }
                     }
-                    else -> ""
                 }
-                val parsed = GroundingParser.parsePoint(content) ?: return null
-                parsed.copy(elapsedMs = System.currentTimeMillis() - t0)
+                if (nextUrl == null) break
+                currentUrl = nextUrl
+                hops++
             }
+            result
         } catch (_: Exception) {
             null
         }

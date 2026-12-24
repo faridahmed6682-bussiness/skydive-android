@@ -694,6 +694,79 @@ class PilotAccessibilityService : AccessibilityService() {
     fun screenText(limit: Int = 180): String =
         screenElements(limit).joinToString("\n") { it.toPromptLine() }
 
+    /**
+     * Metadata-only signals for the AutoGLM handoff detector. Password node
+     * VALUES are never read: a password node contributes only its hint /
+     * contentDescription / resId / autofill hints / bounds. Only relevant
+     * nodes (password, editable, autofill-tagged, or handoff-keyword) are
+     * returned, so this stays a cheap filtered walk.
+     */
+    fun handoffSignals(limit: Int = 120): List<HandoffNodeSignal> {
+        val (screenW, screenH) = realScreenSize()
+        if (screenW <= 0 || screenH <= 0) return emptyList()
+        val out = ArrayList<HandoffNodeSignal>()
+        var visited = 0
+        fun walk(node: AccessibilityNodeInfo) {
+            if (out.size >= limit || visited >= 600) return
+            visited++
+            try {
+                if (node.isVisibleToUser) {
+                    // AccessibilityNodeInfo does not expose autofill hints;
+                    // the detector accepts them when another source provides
+                    // them, but this layer honestly passes none.
+                    val autofill: List<String> = emptyList()
+                    val hint = nodeHint(node).orEmpty()
+                    val desc = node.contentDescription?.toString().orEmpty()
+                    // Never read text from a password node.
+                    val text = if (node.isPassword) "" else node.text?.toString().orEmpty()
+                    val resId = shortResId(node.viewIdResourceName)
+                    val className = node.className?.toString().orEmpty()
+                    val label = combineLabels(desc, hint, text)
+                    val relevant = node.isPassword || node.isEditable ||
+                        autofill.isNotEmpty() ||
+                        HandoffDetector.isRelevantText("$label $resId $className")
+                    if (relevant) {
+                        val bounds = android.graphics.Rect()
+                        node.getBoundsInScreen(bounds)
+                        val norm = ClickPrecisionGuard.visibleNormalizedBounds(
+                            bounds.left, bounds.top, bounds.right, bounds.bottom, screenW, screenH
+                        )
+                        if (norm != null) {
+                            out.add(
+                                HandoffNodeSignal(
+                                    label = if (node.isPassword) combineLabels(desc, hint) else label,
+                                    hint = hint,
+                                    resId = resId,
+                                    className = className.substringAfterLast('.'),
+                                    autofillHints = autofill,
+                                    isPassword = node.isPassword,
+                                    isEditable = node.isEditable,
+                                    isClickable = hasClickAction(node),
+                                    isFocused = node.isFocused || node.isAccessibilityFocused,
+                                    left = norm[0],
+                                    top = norm[1],
+                                    right = norm[2],
+                                    bottom = norm[3],
+                                    maxTextLength = node.maxTextLength
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            for (i in 0 until node.childCount) {
+                if (out.size >= limit || visited >= 600) return
+                node.getChild(i)?.let { walk(it) }
+            }
+        }
+        for (root in candidateRoots(screenH)) {
+            walk(root)
+            if (out.size >= limit) break
+        }
+        return out
+    }
+
     /** Single-pass frame combining elements, semantic snapshot, uiSeq, and pkg from one tree scan. */
     data class ScreenFrame(
         val elements: List<ScreenElement>,

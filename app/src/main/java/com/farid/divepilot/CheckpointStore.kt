@@ -33,9 +33,16 @@ object CheckpointCodec {
     }
 
     fun encode(cp: TaskCheckpoint): String = buildString {
+        // Stored goal/history are secret-masked: a typed OTP/PIN/password or
+        // key-shaped token must never persist in SharedPreferences or be
+        // resent to a model on resume. (Resume re-observes the screen; it
+        // never needs the secret value.)
         append(cp.nextStep).append('\t').append(cp.updatedAtMs).append('\t')
-            .append(esc(cp.state)).append('\t').append(esc(cp.goal))
-        for (line in cp.history.takeLast(40)) append('\n').append(esc(line.take(300)))
+            .append(esc(cp.state)).append('\t')
+            .append(esc(SecretMasker.mask(cp.goal)))
+        for (line in cp.history.takeLast(40)) {
+            append('\n').append(esc(SecretMasker.mask(line).take(300)))
+        }
     }
 
     fun decode(raw: String?): TaskCheckpoint? {
@@ -57,9 +64,9 @@ object CheckpointCodec {
 
 /**
  * Survives process death / app kill so an interrupted long task can resume
- * from its last completed step instead of starting over. Only goal + step
- * history text is stored — never screenshots, passwords or OTPs (history
- * lines are action descriptions produced by the engine).
+ * from its last completed step instead of starting over. Only secret-masked
+ * goal + step history text is stored — never screenshots, and
+ * [SecretMasker] strips OTP/PIN/password/key-shaped values on encode.
  */
 class CheckpointStore(context: Context) {
     private val prefs = context.getSharedPreferences("divepilot_checkpoint", Context.MODE_PRIVATE)

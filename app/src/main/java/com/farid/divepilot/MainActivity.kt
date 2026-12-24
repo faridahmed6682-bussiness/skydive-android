@@ -334,6 +334,26 @@ class MainActivity : ComponentActivity() {
             if (status == TextToSpeech.SUCCESS) {
                 val bn = Locale("bn", "BD")
                 if ((tts?.isLanguageAvailable(bn) ?: -1) >= 0) tts?.language = bn
+                tts?.setOnUtteranceProgressListener(
+                    object : android.speech.tts.UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            overlay.onBubbleEvent(BubbleEvent.SPEAK_STARTED)
+                        }
+                        override fun onDone(utteranceId: String?) {
+                            overlay.onBubbleEvent(BubbleEvent.SPEAK_FINISHED)
+                        }
+                        @Deprecated("deprecated in API 21")
+                        override fun onError(utteranceId: String?) {
+                            overlay.onBubbleEvent(BubbleEvent.SPEAK_FINISHED)
+                        }
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            overlay.onBubbleEvent(BubbleEvent.SPEAK_FINISHED)
+                        }
+                        override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                            overlay.onBubbleEvent(BubbleEvent.SPEAK_FINISHED)
+                        }
+                    }
+                )
             }
         }
 
@@ -344,13 +364,24 @@ class MainActivity : ComponentActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
+        ShizukuController.ensureBinderListener {
+            runOnUiThread { if (!isDestroyed && !isFinishing) refreshAllState() }
+        }
         val actions = buildActions()
         refreshAllState()
         setContent {
             DivePilotApp(state = uiState.value, actions = actions)
         }
 
+        // Handle a schedule-fire intent BEFORE rescheduleAll, and exclude
+        // that schedule from rescheduleAll's missed-reaping: the lookup in
+        // handleIncomingIntent is posted 400ms later, and a due UI action
+        // inside its grace window must not be dropped before it runs.
+        val pendingScheduleId = intent
+            ?.getStringExtra(ScheduledAutomationReceiver.EXTRA_ID)
+            ?.trim()?.takeIf { it.isNotBlank() }
         handleIncomingIntent(intent)
+        ScheduledAutomationStore.rescheduleAll(this, excludeId = pendingScheduleId)
         autoScanActiveKeys(force = false)
     }
 
@@ -364,13 +395,64 @@ class MainActivity : ComponentActivity() {
         if (intent?.action == ACTION_QUICK_VOICE) {
             window.decorView.postDelayed({ startListening() }, 200)
         }
+        // Scheduled automation: the intent carries ONLY the schedule ID.
+        // MainActivity is exported, so a goal extra would let any app
+        // inject an agent goal. Look the spec up in the store and
+        // re-decide (due / unlocked / sensitive / accessibility) here;
+        // unknown, early, or non-runnable IDs run nothing.
+        val scheduledId = intent?.getStringExtra(
+            ScheduledAutomationReceiver.EXTRA_ID
+        )?.trim().orEmpty()
+        if (scheduledId.isNotBlank()) {
+            intent?.removeExtra(ScheduledAutomationReceiver.EXTRA_ID)
+            window.decorView.postDelayed({
+                val spec = ScheduledAutomationStore.findById(this, scheduledId)
+                if (spec != null) {
+                    val keyguard = getSystemService(
+                        android.app.KeyguardManager::class.java
+                    )
+                    val decision = ScheduledAutomationPolicy.decideOnFire(
+                        spec = spec,
+                        deviceUnlocked = keyguard?.isKeyguardLocked != true,
+                        accessibilityReady = PilotAccessibilityService.instance != null,
+                        nowMs = System.currentTimeMillis()
+                    )
+                    when (decision) {
+                        ScheduleFireDecision.RUN_UI_ACTION -> {
+                            ScheduledAutomationStore.cancelNotification(this, spec.id)
+                            ScheduledAutomationStore.consumeAfterFire(this, spec)
+                            updateState { it.copy(goalText = spec.goal) }
+                            appendLog(
+                                "⏰ সময়সূচির কাজ শুরু হচ্ছে: " +
+                                    SecretMasker.maskShort(spec.goal, 48)
+                            )
+                            startGoal(spec.goal)
+                        }
+                        ScheduleFireDecision.NOT_DUE -> {
+                            appendLog("⏰ সময়সূচি এখনো due নয় — চালাইনি")
+                        }
+                        else -> {
+                            ScheduledAutomationStore.cancelNotification(this, spec.id)
+                            ScheduledAutomationStore.consumeAfterFire(this, spec)
+                            appendLog(
+                                "⏰ " + ScheduledAutomationPolicy
+                                    .decisionMessageBn(decision, spec.goal)
+                            )
+                        }
+                    }
+                }
+            }, 400)
+        }
     }
 
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
         refreshAllState()
-        if (settings.showBubble && overlay.canDraw()) overlay.showBubble()
+        // Stealth wins over the bubble toggle: no floating chrome at all.
+        if (settings.showBubble && !settings.stealthExecution && overlay.canDraw()) {
+            overlay.showBubble()
+        }
         if (settings.showCursorBar && overlay.canDraw()) overlay.showCursorBar()
     }
 
@@ -438,6 +520,7 @@ class MainActivity : ComponentActivity() {
             overlay.onStop = { stopAllBackground(appCtx) }
             bindOverlayCallbacks(appCtx = appCtx, overlay = overlay)
         }
+        ShizukuController.clearBinderCallback()
         recognizer?.destroy()
         tts?.shutdown()
         super.onDestroy()
@@ -464,7 +547,9 @@ class MainActivity : ComponentActivity() {
         onShowBubbleChange = { checked ->
             settings.showBubble = checked
             updateState { it.copy(showBubble = checked) }
-            if (checked && overlay.canDraw()) overlay.showBubble() else overlay.hideBubbleOnly()
+            if (checked && !settings.stealthExecution && overlay.canDraw()) {
+                overlay.showBubble()
+            } else overlay.hideBubbleOnly()
         },
         onShowCursorBarChange = { checked ->
             settings.showCursorBar = checked
@@ -508,6 +593,9 @@ class MainActivity : ComponentActivity() {
                 overlay.hidePointer()
                 overlay.hideMarker()
                 overlay.hideDebugElements()
+                overlay.hideBubbleOnly()
+            } else if (settings.showBubble && overlay.canDraw()) {
+                overlay.showBubble()
             }
             toast(
                 if (checked) "অদৃশ্য ব্যাকগ্রাউন্ড মোড চালু — নোটিফিকেশনে ধাপ দেখাবে"
@@ -624,7 +712,7 @@ class MainActivity : ComponentActivity() {
                 }
                 refreshAllState()
                 if (isNonLoopbackHttp(cleanUrl)) {
-                    toast("নিরাপত্তার জন্য HTTPS ব্যবহার করুন (HTTP শুধু localhost/127.0.0.1-এ চালু)")
+                    toast("নিরাপত্তার জন্য HTTPS ব্যবহার করুন (HTTP শুধু নিজের localhost/LAN সার্ভারে চালু)")
                 } else {
                     toast(if (enabled && cleanUrl.isNotBlank()) "Dual-Model Grounding সেভ হয়েছে" else "Grounding সেটিংস সেভ হয়েছে")
                 }
@@ -638,7 +726,7 @@ class MainActivity : ComponentActivity() {
                 settings.omniParserUrl = clean
                 updateState { it.copy(omniParserUrl = clean) }
                 if (isNonLoopbackHttp(clean)) {
-                    toast("নিরাপত্তার জন্য HTTPS ব্যবহার করুন (HTTP শুধু localhost/127.0.0.1-এ চালু)")
+                    toast("নিরাপত্তার জন্য HTTPS ব্যবহার করুন (HTTP শুধু নিজের localhost/LAN সার্ভারে চালু)")
                 } else {
                     toast(if (clean.isBlank()) "OmniParser বন্ধ করা হয়েছে" else "OmniParser URL সেভ হয়েছে")
                 }
@@ -926,6 +1014,64 @@ class MainActivity : ComponentActivity() {
         onClearLogs = {
             logBuffer.clear()
             updateState { it.copy(logs = emptyList()) }
+        },
+        onRequestShizukuPermission = {
+            val status = ShizukuController.status(this)
+            if (status == ShizukuController.Status.INSTALLED_NOT_RUNNING ||
+                status == ShizukuController.Status.NOT_INSTALLED
+            ) {
+                toast(ShizukuController.restartGuidanceBn())
+                appendLog("⚡ " + ShizukuController.statusBn(status))
+            } else {
+                ShizukuController.requestPermission { granted ->
+                    runOnUiThread {
+                        toast(
+                            if (granted) "Shizuku অনুমতি পাওয়া গেছে — উন্নত কন্ট্রোল প্রস্তুত।"
+                            else "Shizuku অনুমতি মেলেনি — Accessibility দিয়েই কাজ চলবে।"
+                        )
+                        refreshAllState()
+                    }
+                }
+            }
+            refreshAllState()
+        },
+        onToggleShizuku = { enabled ->
+            settings.shizukuControlEnabled = enabled
+            toast(if (enabled) "Shizuku কন্ট্রোল চালু" else "Shizuku কন্ট্রোল বন্ধ — Accessibility ব্যবহার হবে")
+            refreshAllState()
+        },
+        onScheduleReminder = {
+            val goal = uiState.value.goalText.trim()
+            if (goal.length < 3) {
+                toast("আগে হোমে কাজটা লিখুন, তারপর সময়সূচি দিন।")
+            } else {
+                val spec = ScheduleSpec(
+                    id = ScheduledAutomationStore.newId(),
+                    goal = goal,
+                    triggerAtMs = System.currentTimeMillis() + 60 * 60 * 1000L,
+                    kind = ScheduleKind.NOTIFY
+                )
+                val error = spec.validate(System.currentTimeMillis())
+                if (error != null) {
+                    toast("সময়সূচি দেওয়া যায়নি ($error)")
+                } else if (!ScheduledAutomationStore.upsert(this, spec)) {
+                    toast("সময়সূচি পূর্ণ — আগে কিছু বাতিল করুন।")
+                } else {
+                    toast("ঠিক আছে — ১ ঘণ্টা পর মনে করিয়ে দেব।")
+                    appendLog(
+                        "⏰ সময়সূচি: ১ ঘণ্টা পর মনে করাব — " +
+                            SecretMasker.maskShort(goal, 48)
+                    )
+                }
+            }
+            refreshAllState()
+        },
+        onCancelSchedules = {
+            ScheduledAutomationStore.loadAll(this).forEach {
+                ScheduledAutomationStore.cancel(this, it.id)
+            }
+            toast("সব সময়সূচি বাতিল করা হয়েছে।")
+            refreshAllState()
         }
     )
 
@@ -946,6 +1092,16 @@ class MainActivity : ComponentActivity() {
                 captureReady = CaptureService.instance != null,
                 batteryExempt = batteryExempt(),
                 shizukuInstalled = AppLauncher.isShizukuInstalled(this),
+                shizukuStatusBn = ShizukuController.statusBn(ShizukuController.status(this)),
+                shizukuEnabled = settings.shizukuControlEnabled,
+                scheduleSummaryBn = ScheduledAutomationStore.loadAll(this).let { specs ->
+                    if (specs.isEmpty()) "কোনো সময়সূচি নেই"
+                    else specs.joinToString("\n") { spec ->
+                        val mins = ((spec.triggerAtMs - System.currentTimeMillis()) / 60000L)
+                            .coerceAtLeast(0L)
+                        "⏰ ${SecretMasker.maskShort(spec.goal, 48)} — প্রায় $mins মিনিট পর"
+                    }
+                },
                 imeEnabled = DivePilotImeService.isEnabled(this),
                 imeSelected = DivePilotImeService.isSelected(this),
                 hasApiKey = settings.hasApiKey(),
@@ -1357,7 +1513,7 @@ class MainActivity : ComponentActivity() {
             return "Overlay অনুমতি নেই, ব্যবহারকারীকে দিতে বলো"
         }
         if (engine.isRunning()) return "আগের কাজ চলছে — আগে থামাতে হবে"
-        if (settings.showBubble) overlay.showBubble()
+        if (settings.showBubble && !settings.stealthExecution) overlay.showBubble()
         AgentService.start(this, "কাজ চলছে")
         moveTaskToBack(true)
         val started = if (resume != null) engine.start(g, resume.history, resume.nextStep)
@@ -1444,10 +1600,12 @@ class MainActivity : ComponentActivity() {
         refreshAllState()
     }
 
+    /** True for plain HTTP that HostAllowlist would refuse (anything but
+     *  an exact user-configured localhost/LAN host). */
     private fun isNonLoopbackHttp(url: String): Boolean {
         if (!url.startsWith("http://", ignoreCase = true)) return false
-        val host = url.removePrefix("http://").substringBefore('/').substringBefore(':').lowercase()
-        return host !in setOf("localhost", "127.0.0.1", "10.0.2.2")
+        val host = HostAllowlist.configuredHost(url) ?: return true
+        return HostAllowlist.rejectionReason(url, setOf(host)) != null
     }
 
     private fun fetchFloatingBarReplies() {
@@ -1492,6 +1650,7 @@ class MainActivity : ComponentActivity() {
                     val text = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()?.trim().orEmpty()
+                    overlay.onBubbleEvent(BubbleEvent.VOICE_HEARD)
                     if (text.isNotBlank()) {
                         updateState { it.copy(goalText = text) }
                         appendLog("🎙️ শুনলাম: $text")
@@ -1521,10 +1680,14 @@ class MainActivity : ComponentActivity() {
                         SpeechRecognizer.ERROR_CLIENT -> "ভয়েস বন্ধ হয়েছে"
                         else -> "error $error"
                     }
+                    overlay.onBubbleEvent(BubbleEvent.FAILED)
                     appendLog("🎙️ শোনা যায়নি ($hint) — আবার বলুন বা লিখুন")
                     toast("শোনা যায়নি: $hint")
                 }
-                override fun onReadyForSpeech(params: Bundle?) { appendLog("🎙️ বলুন…") }
+                override fun onReadyForSpeech(params: Bundle?) {
+                    overlay.onBubbleEvent(BubbleEvent.TAP_TO_TALK)
+                    appendLog("🎙️ বলুন…")
+                }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
@@ -1584,9 +1747,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun speak(text: String) {
-        if (text.isBlank()) return
-        if (liveActive) live?.sendStatus(text)
-        else tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "divepilot")
+        if (text.isBlank() || isDestroyed) return
+        // Spoken text is a leak surface too (goal/reason may carry a
+        // secret): mask before TTS or the live channel hears it.
+        val safe = SecretMasker.mask(text)
+        if (liveActive) live?.sendStatus(safe)
+        else tts?.speak(
+            safe, TextToSpeech.QUEUE_FLUSH, null,
+            "divepilot-" + System.nanoTime()
+        )
     }
 
     companion object {

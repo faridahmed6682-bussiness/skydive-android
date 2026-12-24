@@ -469,6 +469,38 @@ object FailoverPolicy {
 object ModelClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val httpClient = OkHttpClient.Builder()
+        // Per-hop endpoint guard (network interceptor runs again on every
+        // redirect): a user lane may be HTTPS anywhere, but plain HTTP
+        // only to the exact localhost/LAN host they configured — an API
+        // key must never ride cleartext to a public host, and a redirect
+        // must not bounce it to a different host at all (exact origin
+        // host only: OkHttp strips Authorization cross-host, but custom
+        // key/pairing headers would ride along).
+        .addInterceptor { chain ->
+            val req = chain.request()
+            // Bracket IPv6 hosts so the origin tag stays parseable.
+            val host = req.url.host
+            val authority = if (host.contains(':')) "[$host]" else host
+            chain.proceed(
+                req.newBuilder()
+                    .tag(req.url.scheme + "://" + authority)
+                    .build()
+            )
+        }
+        .addNetworkInterceptor { chain ->
+            val req = chain.request()
+            val origin = req.tag() as? String
+            // Fail closed: every request through this client is tagged
+            // with its origin above, so a missing tag is an anomaly,
+            // and every hop (first request included) must satisfy the
+            // exact-host redirect rule against that origin.
+            if (origin.isNullOrBlank() ||
+                !HostAllowlist.isRedirectAllowed(origin, req.url.toString())
+            ) {
+                throw java.io.IOException("blocked_endpoint_not_allowlisted")
+            }
+            chain.proceed(req)
+        }
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
