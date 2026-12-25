@@ -51,6 +51,8 @@ class PilotAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        DivePilotTileService.refresh(this)
+        DivePilotWidgetProvider.refreshAll(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -117,6 +119,8 @@ class PilotAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         if (instance === this) instance = null
+        DivePilotTileService.refresh(this)
+        DivePilotWidgetProvider.refreshAll(this)
         return super.onUnbind(intent)
     }
 

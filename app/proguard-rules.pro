@@ -10,3 +10,5 @@
 -keep class rikka.shizuku.** { *; }
 -keep class com.farid.divepilot.ScheduledAutomationReceiver { *; }
 -keep class com.farid.divepilot.BootRescheduleReceiver { *; }
+-keep class com.farid.divepilot.DivePilotWidgetProvider { *; }
+-keep class com.farid.divepilot.DivePilotTileService { *; }

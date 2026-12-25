@@ -13,7 +13,11 @@ STOP করা যায় (bubble long-press, কাজ চলার সময
    (OpenAI-compatible `/chat/completions`, normalized 0–1000 coordinates)।
 4. **Overlay** — draggable bubble (tap = কথা বলুন, long-press = STOP),
    status pill, animated mouse pointer (glide + click ripple), target annotation, approval card।
+   Pen annotation: tap-এর জায়গা কলমের দাগে গোল করে দেখায়; Gemini Live
+   `annotate_screen` দিয়ে freehand pen stroke-ও আঁকতে পারে (click-through)।
 5. **Voice** — SpeechRecognizer (bn-BD) + TextToSpeech উত্তরে।
+6. **এক ট্যাপে শুরু** — Quick Settings tile আর home-screen widget, দুটোই
+   এক চাপে ভয়েস শুরু করে (lock screen-এ mic চালু হয় না)।
 
 ## Free model preset
 - Gemini Flash-Lite (সেরা free quota) — Google AI Studio free key

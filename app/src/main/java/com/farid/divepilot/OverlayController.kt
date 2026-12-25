@@ -430,6 +430,35 @@ class OverlayController(private val context: Context) {
         try { Thread.sleep(24) } catch (_: InterruptedException) {}
     }
 
+    /**
+     * Hides only the annotation ink for a Live-vision frame, so the model
+     * never sees its own pen stroke, without flickering the bubble/status
+     * chrome that [prepareForCapture] hides for agent screenshots.
+     */
+    fun prepareAnnotationForCapture() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            annotationOverlayView?.visibility = View.INVISIBLE
+            return
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        main.post {
+            annotationOverlayView?.visibility = View.INVISIBLE
+            latch.countDown()
+        }
+        try { latch.await(80, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        if (annotationOverlayView != null) {
+            try { Thread.sleep(24) } catch (_: InterruptedException) {}
+        }
+    }
+
+    fun restoreAnnotationAfterCapture() {
+        main.post {
+            if (annotationOverlayView != null) {
+                annotationOverlayView?.visibility = View.VISIBLE
+            }
+        }
+    }
+
     /** Restore floating chrome hidden by [prepareForCapture]. */
     fun restoreAfterCapture() {
         main.post {
@@ -547,7 +576,42 @@ class OverlayController(private val context: Context) {
         marker = null
     }
 
-    fun hideMarker() = main.post { hideMarkerNow() }
+    fun hideMarker() = main.post { hideMarkerNow(); hideAnnotationsNow() }
+
+    /**
+     * Pen-circles the exact spot about to be tapped (Joyride-style pen
+     * annotation, clean-room): a hand-drawn ellipse stroke plus caption,
+     * click-through and auto-clearing via [showAnnotation].
+     */
+    fun showPenMark(px: Int, py: Int, label: String) {
+        val dm = context.resources.displayMetrics
+        // Match AnnotationOverlayView's real-screen mapping exactly, or the
+        // ellipse lands offset from the tap point (nav bar / landscape).
+        val wm = context.getSystemService(WindowManager::class.java)
+        val (sw, sh) = if (wm != null && Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds
+            b.width().coerceAtLeast(1) to b.height().coerceAtLeast(1)
+        } else if (wm != null) {
+            val metrics = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels.coerceAtLeast(1) to metrics.heightPixels.coerceAtLeast(1)
+        } else {
+            dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+        }
+        val cx = (px * 1000 / sw).coerceIn(0, 1000)
+        val cy = (py * 1000 / sh).coerceIn(0, 1000)
+        // Ellipse radii ~46dp x ~34dp (92x68dp overall) in normalized units.
+        val rx = (46f * dm.density * 1000f / sw).toInt()
+        val ry = (34f * dm.density * 1000f / sh).toInt()
+        val spec = LiveAnnotationSpec.parse(
+            kind = "pen", x = cx, y = cy,
+            // Long enough to survive an approval decision; hideAnnotations
+            // and capture-hiding clear it sooner when work moves on.
+            label = label, durationMs = 6000L,
+            points = PenAnnotation.ellipsePoints(cx, cy, rx, ry)
+        ) ?: return
+        showAnnotation(spec)
+    }
 
 
     /**
@@ -653,7 +717,7 @@ class OverlayController(private val context: Context) {
         thinkingAnimator?.cancel(); thinkingAnimator = null
         view.setThinking(false, 0f, 0L)
         view.setDragging(isDrag)
-        if (label.isNotBlank()) showMarker(px, py, label)
+        if (label.isNotBlank()) showPenMark(px, py, label)
         val startX = if (livePointerX >= 0f) livePointerX else if (pointerX >= 0) pointerX.toFloat() else px.toFloat()
         val startY = if (livePointerY >= 0f) livePointerY else if (pointerY >= 0) pointerY.toFloat() else py.toFloat()
         val actualDist = PointerMotion.distance(startX, startY, px.toFloat(), py.toFloat())
@@ -1412,7 +1476,18 @@ class OverlayController(private val context: Context) {
      * Skydive-style click-through annotation overlay drawing glowing circles, boxes,
      * arrows, and pill captions above the active app without intercepting user touch.
      */
-    fun showAnnotation(spec: LiveAnnotationSpec) {
+    @Volatile private var lastAnnotationAtMs = 0L
+
+    fun showAnnotation(spec: LiveAnnotationSpec, fromModel: Boolean = false) {
+        // Rate limit model-originated annotations only; the internal
+        // approval/debug pen mark must never be silently dropped.
+        if (fromModel) {
+            val now = System.currentTimeMillis()
+            synchronized(this) {
+                if (now - lastAnnotationAtMs < 300L) return
+                lastAnnotationAtMs = now
+            }
+        }
         main.post {
             if (!canDraw()) return@post
             annotationClearRunnable?.let { main.removeCallbacks(it) }
@@ -1916,6 +1991,35 @@ class OverlayController(private val context: Context) {
                 "label" -> {
                     canvas.drawCircle(x1, y1, 7f * d, arrowHead)
                     drawCaption(canvas, spec.label, x1, y1)
+                }
+                "pen" -> {
+                    // Freehand pen stroke: smooth curve through the points,
+                    // click-through like every other annotation kind.
+                    val pts = spec.points
+                    if (pts.size >= 4 && pts.size % 2 == 0) {
+                        val path = Path()
+                        fun px(i: Int) = pts[i] * sw / 1000f - ox
+                        fun py(i: Int) = pts[i + 1] * sh / 1000f - oy
+                        path.moveTo(px(0), py(0))
+                        var i = 2
+                        while (i + 3 < pts.size) {
+                            val midX = (px(i) + px(i + 2)) / 2f
+                            val midY = (py(i) + py(i + 2)) / 2f
+                            path.quadTo(px(i), py(i), midX, midY)
+                            i += 2
+                        }
+                        path.lineTo(px(pts.size - 2), py(pts.size - 2))
+                        canvas.drawPath(path, ringGlow)
+                        canvas.drawPath(path, ringStroke)
+                        canvas.drawCircle(px(pts.size - 2), py(pts.size - 2), 5f * d, arrowHead)
+                        var topI = 0
+                        var k = 2
+                        while (k < pts.size) {
+                            if (pts[k + 1] < pts[topI + 1]) topI = k
+                            k += 2
+                        }
+                        drawCaption(canvas, spec.label, px(topI), py(topI))
+                    }
                 }
             }
         }

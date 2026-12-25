@@ -101,7 +101,7 @@ object LiveProtocol {
         val mediaResField = if (minimal) "" else """"mediaResolution":"MEDIA_RESOLUTION_LOW","""
         val behaviorField = if (minimal) "" else """"behavior":"NON_BLOCKING","""
         val extraConfig = if (minimal) "" else """"sessionResumption":$resumption,"contextWindowCompression":{"triggerTokens":"24000","slidingWindow":{"targetTokens":"8000"}},"""
-        val visionTools = if (minimal) "" else """,{"name":"tap_screen","description":"Directly tap one safe visible control on the current screen (normalized 0..1000 coordinates). Never use for payment, send money, delete, OTP, or password.",$behaviorField"parameters":{"type":"OBJECT","properties":{"x":{"type":"INTEGER","description":"Normalized X coordinate 0..1000"},"y":{"type":"INTEGER","description":"Normalized Y coordinate 0..1000"},"label":{"type":"STRING","description":"Short visible button label for safety check"}},"required":["x","y"]}},{"name":"swipe_screen","description":"Scroll or swipe the active screen immediately.",$behaviorField"parameters":{"type":"OBJECT","properties":{"direction":{"type":"STRING","description":"up, down, left, or right"}},"required":["direction"]}},{"name":"press_nav","description":"Press Android navigation action immediately.",$behaviorField"parameters":{"type":"OBJECT","properties":{"button":{"type":"STRING","description":"back, home, or recents"}},"required":["button"]}},{"name":"annotate_screen","description":"Draw a temporary transparent click-through highlight (circle, box, arrow, or label) on top of the screen to guide the user.",$behaviorField"parameters":{"type":"OBJECT","properties":{"kind":{"type":"STRING","description":"circle, box, arrow, or label"},"x":{"type":"INTEGER","description":"Start or center X (0..1000)"},"y":{"type":"INTEGER","description":"Start or center Y (0..1000)"},"x2":{"type":"INTEGER","description":"End X (0..1000) for box/arrow"},"y2":{"type":"INTEGER","description":"End Y (0..1000) for box/arrow"},"label":{"type":"STRING","description":"Short Bengali or English caption"},"duration_ms":{"type":"INTEGER","description":"Display duration in ms (1200..6500)"}},"required":["kind","x","y"]}},{"name":"steer_phone_task","description":"Redirect or refine the currently running phone task mid-way without restarting from scratch.",$behaviorField"parameters":{"type":"OBJECT","properties":{"instruction":{"type":"STRING","description":"New correction or steering instruction in Bengali or English"}},"required":["instruction"]}},{"name":"look_at_screen","description":"Capture and inspect one on-demand screenshot frame of the current phone screen.",$behaviorField"parameters":{"type":"OBJECT","properties":{}}}"""
+        val visionTools = if (minimal) "" else """,{"name":"tap_screen","description":"Directly tap one safe visible control on the current screen (normalized 0..1000 coordinates). Never use for payment, send money, delete, OTP, or password.",$behaviorField"parameters":{"type":"OBJECT","properties":{"x":{"type":"INTEGER","description":"Normalized X coordinate 0..1000"},"y":{"type":"INTEGER","description":"Normalized Y coordinate 0..1000"},"label":{"type":"STRING","description":"Short visible button label for safety check"}},"required":["x","y"]}},{"name":"swipe_screen","description":"Scroll or swipe the active screen immediately.",$behaviorField"parameters":{"type":"OBJECT","properties":{"direction":{"type":"STRING","description":"up, down, left, or right"}},"required":["direction"]}},{"name":"press_nav","description":"Press Android navigation action immediately.",$behaviorField"parameters":{"type":"OBJECT","properties":{"button":{"type":"STRING","description":"back, home, or recents"}},"required":["button"]}},{"name":"annotate_screen","description":"Draw a temporary transparent click-through highlight (circle, box, arrow, label, or pen freehand stroke) on top of the screen to guide the user. Use pen to circle or underline the exact spot to tap.",$behaviorField"parameters":{"type":"OBJECT","properties":{"kind":{"type":"STRING","description":"circle, box, arrow, label, or pen"},"x":{"type":"INTEGER","description":"Start or center X (0..1000)"},"y":{"type":"INTEGER","description":"Start or center Y (0..1000)"},"x2":{"type":"INTEGER","description":"End X (0..1000) for box/arrow"},"y2":{"type":"INTEGER","description":"End Y (0..1000) for box/arrow"},"points":{"type":"ARRAY","items":{"type":"INTEGER"},"description":"Pen only: flat stroke points [x0,y0,x1,y1,...] normalized 0..1000, 2..64 points"},"label":{"type":"STRING","description":"Short Bengali or English caption"},"duration_ms":{"type":"INTEGER","description":"Display duration in ms (1200..6500)"}},"required":["kind","x","y"]}},{"name":"steer_phone_task","description":"Redirect or refine the currently running phone task mid-way without restarting from scratch.",$behaviorField"parameters":{"type":"OBJECT","properties":{"instruction":{"type":"STRING","description":"New correction or steering instruction in Bengali or English"}},"required":["instruction"]}},{"name":"look_at_screen","description":"Capture and inspect one on-demand screenshot frame of the current phone screen.",$behaviorField"parameters":{"type":"OBJECT","properties":{}}}"""
         return """{"setup":{"model":"models/${esc(m)}","generationConfig":{"responseModalities":["AUDIO"],$mediaResField$speechConfig},"systemInstruction":{"parts":[{"text":"${esc(instruction)}"}]},"inputAudioTranscription":{},"outputAudioTranscription":{},$extraConfig"tools":[{"functionDeclarations":[{"name":"run_phone_task","description":"Run a multi-step or batch task on the user phone screen via the DivePilot agent loop.",$behaviorField"parameters":{"type":"OBJECT","properties":{"goal":{"type":"STRING","description":"Complete task in Bengali"}},"required":["goal"]}},{"name":"stop_phone_task","description":"Stop the phone task currently running.",$behaviorField"parameters":{"type":"OBJECT","properties":{}}},{"name":"training_scan","description":"Start or stop background training scan that learns app element locations.",$behaviorField"parameters":{"type":"OBJECT","properties":{"start":{"type":"BOOLEAN"}},"required":["start"]}}$visionTools]}]}}"""
     }
 
@@ -166,16 +166,18 @@ object LiveProtocol {
 
 /** Validated click-through screen annotation payload produced by Gemini Live. */
 data class LiveAnnotationSpec(
-    val kind: String,        // "circle" | "box" | "arrow" | "label"
+    val kind: String,        // "circle" | "box" | "arrow" | "label" | "pen"
     val x: Int,              // normalized 0..1000
     val y: Int,              // normalized 0..1000
     val x2: Int = x,
     val y2: Int = y,
     val label: String = "",
-    val durationMs: Long = 3500L
+    val durationMs: Long = 3500L,
+    /** Flat pen stroke [x0,y0,x1,y1,...] normalized 0..1000; only for kind="pen". */
+    val points: List<Int> = emptyList()
 ) {
     companion object {
-        private val allowedKinds = setOf("circle", "box", "arrow", "label")
+        private val allowedKinds = setOf("circle", "box", "arrow", "label", "pen")
 
         fun parse(
             kind: String,
@@ -184,10 +186,24 @@ data class LiveAnnotationSpec(
             x2: Int = x,
             y2: Int = y,
             label: String = "",
-            durationMs: Long = 3500L
+            durationMs: Long = 3500L,
+            points: List<Int> = emptyList()
         ): LiveAnnotationSpec? {
             val cleanKind = kind.trim().lowercase()
             if (cleanKind !in allowedKinds) return null
+            if (cleanKind == "pen") {
+                val clean = PenAnnotation.sanitize(points) ?: return null
+                return LiveAnnotationSpec(
+                    kind = cleanKind,
+                    x = clean[0],
+                    y = clean[1],
+                    x2 = clean[clean.size - 2],
+                    y2 = clean[clean.size - 1],
+                    label = label.trim().take(80),
+                    durationMs = durationMs.coerceIn(1200L, 6500L),
+                    points = clean
+                )
+            }
             if (x !in 0..1000 || y !in 0..1000) return null
             return LiveAnnotationSpec(
                 kind = cleanKind,
@@ -703,6 +719,22 @@ class GeminiLiveClient(
                                 onPressNav(btn)
                             }
                             "annotate_screen" -> {
+                                val rawPoints = args.optJSONArray("points")?.let { arr ->
+                                    if (arr.length() > PenAnnotation.MAX_POINTS * 2) {
+                                        emptyList()
+                                    } else {
+                                        (0 until arr.length()).map {
+                                            val n = arr.opt(it) as? Number
+                                            if (n == null || n.toDouble() % 1.0 != 0.0 ||
+                                                n.toLong() !in 0L..1000L
+                                            ) {
+                                                -1
+                                            } else {
+                                                n.toInt()
+                                            }
+                                        }
+                                    }
+                                } ?: emptyList()
                                 val spec = LiveAnnotationSpec.parse(
                                     kind = args.optString("kind"),
                                     x = args.optInt("x", -1),
@@ -710,7 +742,8 @@ class GeminiLiveClient(
                                     x2 = args.optInt("x2", args.optInt("x", -1)),
                                     y2 = args.optInt("y2", args.optInt("y", -1)),
                                     label = args.optString("label"),
-                                    durationMs = args.optLong("duration_ms", 3500L)
+                                    durationMs = args.optLong("duration_ms", 3500L),
+                                    points = rawPoints
                                 )
                                 if (spec == null) "ভুল অ্যানোটেশন প্যারামিটার"
                                 else {

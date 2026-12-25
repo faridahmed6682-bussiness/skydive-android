@@ -320,7 +320,7 @@ class MainActivity : ComponentActivity() {
             if (!overlay.canDraw()) {
                 "Overlay অনুমতি চালু নেই।"
             } else {
-                overlay.showAnnotation(spec)
+                overlay.showAnnotation(spec, fromModel = true)
                 "স্ক্রিনে দেখানো হয়েছে।"
             }
         }
@@ -391,9 +391,21 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    @Volatile private var lastQuickVoiceAtMs = 0L
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == ACTION_QUICK_VOICE) {
-            window.decorView.postDelayed({ startListening() }, 200)
+            // Consume the action so recents/process-death relaunch and
+            // double taps cannot re-trigger listening; never start the
+            // microphone behind the keyguard (tile/widget on lock screen,
+            // or another app sending this exported action).
+            intent.action = null
+            val now = System.currentTimeMillis()
+            val keyguard = getSystemService(android.app.KeyguardManager::class.java)
+            if (keyguard?.isKeyguardLocked != true && now - lastQuickVoiceAtMs > 1500L) {
+                lastQuickVoiceAtMs = now
+                window.decorView.postDelayed({ startListening() }, 200)
+            }
         }
         // Scheduled automation: the intent carries ONLY the schedule ID.
         // MainActivity is exported, so a goal extra would let any app
@@ -1185,7 +1197,13 @@ class MainActivity : ComponentActivity() {
                         (pkg.isBlank() || !SpeculativePrefetchPolicy.isSensitivePackage(pkg))
                     val capture = CaptureService.instance
                     if (safe && capture != null) {
-                        val frame = capture.captureLiveFrame(maxWidth = 640, quality = 64)
+                        // Never feed the model its own pen/annotation ink.
+                        overlay.prepareAnnotationForCapture()
+                        val frame = try {
+                            capture.captureLiveFrame(maxWidth = 640, quality = 64)
+                        } finally {
+                            overlay.restoreAnnotationAfterCapture()
+                        }
                         if (frame != null && liveVisionGovernor.shouldSendAdaptive(
                                 enabled = settings.liveVisionEnabled,
                                 isLiveActive = liveRef.isActive(),
@@ -1232,7 +1250,14 @@ class MainActivity : ComponentActivity() {
             return false
         }
         val capture = CaptureService.instance ?: return false
-        val frame = try { capture.captureLiveFrame(maxWidth = 720, quality = 68) } catch (_: Exception) { null } ?: return false
+        overlay.prepareAnnotationForCapture()
+        val frame = try {
+            capture.captureLiveFrame(maxWidth = 720, quality = 68)
+        } catch (_: Exception) {
+            null
+        } finally {
+            overlay.restoreAnnotationAfterCapture()
+        } ?: return false
         return try {
             val b64 = android.util.Base64.encodeToString(frame.jpegBytes, android.util.Base64.NO_WRAP)
             val sent = liveRef.sendVisionFrame(b64, reason)

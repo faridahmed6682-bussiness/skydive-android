@@ -71,6 +71,8 @@ class AgentService : Service() {
         heartbeat.removeCallbacks(heartbeatRunnable)
         heartbeat.postDelayed(heartbeatRunnable, 30 * 60 * 1000L)
         instance = this
+        DivePilotTileService.refresh(this)
+        DivePilotWidgetProvider.refreshAll(this)
         return START_NOT_STICKY
     }
 
@@ -147,6 +149,8 @@ class AgentService : Service() {
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         wakeLock = null
         if (instance === this) instance = null
+        DivePilotTileService.refresh(this)
+        DivePilotWidgetProvider.refreshAll(this)
         super.onDestroy()
     }
 
