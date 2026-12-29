@@ -6,10 +6,17 @@ package com.farid.divepilot
  * Re-Seek verdict applied here: the agent never gets `sh -c <anything>`.
  * Every privileged execution is an argv array (no shell interpretation)
  * whose program + subcommand + argument shapes are on a deny-default
- * allowlist: input injection (tap/swipe/key/text) and read-only toybox
- * inspection. Destructive or privilege-changing commands (rm, pm
- * install/uninstall/clear, settings put, svc, reboot, kill, chmod, su…)
- * are rejected even if a model asks for them.
+ * allowlist: input injection (tap/swipe/key/text), read-only toybox
+ * inspection, ONE exact UI-tree dump to a fixed tmp file (+ exact
+ * cat/rm of that same file), and task-scoped Developer-Options writes
+ * for exactly the three global animation-scale keys (bounded values,
+ * see [DevPower]) so a task can run animation-free and restore the
+ * user's original values afterwards. Stay-awake is a wake lock in the
+ * app, not a setting: stay_on_while_plugged_in does nothing unplugged.
+ * Destructive or
+ * privilege-changing commands (rm, pm install/uninstall/clear, any other
+ * settings put/delete, svc, reboot, kill, chmod, su…) are rejected even
+ * if a model asks for them.
  */
 
 data class ShellVerdict(val allowed: Boolean, val reason: String)
@@ -47,7 +54,6 @@ object ShellPolicy {
             "ro.build.version.release", "ro.build.version.sdk",
             "ro.product.model", "ro.product.manufacturer"
         ),
-        "settings" to setOf("get"),
         "pm" to setOf("list"),
         "dumpsys" to setOf("activity", "window", "power", "battery"),
         "cmd" to setOf("package", "activity", "window"),
@@ -89,9 +95,23 @@ object ShellPolicy {
         }
         val program = argv[0].substringAfterLast('/')
         if (program != argv[0]) return ShellVerdict(false, "program_path")
+        // UI-dump exact shapes first: `rm` is otherwise banned, and only
+        // the one fixed tmp-file argv below may ever run it.
+        if (program == "uiautomator" || program == "cat" || program == "rm") {
+            // Exact shapes only, one fixed tmp file: Shizuku has no tty
+            // for `dump /dev/tty`, and a free path argument would let the
+            // privileged process write/read/delete anywhere shell can.
+            // rm of the fixed file runs BEFORE each dump so a failed
+            // dump can never leave a stale tree that looks valid.
+            val ok = argv == DevPower.uiDumpArgv() ||
+                argv == DevPower.uiDumpCatArgv() ||
+                argv == DevPower.uiDumpRmArgv()
+            return if (ok) ShellVerdict(true, "ui_dump:$program")
+            else ShellVerdict(false, "ui_dump_shape:$program")
+        }
         if (program in bannedPrograms) return ShellVerdict(false, "banned:$program")
-
         if (program == "input") return validateInput(argv)
+        if (program == "settings") return validateSettings(argv)
 
         val allowedSubs = readOnlyPrograms[program]
             ?: return ShellVerdict(false, "not_allowlisted:$program")
@@ -100,13 +120,6 @@ object ShellPolicy {
         // Extra argument shapes per read-only tool.
         val rest = argv.drop(2)
         val ok = when (program) {
-            // settings get: identifier/privacy keys are never readable
-            // through the privileged path (android_id is a stable device
-            // identifier; bluetooth/wifi names identify the owner).
-            "settings" -> rest.size == 2 &&
-                rest[0] in setOf("system", "secure", "global") &&
-                rest[1].matches(Regex("[a-z0-9_]+")) &&
-                rest[1] !in sensitiveSettingsKeys
             "pm" -> rest.isEmpty() || rest == listOf("packages") ||
                 (rest.size == 2 && rest[0] == "packages" &&
                     rest[1].matches(Regex("[a-zA-Z][a-zA-Z0-9_.]*")))
@@ -158,6 +171,37 @@ object ShellPolicy {
         }
         return if (ok) ShellVerdict(true, "input:$sub")
         else ShellVerdict(false, "input_shape:$sub")
+    }
+
+    /**
+     * settings: read is broad-but-privacy-filtered; write is exactly the
+     * three global animation scales with a bounded numeric value, and
+     * delete is exactly those keys (restoring an originally-unset key).
+     * Every other namespace/key/value shape is refused — a model can
+     * never reach android_id, screen_off_timeout, adb_enabled, etc.
+     */
+    private fun validateSettings(argv: List<String>): ShellVerdict {
+        val sub = argv.getOrNull(1) ?: return ShellVerdict(false, "settings_subcommand")
+        val rest = argv.drop(2)
+        val ok = when (sub) {
+            // Identifier/privacy keys are never readable through the
+            // privileged path (android_id is a stable device identifier;
+            // bluetooth/wifi names identify the owner).
+            "get" -> rest.size == 2 &&
+                rest[0] in setOf("system", "secure", "global") &&
+                rest[1].matches(Regex("[a-z0-9_]+")) &&
+                rest[1] !in sensitiveSettingsKeys
+            "put" -> rest.size == 3 &&
+                rest[0] == "global" &&
+                rest[1] in DevPower.ANIMATION_KEYS &&
+                DevPower.isValidAnimationScale(rest[2])
+            "delete" -> rest.size == 2 &&
+                rest[0] == "global" &&
+                rest[1] in DevPower.ANIMATION_KEYS
+            else -> false
+        }
+        return if (ok) ShellVerdict(true, "settings:$sub")
+        else ShellVerdict(false, "settings_shape:$sub")
     }
 
     // --- Structured builders (the only way the engine builds argv) ---

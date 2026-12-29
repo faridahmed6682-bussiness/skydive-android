@@ -58,6 +58,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         settings = Settings(this)
+        // Undo a crashed task's animation-off (persisted originals),
+        // off the main thread: Shizuku exec blocks.
+        Thread { DevPowerGuard.recoverOnLaunch(applicationContext) }
+            .apply { isDaemon = true; name = "divepilot-devpower-recover"; start() }
         // Wake the Website Builder server immediately on open so server
         // free lanes are ready by the time a task starts.
         ServerFreeClient.wake(settings.serverBaseUrl)

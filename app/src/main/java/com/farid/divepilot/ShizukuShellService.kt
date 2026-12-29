@@ -48,11 +48,22 @@ class ShizukuShellService : IShizukuShellService.Stub() {
         val list = argv?.toList().orEmpty()
         val verdict = ShellPolicy.validate(list)
         if (!verdict.allowed) return "-1\nblocked:${verdict.reason}"
-        val (code, output) = runArgv(list, timeoutMs.coerceIn(500L, 15000L))
+        // Only the fixed UI-dump file may return a large payload (the
+        // hierarchy XML); every other command stays tightly capped.
+        val cap = if (list == DevPower.uiDumpCatArgv()) {
+            MAX_DUMP_CHARS
+        } else {
+            MAX_OUTPUT_CHARS
+        }
+        val (code, output) = runArgv(list, timeoutMs.coerceIn(500L, 15000L), cap)
         return "$code\n$output"
     }
 
-    private fun runArgv(argv: List<String>, timeoutMs: Long): Pair<Int, String> {
+    private fun runArgv(
+        argv: List<String>,
+        timeoutMs: Long,
+        maxOutputChars: Int = MAX_OUTPUT_CHARS
+    ): Pair<Int, String> {
         if (!ShellPolicy.validate(argv).allowed) return -1 to "blocked"
         return try {
             val process = ProcessBuilder(argv)
@@ -65,7 +76,7 @@ class ShizukuShellService : IShizukuShellService.Stub() {
                     process.inputStream.bufferedReader().useLines { lines ->
                         for (line in lines) {
                             synchronized(output) {
-                                if (output.length < MAX_OUTPUT_CHARS) {
+                                if (output.length < maxOutputChars) {
                                     output.append(line).append('\n')
                                 }
                             }
@@ -97,7 +108,7 @@ class ShizukuShellService : IShizukuShellService.Stub() {
             }
             reader.join(500L)
             val captured = synchronized(output) { output.toString() }
-            exitCode to captured.take(MAX_OUTPUT_CHARS)
+            exitCode to captured.take(maxOutputChars)
         } catch (e: Exception) {
             -3 to (e.message ?: "exec_failed").take(200)
         }
@@ -105,5 +116,9 @@ class ShizukuShellService : IShizukuShellService.Stub() {
 
     private companion object {
         const val MAX_OUTPUT_CHARS = 8000
+
+        // Hierarchy XML for a dense screen; still well under the Binder
+        // transaction limit for the returned String.
+        const val MAX_DUMP_CHARS = 262_144
     }
 }

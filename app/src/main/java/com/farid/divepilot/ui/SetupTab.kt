@@ -340,6 +340,12 @@ fun SetupTab(
                     style = MaterialTheme.typography.bodySmall,
                     color = PilotMuted
                 )
+                Text(
+                    "কাজ চলাকালে: animation বন্ধ (শেষে আগের মানে ফিরবে), পর্দা জেগে থাকবে, " +
+                        "আর Accessibility tree ফাঁকা হলে UI tree dump দিয়ে element খুঁজবে।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = actions.onRequestShizukuPermission,

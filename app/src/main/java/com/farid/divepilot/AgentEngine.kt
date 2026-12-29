@@ -150,6 +150,13 @@ class AgentEngine(
                 log("🎯 কাজ: $goal")
             }
             saveCheckpoint(goal, resumeStep, history, "running")
+            // Stay-awake from task start (cheap wake lock, no shell);
+            // animation-off is applied later at main-loop start so
+            // zero-LLM fast paths pay no Shizuku latency.
+            DevPowerGuard.acquire(
+                context, settings.shizukuControlEnabled, { log(it) },
+                animation = false
+            )
             // Zero-LLM local personal memory ("মনে রাখো আম্মু মানে নাজমা বেগম" / "remember ..."):
             if (resumeHistory.isEmpty()) {
                 val remembered = PersonalMemoryParser.tryParseRememberCommand(goal)
@@ -497,9 +504,20 @@ class AgentEngine(
             var lastZeroLlmAutoTier0Key: Pair<String, String>? = null
             var emptySweepScrolls = 0
             var step = resumeStep
+            // Developer-Options power for the main loop only (fast paths
+            // above stay untouched): stay-awake wake lock always,
+            // animation-off via Shizuku when ready. Restored in finally
+            // on every exit path; originals are persisted crash-safe.
+            DevPowerGuard.acquire(
+                context, settings.shizukuControlEnabled, log = { log(it) }
+            )
+            var devPowerDumps = 0
+            var devPowerLastDumpMs = 0L
+            var devPowerLastDumpPkg = ""
             while (!stopRequested) {
                 currentStep = step
                 if (stopRequested) return
+                DevPowerGuard.renewStayAwake(context)
                 val a11y = PilotAccessibilityService.instance
                 if (a11y == null) {
                     fail("Accessibility চালু নেই — Settings থেকে DivePilot চালু করুন"); return
@@ -560,9 +578,50 @@ class AgentEngine(
                 } else {
                     a11y.keyboardBoundsNorm()
                 }
-                val screenElems = reusedFrame?.elements ?: a11y.screenElements()
+                var screenElems = reusedFrame?.elements ?: a11y.screenElements()
+                var screenElemsFromDump = false
+                var a11yElemsBeforeDump: List<ScreenElement>? = null
+                // UI tree-first fallback: a sparse accessibility tree
+                // earns ONE rate-capped uiautomator dump via Shizuku
+                // before falling back to screenshot/vision. Only a
+                // strictly richer dump replaces the elements; password
+                // text is stripped in the parser.
+                if (settings.shizukuControlEnabled &&
+                    DevPower.shouldDumpTree(
+                        elementCount = screenElems.size,
+                        nowMs = System.currentTimeMillis(),
+                        lastDumpMs = devPowerLastDumpMs,
+                        dumpsThisTask = devPowerDumps,
+                        pkg = beforePkg,
+                        lastDumpPkg = devPowerLastDumpPkg
+                    ) && ShizukuController.isReady(context)
+                ) {
+                    // Cooldown starts now; budget/package lockout only
+                    // burn on a dump that actually returned elements,
+                    // so a failed dump can retry after the cooldown.
+                    devPowerLastDumpMs = System.currentTimeMillis()
+                    val (dumpW, dumpH) = a11y.realScreenSize()
+                    val dumped = DevPowerGuard.dumpTree(context, dumpW, dumpH)
+                    if (dumped.isNotEmpty()) {
+                        devPowerDumps++
+                        devPowerLastDumpPkg = beforePkg
+                    }
+                    if (dumped.size > screenElems.size) {
+                        log(
+                            "🌳 UI tree dump (Shizuku): ${screenElems.size} → " +
+                                "${dumped.size} element"
+                        )
+                        a11yElemsBeforeDump = screenElems
+                        screenElems = dumped
+                        screenElemsFromDump = true
+                    }
+                }
                 val richTree = TreePolicy.isRichTree(screenElems)
-                val screenSig = reusedFrame?.screenSig ?: TrainingContext.signature(screenElems)
+                val screenSig = if (screenElemsFromDump) {
+                    TrainingContext.signature(screenElems)
+                } else {
+                    reusedFrame?.screenSig ?: TrainingContext.signature(screenElems)
+                }
                 // AutoGLM handoff BEFORE fast-path/cache/model: a focused
                 // password/OTP field, CAPTCHA, split OTP boxes or a human-only
                 // subgoal goes to the user deterministically, even if a weak
@@ -2019,7 +2078,14 @@ class AgentEngine(
                 }
                 if (stopRequested) return
                 // Reuse already-collected elements for the pre-click snapshot (eliminates a redundant 420-node tree scan).
-                val beforeSnap = PilotAccessibilityService.buildSnapshot(beforePkg, combinedElems)
+                // Settle compares against accessibility frames, so its
+                // before-snapshot must be accessibility-sourced even
+                // when this step's elements came from a UI dump.
+                val beforeSnap = if (screenElemsFromDump) {
+                    PilotAccessibilityService.buildSnapshot(beforePkg, a11y.screenElements())
+                } else {
+                    PilotAccessibilityService.buildSnapshot(beforePkg, combinedElems)
+                }
                 if (isPointerTarget && !needsGate) {
                     val waitLeft = PointerMotion.remainingWaitMs(
                         glideMs = glideMs,
@@ -2240,8 +2306,62 @@ class AgentEngine(
                 } else {
                     null
                 }
-                val reflection = ActionReflector.reflect(execAction, beforePkg, afterPkg, screenElems, afterElems, ok)
-                lastNoChange = reflection.verdict == ReflectionVerdict.NO_CHANGE
+                // Reflection must compare like with like: on dump steps
+                // the before-tree for reflection is the accessibility
+                // list captured before the dump replaced screenElems,
+                // never the rich dump vs sparse accessibility (that
+                // asymmetry manufactured PROGRESSED/subgoal-complete
+                // for no-op taps).
+                val reflection = ActionReflector.reflect(
+                    execAction, beforePkg, afterPkg,
+                    if (screenElemsFromDump) {
+                        a11yElemsBeforeDump ?: emptyList()
+                    } else {
+                        screenElems
+                    },
+                    afterElems, ok
+                )
+                lastNoChange = if (screenElemsFromDump) {
+                    !settleOutcome.changed &&
+                        execAction.action in setOf(
+                            "tap", "long_press", "back", "home", "recents"
+                        )
+                } else {
+                    reflection.verdict == ReflectionVerdict.NO_CHANGE
+                }
+                // Deterministic expected-state verification (stricter
+                // than churn detection): concrete proof, or an honest
+                // "changed but unproven" note the model sees next step.
+                if (ok) {
+                    val verify = DevPower.verifyExpected(
+                        action = execAction.action,
+                        targetLabel = expectedClickLabel,
+                        beforePkg = beforePkg,
+                        afterPkg = afterPkg,
+                        beforeElems = screenElems,
+                        afterElems = afterElems,
+                        comparable = !screenElemsFromDump
+                    )
+                    when (verify) {
+                        DevPower.VerifyVerdict.CONFIRMED ->
+                            log("✅ যাচাই: কাজের প্রমাণ মিলেছে (${execAction.action})")
+                        DevPower.VerifyVerdict.NO_CHANGE -> {
+                            // Only discrete actions reach NO_CHANGE
+                            // (scroll/type/wait are unverifiable by
+                            // signature inside verifyExpected).
+                            lastNoChange = true
+                            history.add(
+                                "VERIFICATION: no UI change after ${execAction.action}; " +
+                                    "do not assume it worked — re-observe or try another control."
+                            )
+                        }
+                        // CHANGED is the common case; log-only so history
+                        // (model context) is not bloated every step.
+                        DevPower.VerifyVerdict.CHANGED ->
+                            log("ℹ️ যাচাই: screen বদলেছে, প্রত্যাশিত অবস্থা অপ্রমাণিত")
+                        DevPower.VerifyVerdict.UNVERIFIABLE -> Unit
+                    }
+                }
                 val stepLlmMs = if (isFastTier) 0L else usedMs
                 val totalStepMs = (System.currentTimeMillis() - tStepStart).coerceAtLeast(1L)
                 val stepMetric = StepTiming(
@@ -3175,6 +3295,10 @@ class AgentEngine(
                 step++
             }
         } finally {
+            // Always undo task power (wake lock + animation originals),
+            // even on stop/error/fast-path exits. No-op when never
+            // acquired and nothing is pending.
+            try { DevPowerGuard.restore(context) { log(it) } } catch (_: Exception) {}
             prefetcher.cancel()
             emitTelemetrySummaryOnce()
             try { SkydiveActionCache.saveIfDirty(actionCacheFile) } catch (_: Exception) {}
