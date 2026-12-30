@@ -388,10 +388,10 @@ async def screenshot() -> Any:
 
 
 @mcp.tool()
-async def ui_tree(limit: int = 180) -> str:
-    """Read visible UI elements (labels and bounds). Password/OTP actual text is never returned."""
+async def ui_tree(limit: int = 180, compact: bool = True) -> str:
+    """Read visible UI elements with short IDs (e1, e2...), compactText, and delta. Password/OTP values are redacted."""
     clamped = max(10, min(int(limit), 300))
-    res = await hub.call_tool("ui_tree", {"limit": clamped})
+    res = await hub.call_tool("ui_tree", {"limit": clamped, "compact": bool(compact)})
     return _json_text(res)
 
 
@@ -400,16 +400,50 @@ async def tap(
     x: int | None = None,
     y: int | None = None,
     ref: str | None = None,
+    id: str | None = None,
+    observe: bool = True,
 ) -> str:
-    """Tap screen by normalized/pixel coordinates (x, y) or element ref from ui_tree. Verifies whether screen changed."""
-    args: dict[str, Any] = {}
+    """Tap screen by short id (e.g. e3), element ref, or (x, y). Returns auto-observed compact uiSummary when observe=True."""
+    args: dict[str, Any] = {"observe": bool(observe)}
     if x is not None:
         args["x"] = int(x)
     if y is not None:
         args["y"] = int(y)
+    if id is not None and id.strip():
+        args["id"] = id.strip()
     if ref is not None and ref.strip():
         args["ref"] = ref.strip()
     res = await hub.call_tool("tap", args)
+    return _json_text(res)
+
+
+@mcp.tool()
+async def tap_id(element_id: str, observe: bool = True) -> str:
+    """Tap a UI element directly by its short ID from ui_tree/uiSummary (e.g. 'e4'). More accurate than pixel guessing."""
+    res = await hub.call_tool(
+        "tap_id",
+        {"id": element_id.strip(), "observe": bool(observe)},
+    )
+    return _json_text(res)
+
+
+@mcp.tool()
+async def tap_by_text(
+    text: str,
+    exact: bool = False,
+    index: int = 0,
+    observe: bool = True,
+) -> str:
+    """Tap the best matching visible UI element by label/text. Prefers interactive controls."""
+    res = await hub.call_tool(
+        "tap_by_text",
+        {
+            "text": text.strip(),
+            "exact": bool(exact),
+            "index": max(0, int(index)),
+            "observe": bool(observe),
+        },
+    )
     return _json_text(res)
 
 
@@ -419,14 +453,22 @@ async def type_text(
     x: int | None = None,
     y: int | None = None,
     ref: str | None = None,
+    id: str | None = None,
     clear_first: bool = True,
+    observe: bool = True,
 ) -> str:
     """Type text into the focused or specified input field. Banking/payment apps require user approval on phone."""
-    args: dict[str, Any] = {"text": text, "clear_first": bool(clear_first)}
+    args: dict[str, Any] = {
+        "text": text,
+        "clear_first": bool(clear_first),
+        "observe": bool(observe),
+    }
     if x is not None:
         args["x"] = int(x)
     if y is not None:
         args["y"] = int(y)
+    if id is not None and id.strip():
+        args["id"] = id.strip()
     if ref is not None and ref.strip():
         args["ref"] = ref.strip()
     res = await hub.call_tool("type_text", args)
@@ -440,9 +482,10 @@ async def swipe(
     y1: int | None = None,
     x2: int | None = None,
     y2: int | None = None,
+    observe: bool = True,
 ) -> str:
-    """Swipe by direction (up/down/left/right) or explicit coordinates (x1, y1, x2, y2). Verifies screen change."""
-    args: dict[str, Any] = {}
+    """Swipe by direction (up/down/left/right) or explicit coordinates (x1, y1, x2, y2). Returns compact uiSummary."""
+    args: dict[str, Any] = {"observe": bool(observe)}
     if direction is not None and direction.strip():
         args["direction"] = direction.strip().lower()
     for key, val in (("x1", x1), ("y1", y1), ("x2", x2), ("y2", y2)):
@@ -453,23 +496,45 @@ async def swipe(
 
 
 @mcp.tool()
-async def open_app(package_name: str) -> str:
+async def open_app(package_name: str, observe: bool = True) -> str:
     """Launch an installed Android app by package name and verify foreground app changed."""
-    res = await hub.call_tool("open_app", {"package_name": package_name.strip()})
+    res = await hub.call_tool(
+        "open_app",
+        {"package_name": package_name.strip(), "observe": bool(observe)},
+    )
     return _json_text(res)
 
 
 @mcp.tool()
-async def press_back() -> str:
+async def press_back(observe: bool = True) -> str:
     """Press Android Back button and verify whether the screen changed."""
-    res = await hub.call_tool("press_back", {})
+    res = await hub.call_tool("press_back", {"observe": bool(observe)})
     return _json_text(res)
 
 
 @mcp.tool()
-async def press_home() -> str:
+async def press_home(observe: bool = True) -> str:
     """Press Android Home button and verify whether the foreground app changed."""
-    res = await hub.call_tool("press_home", {})
+    res = await hub.call_tool("press_home", {"observe": bool(observe)})
+    return _json_text(res)
+
+
+@mcp.tool()
+async def batch_actions(
+    steps: list[dict[str, Any]],
+    stop_on_error: bool = True,
+    observe_after: bool = True,
+) -> str:
+    """Execute up to 8 action steps in ONE round-trip (tap, tap_id, tap_by_text, type_text, swipe, open_app, press_back, press_home, wait). Stops on privacy block/denial/error and returns one compact uiSummary."""
+    trimmed = steps[:8] if isinstance(steps, list) else []
+    res = await hub.call_tool(
+        "batch_actions",
+        {
+            "steps": trimmed,
+            "stop_on_error": bool(stop_on_error),
+            "observe_after": bool(observe_after),
+        },
+    )
     return _json_text(res)
 
 

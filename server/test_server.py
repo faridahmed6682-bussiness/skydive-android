@@ -102,6 +102,37 @@ class BridgeServerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(ws_old.closed_code, 1000)
 
+    async def test_batch_and_tap_tools_forward_arguments(self) -> None:
+        hub = server.BridgeHub()
+        ws = FakeWebSocket()
+        await hub.register(ws)
+
+        task = asyncio.create_task(
+            hub.call_tool(
+                "batch_actions",
+                {
+                    "steps": [
+                        {"tool": "tap_by_text", "args": {"text": "Search"}},
+                        {"tool": "tap_id", "args": {"id": "e2"}},
+                    ],
+                    "stop_on_error": True,
+                    "observe_after": True,
+                },
+                timeout_s=2.0,
+            )
+        )
+        await asyncio.sleep(0.05)
+        sent = json.loads(ws.sent[0])
+        self.assertEqual(sent["params"]["name"], "batch_actions")
+        self.assertEqual(len(sent["params"]["arguments"]["steps"]), 2)
+        await hub.handle_inbound_text(
+            ws,
+            json.dumps({"jsonrpc": "2.0", "id": sent["id"], "result": {"status": "success", "executedSteps": 2}}),
+        )
+        res = await task
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["executedSteps"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

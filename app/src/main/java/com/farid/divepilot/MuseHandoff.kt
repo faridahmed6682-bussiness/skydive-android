@@ -66,6 +66,7 @@ object MuseHandoff {
     fun sendPromptToMuse(
         context: Context,
         rawPrompt: String,
+        useCache: Boolean = true,
         onComplete: (HandoffResult) -> Unit = {}
     ) {
         val appCtx = context.applicationContext
@@ -75,6 +76,35 @@ object MuseHandoff {
             return
         }
         val prompt = validation.prompt
+        val startPkg = PilotAccessibilityService.currentPackage
+
+        // 0. Fast local Action Cache replay for repeated non-sensitive tasks.
+        if (useCache) {
+            val cached = McpActionCache.lookup(appCtx, prompt, startPkg)
+            if (cached != null) {
+                Thread {
+                    val res = McpActionCache.replayCached(appCtx, cached)
+                    val ok = res.optString("status") == "success"
+                    Handler(Looper.getMainLooper()).post {
+                        onComplete(
+                            HandoffResult(
+                                launched = ok,
+                                autoTyped = false,
+                                message = if (ok) {
+                                    "Replayed from Action Cache (${cached.steps.size} steps, 0 Muse calls)."
+                                } else {
+                                    "Cached plan did not complete — retry without cache to ask Muse."
+                                }
+                            )
+                        )
+                    }
+                }.apply { isDaemon = true; name = "divepilot-cache-replay"; start() }
+                return
+            }
+        }
+
+        // Start recording safe successful MCP actions for future cache replay.
+        McpActionCache.beginSession(prompt, startPkg)
 
         // 1. Always wake/connect MCP Bridge so Muse can immediately call DivePilot tools.
         val bridgeStore = McpBridgeSettingsStore(appCtx)
@@ -114,6 +144,7 @@ object MuseHandoff {
 
         Thread {
             var typed = false
+            var permissionNote = ""
             try {
                 // Wait briefly for target window to settle and avoid typing into DivePilot itself.
                 val deadline = System.currentTimeMillis() + 3_500L
@@ -135,13 +166,31 @@ object MuseHandoff {
                         svc.clickSendOrEnter {
                             DivePilotImeService.instance?.performEnterOrSearch() == true
                         }
+                        // Brief check for an immediate Muse MCP permission prompt (alert only; never auto-grant risky prompts).
+                        Thread.sleep(900L)
+                        val curPkg = PilotAccessibilityService.currentPackage
+                        val labels = svc.screenElements(40).map { it.label }
+                        val perm = MusePermissionPolicy.inspectScreen(curPkg, configuredPkg, labels)
+                        if (perm.detected) {
+                            permissionNote = when (perm.risk) {
+                                MusePermissionPolicy.PermissionRisk.SENSITIVE_NEEDS_USER ->
+                                    " Muse permission prompt detected (sensitive — please review & confirm)."
+                                MusePermissionPolicy.PermissionRisk.SAFE_TOOL_PROMPT ->
+                                    " Muse is asking to allow a DivePilot tool call ('${perm.buttonLabel}')."
+                                MusePermissionPolicy.PermissionRisk.NONE -> ""
+                            }
+                        }
                     }
                 }
             } catch (_: Exception) {}
             Handler(Looper.getMainLooper()).post {
                 onComplete(
                     if (typed) {
-                        HandoffResult(true, true, "Prompt sent to Muse. MCP Bridge is ready for Muse tool calls.")
+                        HandoffResult(
+                            true,
+                            true,
+                            "Prompt sent to Muse. MCP Bridge is ready for Muse tool calls.$permissionNote"
+                        )
                     } else {
                         HandoffResult(true, false, "Muse opened and prompt copied. Tap Paste & Send.")
                     }
