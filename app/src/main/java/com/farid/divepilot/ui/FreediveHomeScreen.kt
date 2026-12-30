@@ -594,7 +594,7 @@ fun FreediveHomeScreen(
             }
 
             // Minimal caption
-            val museFirst = remember(context) { com.farid.divepilot.MuseHandoff.isAlwaysRouteThroughMuse(context) }
+            val museFirst by com.farid.divepilot.MuseHandoff.alwaysRouteFlow(context).collectAsState()
             Text(
                 text = if (museFirst) {
                     "Mode: ${displaySnap.effectiveMode.label} • All tasks run via Muse MCP"

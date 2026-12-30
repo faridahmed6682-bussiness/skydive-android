@@ -55,6 +55,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.farid.divepilot.McpActionCache
 import com.farid.divepilot.MuseHandoff
 import com.farid.divepilot.WebRtcPhase
 import com.farid.divepilot.WebRtcSessionController
@@ -272,6 +273,7 @@ fun MuseHandoffScreen(
     var prompt by remember { mutableStateOf(initialPrompt) }
     var statusMsg by remember { mutableStateOf("") }
     var alwaysRouteMuse by remember { mutableStateOf(MuseHandoff.isAlwaysRouteThroughMuse(context)) }
+    var cacheCount by remember { mutableStateOf(McpActionCache.count(context)) }
 
     Column(
         modifier = modifier
@@ -393,6 +395,32 @@ fun MuseHandoffScreen(
 
                 if (statusMsg.isNotBlank()) {
                     Text(statusMsg, style = MaterialTheme.typography.bodySmall, color = PilotEmerald)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Action Cache: $cacheCount plan(s)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PilotMuted
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            McpActionCache.clear(context)
+                            cacheCount = 0
+                            Toast.makeText(context, "Action Cache cleared", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, CockpitBorder),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("muse_clear_cache_btn")
+                    ) {
+                        Text("Clear cache", color = PilotInk)
+                    }
                 }
             }
         }

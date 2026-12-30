@@ -7,6 +7,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Pure JVM-testable helper for handing a prompt from DivePilot directly to Muse
@@ -43,11 +46,24 @@ object MuseHandoff {
     private const val KEY_URL = "muse_url"
     private const val KEY_ROUTE_MUSE = "always_route_through_muse"
 
+    private val _alwaysRouteFlow = MutableStateFlow(true)
+    @Volatile private var alwaysRouteLoaded = false
+
+    fun alwaysRouteFlow(context: Context): StateFlow<Boolean> {
+        if (!alwaysRouteLoaded) {
+            _alwaysRouteFlow.value = isAlwaysRouteThroughMuse(context)
+            alwaysRouteLoaded = true
+        }
+        return _alwaysRouteFlow.asStateFlow()
+    }
+
     fun isAlwaysRouteThroughMuse(context: Context): Boolean =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_ROUTE_MUSE, true)
 
     fun setAlwaysRouteThroughMuse(context: Context, enabled: Boolean) {
+        alwaysRouteLoaded = true
+        _alwaysRouteFlow.value = enabled
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ROUTE_MUSE, enabled)
@@ -90,25 +106,33 @@ object MuseHandoff {
         val prompt = validation.prompt
         val startPkg = PilotAccessibilityService.currentPackage
 
-        // 0. Fast local Action Cache replay for repeated non-sensitive tasks.
+        // 0. Fast local Action Cache v2 replay (supports exact + `{query}` template matches).
         if (useCache) {
-            val cached = McpActionCache.lookup(appCtx, prompt, startPkg)
-            if (cached != null) {
+            val match = McpActionCache.lookupMatch(appCtx, prompt, startPkg)
+            if (match != null) {
                 Thread {
-                    val res = McpActionCache.replayCached(appCtx, cached)
+                    val res = McpActionCache.replayCached(appCtx, match.plan, match.slotValue)
                     val ok = res.optString("status") == "success"
                     Handler(Looper.getMainLooper()).post {
-                        onComplete(
-                            HandoffResult(
-                                launched = ok,
-                                autoTyped = false,
-                                message = if (ok) {
-                                    "Replayed from Action Cache (${cached.steps.size} steps, 0 Muse calls)."
-                                } else {
-                                    "Cached plan did not complete — retry without cache to ask Muse."
-                                }
+                        if (ok) {
+                            val modeNote = if (match.matchedViaTemplate) " (template match)" else ""
+                            onComplete(
+                                HandoffResult(
+                                    launched = true,
+                                    autoTyped = false,
+                                    message = "Replayed from Action Cache v2$modeNote (${match.plan.steps.size} steps, 0 Muse calls)."
+                                )
                             )
-                        )
+                        } else {
+                            // Self-healing fallback: replayCached already recorded failure & auto-expired at 2 failures.
+                            sendPromptToMuse(appCtx, prompt, useCache = false) { healRes ->
+                                onComplete(
+                                    healRes.copy(
+                                        message = "Cached plan failed — auto-switched to Muse. ${healRes.message}"
+                                    )
+                                )
+                            }
+                        }
                     }
                 }.apply { isDaemon = true; name = "divepilot-cache-replay"; start() }
                 return

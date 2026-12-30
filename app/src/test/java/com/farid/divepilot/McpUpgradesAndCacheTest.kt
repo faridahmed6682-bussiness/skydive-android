@@ -139,4 +139,89 @@ class McpUpgradesAndCacheTest {
         )
         assertFalse(wrongApp.detected)
     }
+
+    // ---- Action Cache v2 tests ----
+
+    @Test
+    fun templateMatcher_extractsEnglishBengaliAndQuotedSlots() {
+        val en = McpTemplateMatcher.extract("Open YouTube and search highlights")
+        assertNotNull(en)
+        assertEquals("highlights", en!!.slotValue)
+        assertEquals("open youtube and search {query}", en.pattern)
+
+        val en2 = McpTemplateMatcher.extract("Open YouTube and search cricket")
+        assertNotNull(en2)
+        assertEquals(en.pattern, en2!!.pattern)
+        assertEquals("cricket", en2.slotValue)
+
+        val bn = McpTemplateMatcher.extract("YouTube-এ cats খোঁজো")
+        assertNotNull(bn)
+        assertEquals("cats", bn!!.slotValue)
+        assertTrue(bn.pattern.contains("{query}"))
+
+        val quoted = McpTemplateMatcher.extract("Search \"flutter tutorial\" now")
+        assertNotNull(quoted)
+        assertEquals("flutter tutorial", quoted!!.slotValue)
+        assertEquals("search {query} now", quoted.pattern)
+
+        val param = McpTemplateMatcher.parameterizeText("highlights", "highlights")
+        assertEquals("{query}", param)
+        assertEquals("cricket", McpTemplateMatcher.hydrateText(param, "cricket"))
+
+        val wrappedParam = McpTemplateMatcher.parameterizeText("watch Highlights live", "highlights")
+        assertEquals("watch {query} live", wrappedParam)
+        assertEquals("watch cricket live", McpTemplateMatcher.hydrateText(wrappedParam, "cricket"))
+    }
+
+    @Test
+    fun semanticLocator_prefersResIdThenExactLabelThenZoneAndSkipsRedacted() {
+        val nodes = listOf(
+            IndexedUiNode("e1", "r1", "text", "Search history", 500, 500, resId = "com.app:id/history"),
+            IndexedUiNode("e2", "r2", "btn", "Search", 850, 120, resId = "com.app:id/btn_search"),
+            IndexedUiNode("e3", "r3", "btn", "[REDACTED] Search password", 850, 120, resId = "com.app:id/btn_pass")
+        )
+        val byResId = McpActionCachePolicy.matchSemanticNode(
+            nodes,
+            SemanticLocator(label = "Find", resId = "com.app:id/btn_search", kind = "btn", zone = "TR")
+        )
+        assertNotNull(byResId)
+        assertEquals("e2", byResId!!.shortId)
+
+        val byLabelAndZone = McpActionCachePolicy.matchSemanticNode(
+            nodes,
+            SemanticLocator(label = "Search", resId = "", kind = "btn", zone = "TR")
+        )
+        assertNotNull(byLabelAndZone)
+        assertEquals("e2", byLabelAndZone!!.shortId)
+
+        val redactedSkipped = McpActionCachePolicy.matchSemanticNode(
+            nodes,
+            SemanticLocator(label = "password", resId = "", kind = "btn", zone = "TR")
+        )
+        assertNull(redactedSkipped)
+    }
+
+    @Test
+    fun actionCacheV2_expiresOnTwoFailuresOrAppVersionDriftAndChecksSlotSafety() {
+        val basePlan = CachedActionPlan(
+            key = "k1",
+            prompt = "Open YouTube and search cats",
+            startPkg = "com.google.android.youtube",
+            steps = listOf(CachedToolStep("tap_by_text", """{"text":"Search"}""")),
+            appVersionCode = 100L,
+            hitCount = 4,
+            successCount = 3,
+            failCount = 1,
+            consecutiveFailures = 1
+        )
+        assertEquals(0.75, basePlan.confidenceScore(), 0.001)
+        assertFalse(McpActionCachePolicy.shouldExpire(basePlan, currentAppVersionCode = 100L))
+        assertTrue(McpActionCachePolicy.shouldExpire(basePlan, currentAppVersionCode = 101L))
+        assertTrue(McpActionCachePolicy.shouldExpire(basePlan.copy(consecutiveFailures = 2), 100L))
+
+        assertTrue(McpActionCachePolicy.isSafeSlotValue("cricket highlights"))
+        assertFalse(McpActionCachePolicy.isSafeSlotValue("482913"))
+        assertFalse(McpActionCachePolicy.isSafeSlotValue("my bkash pin"))
+        assertFalse(McpActionCachePolicy.isSafeSlotValue("password123"))
+    }
 }

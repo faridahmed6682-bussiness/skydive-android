@@ -145,8 +145,22 @@ class McpBridgeToolExecutor(private val context: Context) {
 
     private val stuckBrake = StuckLoopBrake(StuckLoopBrake.DEFAULT_THRESHOLD)
 
-    private fun currentScreenVersion(pkg: String, labels: List<String>): Long {
-        val sig = "${pkg.trim().lowercase()}::${labels.joinToString("|").hashCode()}"
+    @Volatile private var lastStepSemantic: SemanticLocator? = null
+    @Volatile private var lastBeforeFp: String = ""
+    @Volatile private var lastAfterFp: String = ""
+
+    private fun stableScreenSig(pkg: String, elements: List<ScreenElement>): String {
+        val act = PilotAccessibilityService.currentActivity
+        val stable = ActionCacheScreenFingerprint.buildStable(pkg, act, elements)
+        return if (stable.contains(':')) {
+            "${pkg.trim().lowercase()}::$stable"
+        } else {
+            "${pkg.trim().lowercase()}::${ActionCacheScreenFingerprint.build(pkg, act, elements)}"
+        }
+    }
+
+    private fun currentScreenVersion(pkg: String, elements: List<ScreenElement>): Long {
+        val sig = stableScreenSig(pkg, elements)
         if (lastVersionSig.isEmpty()) {
             lastVersionSig = sig
         } else if (lastVersionSig != sig) {
@@ -165,8 +179,8 @@ class McpBridgeToolExecutor(private val context: Context) {
         val expected = args.optLong("screen_version", -1L)
         if (expected <= 0L) return null
         val curPkg = PilotAccessibilityService.currentPackage
-        val curLabels = a11y.screenElements(40).map { it.label }.filter { it.isNotBlank() }
-        val curVersion = currentScreenVersion(curPkg, curLabels)
+        val curElements = a11y.screenElements(FRESHNESS_ELEMENT_LIMIT)
+        val curVersion = currentScreenVersion(curPkg, curElements)
         val check = ScreenVersionGuard.checkFreshness(expected, curVersion, toolName)
         if (check.ok) return null
         return attachAutoObserve(
@@ -184,7 +198,14 @@ class McpBridgeToolExecutor(private val context: Context) {
         )
     }
 
+    companion object {
+        private const val FRESHNESS_ELEMENT_LIMIT = 100
+    }
+
     fun execute(toolName: String, args: JSONObject): JSONObject {
+        lastStepSemantic = null
+        lastBeforeFp = ""
+        lastAfterFp = ""
         val result = try {
             when (toolName) {
                 "ping" -> execPing()
@@ -215,17 +236,22 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("error", e.message ?: e.javaClass.simpleName)
         }
 
-        // Record safe successful actions into local cache when a Muse prompt session is active.
+        // Record safe successful actions + semantic locator into Action Cache v2 when a Muse session is active.
         val succeeded = result.optString("status") == "success" &&
             !result.optBoolean("blocked", false) &&
             !result.optBoolean("denied", false)
-        McpActionCache.recordStep(
-            context = appCtx,
-            toolName = toolName,
-            args = args,
-            currentPkg = PilotAccessibilityService.currentPackage,
-            succeeded = succeeded
-        )
+        if (toolName != "batch_actions") {
+            McpActionCache.recordSemanticStep(
+                context = appCtx,
+                toolName = toolName,
+                args = args,
+                currentPkg = PilotAccessibilityService.currentPackage,
+                succeeded = succeeded,
+                semantic = lastStepSemantic,
+                screenFingerprint = lastBeforeFp,
+                afterFingerprint = lastAfterFp
+            )
+        }
         return result
     }
 
@@ -334,7 +360,7 @@ class McpBridgeToolExecutor(private val context: Context) {
         a11y: PilotAccessibilityService,
         beforePkg: String,
         beforeLabels: List<String>,
-        limit: Int = 80
+        limit: Int = FRESHNESS_ELEMENT_LIMIT
     ): JSONObject {
         val (indexed, _) = indexScreenElements(a11y, limit)
         val afterPkg = PilotAccessibilityService.currentPackage
@@ -345,7 +371,7 @@ class McpBridgeToolExecutor(private val context: Context) {
         val sensitive = McpBridgePolicy.isBlockedScreenshotPackage(afterPkg) || hasPassword || hasOtp
         lastObservedPkg = afterPkg
         lastObservedLabels = afterLabels
-        val ver = currentScreenVersion(afterPkg, afterLabels)
+        val ver = currentScreenVersion(afterPkg, lastElements.take(FRESHNESS_ELEMENT_LIMIT))
 
         return JSONObject()
             .put("status", "success")
@@ -368,7 +394,7 @@ class McpBridgeToolExecutor(private val context: Context) {
     ): JSONObject {
         val shouldObserve = args.optBoolean("observe", defaultObserve)
         if (!shouldObserve || a11y == null) return target
-        val summary = buildUiSummary(a11y, beforePkg, beforeLabels, limit = 80)
+        val summary = buildUiSummary(a11y, beforePkg, beforeLabels, limit = FRESHNESS_ELEMENT_LIMIT)
         return target.put("uiSummary", summary)
     }
 
@@ -430,7 +456,7 @@ class McpBridgeToolExecutor(private val context: Context) {
             }
         }
 
-        val ver = currentScreenVersion(afterPkg, afterLabels)
+        val ver = currentScreenVersion(afterPkg, lastElements.take(FRESHNESS_ELEMENT_LIMIT))
         return JSONObject()
             .put("status", "success")
             .put("tool", "ui_tree")
@@ -593,8 +619,10 @@ class McpBridgeToolExecutor(private val context: Context) {
         val beforePkg = PilotAccessibilityService.currentPackage
         val beforeSeq = a11y.currentUiSeq()
         val beforeSnap = a11y.screenSnapshot(80)
+        val beforeEls = a11y.screenElements(FRESHNESS_ELEMENT_LIMIT)
+        lastBeforeFp = stableScreenSig(beforePkg, beforeEls)
         val beforeLabels = lastIndexedNodes.map { it.safeLabel }.ifEmpty {
-            a11y.screenElements(30).map { it.label }
+            beforeEls.take(30).map { it.label }
         }
         val labels = listOf(label) + beforeLabels
 
@@ -604,6 +632,20 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("tool", toolName)
                 .put("denied", true)
                 .put("message", "User denied or approval timed out (90s) for banking/payment app")
+        }
+
+        // Capture a safe semantic locator if not already populated by caller.
+        if (lastStepSemantic == null) {
+            val (w, h) = a11y.realScreenSize()
+            val normX = (px * 1000 / w.coerceAtLeast(1)).coerceIn(0, 1000)
+            val normY = (py * 1000 / h.coerceAtLeast(1)).coerceIn(0, 1000)
+            val safeLbl = if (McpBridgePolicy.isSensitiveLabelOrHint(label)) "" else label.take(60)
+            lastStepSemantic = SemanticLocator(
+                label = safeLbl,
+                zone = ActionCacheScreenFingerprint.zoneOf(normX, normY),
+                cx = normX,
+                cy = normY
+            )
         }
 
         // Prefer node click when label is known, then gesture fallback (fast & accurate on Galaxy A07).
@@ -618,6 +660,8 @@ class McpBridgeToolExecutor(private val context: Context) {
         val afterPkg = PilotAccessibilityService.currentPackage
         val afterSeq = a11y.currentUiSeq()
         val afterSnap = a11y.screenSnapshot(80)
+        val afterEls = a11y.screenElements(FRESHNESS_ELEMENT_LIMIT)
+        lastAfterFp = stableScreenSig(afterPkg, afterEls)
         val stuck = stuckBrake.recordAndCheck(afterPkg, afterSnap)
         val verify = McpBridgePolicy.evaluateActionResult(
             dispatched, beforePkg, afterPkg, beforeSnap, afterSnap, beforeSeq, afterSeq, toolName
@@ -678,6 +722,21 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("tool", "tap_id")
                 .put("error", "Element id '$id' not found on current screen. Run ui_tree to refresh.")
         val (px, py, label) = resolved
+        val matchedEl = lastShortIdMap[id.lowercase()]
+            ?: lastElements.firstOrNull { it.id.equals(id, ignoreCase = true) }
+        if (matchedEl != null) {
+            val safeLbl = if (McpBridgePolicy.isSensitiveLabelOrHint(matchedEl.label) ||
+                McpBridgePolicy.isSensitiveLabelOrHint(matchedEl.resId)
+            ) "" else matchedEl.label.take(60)
+            lastStepSemantic = SemanticLocator(
+                label = safeLbl,
+                resId = matchedEl.resId,
+                kind = matchedEl.kind,
+                zone = ActionCacheScreenFingerprint.zoneOf(matchedEl.cx, matchedEl.cy),
+                cx = matchedEl.cx,
+                cy = matchedEl.cy
+            )
+        }
         return performVerifiedTap(a11y, "tap_id", px, py, label, args, mapOf("id" to id))
     }
 
@@ -700,7 +759,27 @@ class McpBridgeToolExecutor(private val context: Context) {
         val exact = args.optBoolean("exact", false)
         val index = args.optInt("index", 0)
         val (indexed, _) = indexScreenElements(a11y, 200)
-        val match = McpUiFormatter.findByText(indexed, query, exact = exact, index = index)
+
+        // When replaying from Action Cache v2, prefer semantic locator ranking (resId/label/zone/kind).
+        val semResId = args.optString("_semanticResId", "")
+        val semKind = args.optString("_semanticKind", "")
+        val semZone = args.optString("_semanticZone", "")
+        val semanticMatch = if (semResId.isNotBlank() || semKind.isNotBlank() || semZone.isNotBlank()) {
+            McpActionCachePolicy.matchSemanticNode(
+                indexed,
+                SemanticLocator(
+                    label = query,
+                    resId = semResId,
+                    kind = semKind,
+                    zone = semZone,
+                    cx = args.optInt("_semanticCx", -1),
+                    cy = args.optInt("_semanticCy", -1)
+                )
+            )
+        } else null
+
+        val match = semanticMatch
+            ?: McpUiFormatter.findByText(indexed, query, exact = exact, index = index)
             ?: return attachAutoObserve(
                 JSONObject()
                     .put("status", "failed")
@@ -712,6 +791,14 @@ class McpBridgeToolExecutor(private val context: Context) {
                 indexed.map { it.safeLabel }
             )
 
+        lastStepSemantic = SemanticLocator(
+            label = if (match.safeLabel.startsWith("[REDACTED]", ignoreCase = true)) "" else match.safeLabel.take(60),
+            resId = match.resId,
+            kind = match.kind,
+            zone = ActionCacheScreenFingerprint.zoneOf(match.cx, match.cy),
+            cx = match.cx,
+            cy = match.cy
+        )
         val (w, h) = a11y.realScreenSize()
         val px = (match.cx * w / 1000).coerceIn(0, w - 1)
         val py = (match.cy * h / 1000).coerceIn(0, h - 1)
@@ -893,6 +980,7 @@ class McpBridgeToolExecutor(private val context: Context) {
             else Thread.sleep(250L)
             current = PilotAccessibilityService.currentPackage
         }
+        stuckBrake.reset()
         val status = when {
             current == pkg -> "success"
             beforePkg != current && current.isNotBlank() -> "unknown"
@@ -927,6 +1015,7 @@ class McpBridgeToolExecutor(private val context: Context) {
         if (ok) a11y.awaitUiEvent(beforeSeq, 750L)
         Thread.sleep(150L)
         val afterPkg = PilotAccessibilityService.currentPackage
+        if (afterPkg != beforePkg) stuckBrake.reset()
         val afterSeq = a11y.currentUiSeq()
         val afterSnap = a11y.screenSnapshot(80)
         val verify = McpBridgePolicy.evaluateActionResult(
@@ -955,6 +1044,7 @@ class McpBridgeToolExecutor(private val context: Context) {
         if (ok) a11y.awaitUiEvent(beforeSeq, 850L)
         Thread.sleep(150L)
         val afterPkg = PilotAccessibilityService.currentPackage
+        stuckBrake.reset()
         val afterSeq = a11y.currentUiSeq()
         val afterSnap = a11y.screenSnapshot(80)
         val verify = McpBridgePolicy.evaluateActionResult(
@@ -1007,6 +1097,8 @@ class McpBridgeToolExecutor(private val context: Context) {
             val stepArgs = JSONObject((stepObj.optJSONObject("args") ?: stepObj.optJSONObject("arguments") ?: JSONObject()).toString())
             // Skip intermediate auto-observe inside a batch; attach once at the end.
             stepArgs.put("observe", false)
+            // Only enforce caller's screen_version on step 0; subsequent steps mutate the screen.
+            if (i > 0) stepArgs.remove("screen_version")
 
             if (tool !in allowedBatchTools) {
                 results.put(
@@ -1063,7 +1155,7 @@ class McpBridgeToolExecutor(private val context: Context) {
                 else "Executed ${results.length()} batch step(s)"
             )
         if (observeAfter && a11y != null) {
-            out.put("uiSummary", buildUiSummary(a11y, beforePkg, beforeLabels, limit = 80))
+            out.put("uiSummary", buildUiSummary(a11y, beforePkg, beforeLabels, limit = FRESHNESS_ELEMENT_LIMIT))
         }
         return out
     }
@@ -1187,6 +1279,7 @@ class McpBridgeToolExecutor(private val context: Context) {
             if (a11y != null) a11y.awaitUiEvent(beforeSeq, 1_800L)
             Thread.sleep(300L)
             val afterPkg = PilotAccessibilityService.currentPackage
+            stuckBrake.reset()
             val out = JSONObject()
                 .put("status", "success")
                 .put("tool", "open_url")

@@ -57,7 +57,10 @@ object WebRtcSessionController {
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
     @Volatile private var streamJob: Job? = null
+    @Volatile private var micJob: Job? = null
     @Volatile private var audioRecord: AudioRecord? = null
+    @Volatile private var activeAppCtx: Context? = null
+    @Volatile private var wantVoice: Boolean = false
 
     fun hasMicPermission(context: Context): Boolean =
         context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -108,6 +111,8 @@ object WebRtcSessionController {
         }
 
         stop()
+        activeAppCtx = appCtx
+        wantVoice = enableVoice
         running.set(true)
         paused.set(false)
 
@@ -142,17 +147,32 @@ object WebRtcSessionController {
         paused.set(pause)
         if (pause) {
             releaseAudioRecord()
+            _state.value = _state.value.copy(
+                phase = WebRtcPhase.PAUSED,
+                micOpen = false,
+                lastStatus = "Paused — mic released"
+            )
+        } else {
+            val ctx = activeAppCtx
+            val reopened = if (wantVoice && ctx != null && hasMicPermission(ctx)) {
+                openAudioRecordSafely(ctx)
+            } else {
+                false
+            }
+            _state.value = _state.value.copy(
+                phase = WebRtcPhase.ACTIVE,
+                voiceActive = wantVoice && reopened,
+                micOpen = reopened,
+                lastStatus = if (wantVoice && !reopened) "Resumed (mic unavailable)" else "Resumed"
+            )
         }
-        _state.value = _state.value.copy(
-            phase = if (pause) WebRtcPhase.PAUSED else WebRtcPhase.ACTIVE,
-            micOpen = if (pause) false else _state.value.micOpen,
-            lastStatus = if (pause) "Paused — mic released" else "Resumed"
-        )
     }
 
     fun stop() {
         running.set(false)
         paused.set(false)
+        wantVoice = false
+        activeAppCtx = null
         streamJob?.cancel()
         streamJob = null
         releaseAudioRecord()
@@ -189,6 +209,15 @@ object WebRtcSessionController {
             }
             record.startRecording()
             audioRecord = record
+            // Drain PCM buffer on IO thread so AudioRecord never overflows on low-RAM devices.
+            val readBuf = ByteArray(minBuf)
+            micJob?.cancel()
+            micJob = scope.launch {
+                while (running.get() && !paused.get() && isActive && audioRecord === record) {
+                    val n = try { record.read(readBuf, 0, readBuf.size) } catch (_: Exception) { -1 }
+                    if (n < 0) break
+                }
+            }
             true
         } catch (_: SecurityException) {
             false
@@ -198,6 +227,8 @@ object WebRtcSessionController {
     }
 
     private fun releaseAudioRecord() {
+        micJob?.cancel()
+        micJob = null
         val rec = audioRecord
         audioRecord = null
         if (rec != null) {
