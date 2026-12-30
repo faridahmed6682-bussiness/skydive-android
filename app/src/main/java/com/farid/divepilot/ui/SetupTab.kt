@@ -55,11 +55,17 @@ import com.farid.divepilot.ui.theme.PilotCyan
 import com.farid.divepilot.ui.theme.PilotEmerald
 import com.farid.divepilot.ui.theme.PilotMuted
 
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.runtime.collectAsState
+import com.farid.divepilot.McpBridgeClient
+import com.farid.divepilot.McpBridgeStatus
+
 @Composable
 fun SetupTab(
     state: DivePilotUiState,
     actions: DivePilotActions,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenMcpBridge: () -> Unit = {}
 ) {
     Column(
         modifier = modifier
@@ -411,6 +417,18 @@ fun SetupTab(
                 }
             }
         }
+
+        // MCP Bridge (Muse) entry card
+        val mcpSnap by McpBridgeClient.state.collectAsState()
+        SetupItemCard(
+            icon = Icons.Rounded.Link,
+            title = "MCP Bridge (Muse)",
+            subtitle = "অবস্থা: ${mcpSnap.status.labelBn} • ${mcpSnap.detail}",
+            ready = mcpSnap.status == McpBridgeStatus.ONLINE,
+            actionLabel = "খুলুন",
+            onAction = onOpenMcpBridge,
+            testTag = "setup_mcp_bridge_btn"
+        )
 
         // Samsung background tip
         Card(

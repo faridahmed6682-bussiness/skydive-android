@@ -1,0 +1,107 @@
+"""Unit tests for DivePilot MCP Bridge server auth, heartbeat, owner checks, and reconnect."""
+
+import asyncio
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import server
+
+
+class FakeWebSocket:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.closed_code: int | None = None
+        self.closed_reason: str | None = None
+
+    async def send_text(self, data: str) -> None:
+        self.sent.append(data)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed_code = code
+        self.closed_reason = reason
+
+
+class BridgeServerTest(unittest.IsolatedAsyncioTestCase):
+    def test_verify_bearer_constant_time(self) -> None:
+        ok, status, err = server.verify_bearer("Bearer secret-123", "secret-123")
+        self.assertTrue(ok)
+        self.assertEqual(status, 200)
+        self.assertEqual(err, "ok")
+
+        ok, status, _ = server.verify_bearer("Bearer wrong", "secret-123")
+        self.assertFalse(ok)
+        self.assertEqual(status, 401)
+
+        ok, status, _ = server.verify_bearer(None, "secret-123")
+        self.assertFalse(ok)
+        self.assertEqual(status, 401)
+
+        ok, status, _ = server.verify_bearer("Bearer secret-123", "")
+        self.assertFalse(ok)
+        self.assertEqual(status, 503)
+
+    async def test_bridge_ping_replies_pong_and_updates_last_seen(self) -> None:
+        hub = server.BridgeHub()
+        ws = FakeWebSocket()
+        await hub.register(ws)
+        await hub.handle_inbound_text(
+            ws,
+            json.dumps({"jsonrpc": "2.0", "method": "bridge/ping", "params": {"ts": 42}}),
+        )
+        self.assertEqual(len(ws.sent), 1)
+        reply = json.loads(ws.sent[0])
+        self.assertEqual(reply["method"], "bridge/pong")
+        self.assertEqual(reply["params"]["ts"], 42)
+        self.assertFalse(hub.is_stale(timeout_s=60.0))
+
+    async def test_non_owner_response_is_ignored(self) -> None:
+        hub = server.BridgeHub()
+        ws_owner = FakeWebSocket()
+        ws_other = FakeWebSocket()
+        await hub.register(ws_owner)
+
+        call_task = asyncio.create_task(hub.call_tool("ping", {}, timeout_s=2.0))
+        await asyncio.sleep(0.05)
+        sent_req = json.loads(ws_owner.sent[0])
+        call_id = sent_req["id"]
+
+        # Spoofed response from another connection MUST be ignored.
+        await hub.handle_inbound_text(
+            ws_other,
+            json.dumps({"jsonrpc": "2.0", "id": call_id, "result": {"status": "spoofed"}}),
+        )
+        await asyncio.sleep(0.05)
+        self.assertFalse(call_task.done())
+
+        # Real owner response resolves cleanly.
+        await hub.handle_inbound_text(
+            ws_owner,
+            json.dumps({"jsonrpc": "2.0", "id": call_id, "result": {"status": "success"}}),
+        )
+        result = await call_task
+        self.assertEqual(result["status"], "success")
+
+    async def test_reconnect_fails_old_pending_call_with_retry_message(self) -> None:
+        hub = server.BridgeHub()
+        ws_old = FakeWebSocket()
+        ws_new = FakeWebSocket()
+        await hub.register(ws_old)
+
+        call_task = asyncio.create_task(hub.call_tool("tap", {"x": 10, "y": 20}, timeout_s=5.0))
+        await asyncio.sleep(0.05)
+
+        await hub.register(ws_new)
+        result = await call_task
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(
+            result["error"],
+            "DivePilot Android reconnected; please retry this tool call",
+        )
+        self.assertEqual(ws_old.closed_code, 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

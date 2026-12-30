@@ -1,9 +1,14 @@
 package com.farid.divepilot
 
 import android.Manifest
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -14,6 +19,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.util.Rational
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -52,12 +58,14 @@ class MainActivity : ComponentActivity() {
     @Volatile private var liveVisionThread: Thread? = null
 
     private val uiState = mutableStateOf(DivePilotUiState())
+    private val isInPipState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         settings = Settings(this)
+        DisplayModeManager.load(this)
         // Undo a crashed task's animation-off (persisted originals),
         // off the main thread: Shizuku exec blocks.
         Thread { DevPowerGuard.recoverOnLaunch(applicationContext) }
@@ -367,6 +375,15 @@ class MainActivity : ComponentActivity() {
             IntentFilter(ACTION_STOP_ALL),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
+        ContextCompat.registerReceiver(
+            this,
+            pipActionReceiver,
+            IntentFilter().apply {
+                addAction(ACTION_PIP_PAUSE)
+                addAction(ACTION_PIP_STOP)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         ShizukuController.ensureBinderListener {
             runOnUiThread { if (!isDestroyed && !isFinishing) refreshAllState() }
@@ -374,7 +391,18 @@ class MainActivity : ComponentActivity() {
         val actions = buildActions()
         refreshAllState()
         setContent {
-            DivePilotApp(state = uiState.value, actions = actions)
+            DivePilotApp(
+                state = uiState.value,
+                actions = actions,
+                isInPip = isInPipState.value,
+                onEnterPip = { enterPipMode() },
+                onTogglePause = { togglePauseAll() },
+                onSendToMuseQuick = { prompt ->
+                    MuseHandoff.sendPromptToMuse(this, prompt) { res ->
+                        toast(res.message)
+                    }
+                }
+            )
         }
 
         // Handle a schedule-fire intent BEFORE rescheduleAll, and exclude
@@ -464,12 +492,85 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        DisplayModeManager.refreshHardware(this)
         refreshAllState()
+        McpBridgeClient.autoWakeAndConnectIfConfigured(applicationContext)
         // Stealth wins over the bubble toggle: no floating chrome at all.
         if (settings.showBubble && !settings.stealthExecution && overlay.canDraw()) {
             overlay.showBubble()
         }
         if (settings.showCursorBar && overlay.canDraw()) overlay.showCursorBar()
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipState.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            // Cleanly re-render Compose tree & window after exiting PiP to avoid black screen.
+            DisplayModeManager.notifyReturnedFromPip()
+            window?.decorView?.postInvalidate()
+            refreshAllState()
+        }
+    }
+
+    private fun togglePauseAll() {
+        val paused = DisplayModeManager.togglePaused()
+        WebRtcSessionController.setPaused(paused)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPipState.value) {
+            try {
+                setPictureInPictureParams(buildPipParams(paused))
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun buildPipParams(paused: Boolean): PictureInPictureParams {
+        val pauseIntent = PendingIntent.getBroadcast(
+            this,
+            2001,
+            Intent(ACTION_PIP_PAUSE).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getBroadcast(
+            this,
+            2002,
+            Intent(ACTION_PIP_STOP).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val pauseAction = RemoteAction(
+            Icon.createWithResource(
+                this,
+                if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+            ),
+            if (paused) "Resume" else "Pause",
+            if (paused) "Resume DivePilot" else "Pause DivePilot",
+            pauseIntent
+        )
+        val stopAction = RemoteAction(
+            Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+            "STOP",
+            "Stop DivePilot immediately",
+            stopIntent
+        )
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setActions(listOf(pauseAction, stopAction))
+            .build()
+    }
+
+    private fun enterPipMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            toast("PiP requires Android 8.0 or newer")
+            return
+        }
+        try {
+            val paused = DisplayModeManager.state.value.paused
+            enterPictureInPictureMode(buildPipParams(paused))
+        } catch (e: Exception) {
+            toast("PiP unavailable: ${e.message ?: "error"}")
+        }
     }
 
     override fun onPause() {
@@ -484,10 +585,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pipActionReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: android.content.Context?, i: Intent?) {
+            when (i?.action) {
+                ACTION_PIP_PAUSE -> togglePauseAll()
+                ACTION_PIP_STOP -> {
+                    DisplayModeManager.setPaused(false)
+                    WebRtcSessionController.stop()
+                    engine.stop()
+                    live?.stop()
+                    refreshAllState()
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
         val appCtx = applicationContext
         isActivityResumed = false
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(pipActionReceiver) } catch (_: Exception) {}
 
         // Detach Activity-capturing callbacks so retained objects never leak this Activity.
         engine.log = {}
@@ -516,6 +633,7 @@ class MainActivity : ComponentActivity() {
 
         val sessionActive = engine.isRunning() || liveActive || live?.isActive() == true || trainingActive
         if (isFinishing && !sessionActive) {
+            WebRtcSessionController.stop()
             live?.stop(); LiveVoiceService.stop(appCtx)
             engine.stop(clearCheckpoint = false)
             AgentService.stop(appCtx)
@@ -1793,6 +1911,8 @@ class MainActivity : ComponentActivity() {
         private const val REQ_NOTIF = 1003
         const val ACTION_STOP_ALL = "com.farid.divepilot.STOP_ALL"
         const val ACTION_QUICK_VOICE = "com.farid.divepilot.QUICK_VOICE"
+        const val ACTION_PIP_PAUSE = "com.farid.divepilot.PIP_PAUSE"
+        const val ACTION_PIP_STOP = "com.farid.divepilot.PIP_STOP"
         @Volatile private var retainedLive: GeminiLiveClient? = null
         @Volatile private var retainedEngine: AgentEngine? = null
         @Volatile private var retainedOverlay: OverlayController? = null

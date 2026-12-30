@@ -15,35 +15,38 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.farid.divepilot.R
 
-// Deep Ocean Cockpit Dark Palette
-val CockpitBg = Color(0xFF070D18)
-val CockpitSurface = Color(0xFF0E1729)
-val CockpitSurfaceHigh = Color(0xFF152238)
-val CockpitBorder = Color(0xFF1F304D)
+// Freedive-style Dark Plum Palette (static — dynamic color disabled so STOP stays bright red)
+val CockpitBg = Color(0xFF251E2B)
+val CockpitSurface = Color(0xFF3B2F40)
+val CockpitSurfaceHigh = Color(0xFF45364B)
+val CockpitBorder = Color(0xFF5F495C)
 
-val PilotCyan = Color(0xFF22D3EE)
-val PilotCyanDim = Color(0xFF0891B2)
-val PilotEmerald = Color(0xFF34D399)
-val PilotAmber = Color(0xFFFBBF24)
-val PilotCoral = Color(0xFFFB7185)
-val PilotInk = Color(0xFFF1F5F9)
-val PilotMuted = Color(0xFF94A3B8)
+// Soft pink accent (#FFB2C9) with dark ink text on filled pink buttons
+val PilotCyan = Color(0xFFFFB2C9)
+val PilotCyanDim = Color(0xFFE091AA)
+val PilotEmerald = Color(0xFF89DFC4)
+val PilotAmber = Color(0xFFF6C177)
+val PilotCoral = Color(0xFFE53935)
+val PilotStopRed = Color(0xFFDC2626)
+val PilotInk = Color(0xFFF8F1F5)
+val PilotMuted = Color(0xFFD9C8D2)
+val PilotOnAccent = Color(0xFF251E2B)
 
 private val DivePilotDarkColors = darkColorScheme(
     primary = PilotCyan,
-    onPrimary = Color(0xFF03232C),
-    primaryContainer = Color(0xFF0C3547),
-    onPrimaryContainer = Color(0xFFCFFAFE),
+    onPrimary = PilotOnAccent,
+    primaryContainer = Color(0xFF51384B),
+    onPrimaryContainer = Color(0xFFFFD9E5),
     secondary = PilotEmerald,
-    onSecondary = Color(0xFF042F2E),
-    secondaryContainer = Color(0xFF0B3B31),
-    onSecondaryContainer = Color(0xFFD1FAE5),
+    onSecondary = Color(0xFF102A22),
+    secondaryContainer = Color(0xFF24433B),
+    onSecondaryContainer = Color(0xFFCFF7E8),
     tertiary = PilotAmber,
-    onTertiary = Color(0xFF3B2200),
-    error = PilotCoral,
-    onError = Color(0xFF3D0A17),
-    errorContainer = Color(0xFF4C1121),
-    onErrorContainer = Color(0xFFFFE4E6),
+    onTertiary = Color(0xFF2E1F08),
+    error = PilotStopRed,
+    onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFF5B1B22),
+    onErrorContainer = Color(0xFFFFDAD6),
     background = CockpitBg,
     onBackground = PilotInk,
     surface = CockpitSurface,
@@ -51,7 +54,7 @@ private val DivePilotDarkColors = darkColorScheme(
     surfaceVariant = CockpitSurfaceHigh,
     onSurfaceVariant = PilotMuted,
     outline = CockpitBorder,
-    outlineVariant = Color(0xFF18263D)
+    outlineVariant = Color(0xFF4B3B4E)
 )
 
 val DisplayFont = FontFamily(Font(R.font.space_grotesk, FontWeight.Normal))
@@ -111,15 +114,17 @@ val DivePilotTypography = Typography(
     )
 )
 
+// Large rounded corners matching Freedive style (cards/buttons ~22dp, composer ~30dp)
 val DivePilotShapes = Shapes(
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(18.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    small = RoundedCornerShape(16.dp),
+    medium = RoundedCornerShape(22.dp),
+    large = RoundedCornerShape(22.dp),
+    extraLarge = RoundedCornerShape(30.dp)
 )
 
 @Composable
 fun DivePilotTheme(content: @Composable () -> Unit) {
+    // Dynamic color intentionally disabled so wallpaper never shifts STOP red or accent contrast.
     MaterialTheme(
         colorScheme = DivePilotDarkColors,
         typography = DivePilotTypography,
