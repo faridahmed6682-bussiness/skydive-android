@@ -182,28 +182,32 @@ object MuseHandoff {
             var typed = false
             var permissionNote = ""
             try {
-                // Wait briefly for target window to settle and avoid typing into DivePilot itself.
+                // Event-driven wait for Muse window to appear (zero 250ms polling waste).
+                val startSeq = a11y.currentUiSeq()
                 val deadline = System.currentTimeMillis() + 3_500L
                 while (System.currentTimeMillis() < deadline) {
                     val cur = PilotAccessibilityService.currentPackage
                     if (cur.isNotBlank() && cur != appCtx.packageName) break
-                    Thread.sleep(250L)
+                    val rem = (deadline - System.currentTimeMillis()).coerceIn(1L, 350L)
+                    a11y.awaitUiEvent(a11y.currentUiSeq(), rem)
                 }
-                Thread.sleep(450L)
+                a11y.awaitQuietSettle(startSeq, SettlePolicy(quietMs = 80L, capMs = 420L))
                 val svc = PilotAccessibilityService.instance
                 if (svc != null &&
                     PilotAccessibilityService.currentPackage != appCtx.packageName &&
                     !svc.focusedIsPassword()
                 ) {
+                    val beforeTypeSeq = svc.currentUiSeq()
                     val attempt = svc.clearInputAndType(prompt, preferIme = true)
                     typed = attempt.ok
                     if (typed) {
-                        Thread.sleep(220L)
+                        svc.awaitQuietSettle(beforeTypeSeq, AdaptiveSettlePolicy.forAction("type", fastTier = true, browser = false))
+                        val beforeSendSeq = svc.currentUiSeq()
                         svc.clickSendOrEnter {
                             DivePilotImeService.instance?.performEnterOrSearch() == true
                         }
-                        // Brief check for an immediate Muse MCP permission prompt (alert only; never auto-grant risky prompts).
-                        Thread.sleep(900L)
+                        // Event-driven wait for immediate Muse MCP permission prompt (never auto-grants risky prompts).
+                        svc.awaitQuietSettle(beforeSendSeq, SettlePolicy(quietMs = 110L, capMs = 750L))
                         val curPkg = PilotAccessibilityService.currentPackage
                         val labels = svc.screenElements(40).map { it.label }
                         val perm = MusePermissionPolicy.inspectScreen(curPkg, configuredPkg, labels)

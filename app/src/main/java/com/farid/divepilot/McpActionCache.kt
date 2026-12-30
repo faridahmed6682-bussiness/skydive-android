@@ -17,7 +17,8 @@ data class SemanticLocator(
     val kind: String = "",
     val zone: String = "",
     val cx: Int = -1,
-    val cy: Int = -1
+    val cy: Int = -1,
+    val iconDHash: String = ""
 )
 
 data class CachedToolStep(
@@ -590,9 +591,13 @@ object McpActionCache {
                     stepArgs.put("_semanticZone", sem.zone)
                     stepArgs.put("_semanticCx", sem.cx)
                     stepArgs.put("_semanticCy", sem.cy)
+                    if (sem.iconDHash.isNotBlank()) stepArgs.put("_semanticIconDHash", sem.iconDHash)
                 }
+                stepArgs.put("_cacheReplay", true)
                 stepsArr.put(JSONObject().put("tool", effectiveTool).put("args", stepArgs))
             }
+            val startMs = System.currentTimeMillis()
+            SharedPointerHud.showStatusPill(context, "⚡ Cache • ${plan.steps.size} steps", showStop = true)
             val res = executor.execute(
                 "batch_actions",
                 JSONObject()
@@ -600,9 +605,19 @@ object McpActionCache {
                     .put("stop_on_error", true)
                     .put("observe_after", true)
             )
+            val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             val ok = res.optString("status") == "success"
-            if (ok) markSuccess(context, plan.key) else markFailure(context, plan.key)
-            res.put("cacheHit", true).put("cacheKey", plan.key)
+            if (ok) {
+                markSuccess(context, plan.key)
+                SharedPointerHud.showStatusPill(
+                    context,
+                    PointerSpringPhysics.formatHudPill(elapsedMs, "Cache", "${plan.steps.size} steps"),
+                    showStop = false
+                )
+            } else {
+                markFailure(context, plan.key)
+            }
+            res.put("cacheHit", true).put("cacheKey", plan.key).put("elapsedMs", elapsedMs)
         } finally {
             replaying.set(false)
         }
@@ -681,7 +696,8 @@ object McpActionCache {
                                 kind = it.optString("kind", ""),
                                 zone = it.optString("zone", ""),
                                 cx = it.optInt("cx", -1),
-                                cy = it.optInt("cy", -1)
+                                cy = it.optInt("cy", -1),
+                                iconDHash = it.optString("iconDHash", "")
                             )
                         }
                         steps.add(
@@ -737,6 +753,7 @@ object McpActionCache {
                             .put("zone", sem.zone)
                             .put("cx", sem.cx)
                             .put("cy", sem.cy)
+                            .put("iconDHash", sem.iconDHash)
                     )
                 }
                 stepsArr.put(so)

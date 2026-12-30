@@ -903,12 +903,27 @@ class GeminiLiveClient(
         }
         track = t
         playThread = Thread {
+            var lastRmsMs = 0L
             while (gen == generation.get() && active.get()) {
                 val item = try { playQueue.poll(200, TimeUnit.MILLISECONDS) }
-                    catch (_: Exception) { null } ?: continue
+                    catch (_: Exception) { null }
+                if (item == null) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastRmsMs > 180L) {
+                        SharedCompanionBus.setVoiceLevel(0f)
+                        lastRmsMs = now
+                    }
+                    continue
+                }
                 if (item.first != playGeneration.get()) continue // stale after barge-in
+                val now = System.currentTimeMillis()
+                if (now - lastRmsMs >= 38L) {
+                    lastRmsMs = now
+                    SharedCompanionBus.setVoiceLevel(CompanionRmsAnalyzer.rms16BitPcm(item.second))
+                }
                 try { t.write(item.second, 0, item.second.size) } catch (_: Exception) { break }
             }
+            SharedCompanionBus.setVoiceLevel(0f)
         }.apply { name = "divepilot-live-play"; isDaemon = true; start() }
 
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=

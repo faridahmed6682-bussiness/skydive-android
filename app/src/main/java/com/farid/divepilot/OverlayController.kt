@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings as AndroidSettings
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -262,9 +263,83 @@ class OverlayController(private val context: Context) {
     private var cursorBar: LinearLayout? = null
     private var cursorBarParams: WindowManager.LayoutParams? = null
     private var floatingReplyStrip: android.widget.HorizontalScrollView? = null
+    private val topPipOverlay = TopPipOverlay(context)
+    private val appSettings = Settings(context.applicationContext)
+
+    // Critically-damped spring cursor state with velocity carry-over (Choreographer-driven).
+    private val springState = SpringCursorState()
+    private var springTargetX = 0f
+    private var springTargetY = 0f
+    private var springStiffness = 380f
+    private var springClickOnArrive = false
+    private var springLastNanos = 0L
+    private var springRunning = false
+    private var edgeParkRunnable: Runnable? = null
+    private var targetLockClearRunnable: Runnable? = null
+    private var activePointerMode = PointerMode.ARROW
+
+    private val springCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!springRunning) return
+            val view = pointer
+            if (view == null) {
+                springRunning = false
+                return
+            }
+            val dtSec = if (springLastNanos == 0L) 0.016f
+            else ((frameTimeNanos - springLastNanos) / 1_000_000_000f).coerceIn(0.004f, 0.032f)
+            springLastNanos = frameTimeNanos
+            val settled = springState.step(
+                targetX = springTargetX,
+                targetY = springTargetY,
+                dtSec = dtSec,
+                stiffness = springStiffness
+            )
+            val density = context.resources.displayMetrics.density
+            val tilt = PointerSpringPhysics.velocityTiltDeg(springState.vx, springState.vy, density)
+            livePointerX = springState.x
+            livePointerY = springState.y
+            view.pushTrailPoint(springState.x, springState.y)
+            view.setCursor(springState.x, springState.y, tiltDeg = if (settled) 0f else tilt, progress = 1f)
+            if (settled) {
+                springRunning = false
+                view.setDragging(false)
+                view.fadeOutTrail(160L)
+                pointerX = springTargetX.toInt()
+                pointerY = springTargetY.toInt()
+                if (springClickOnArrive) {
+                    springClickOnArrive = false
+                    performPointerHaptic(view)
+                    view.ripple(springTargetX, springTargetY)
+                }
+                scheduleEdgePark()
+            } else {
+                Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+    }
 
     var onBubbleTap: (() -> Unit)? = null
     var onStop: (() -> Unit)? = null
+        set(value) {
+            field = value
+            topPipOverlay.onStop = value
+        }
+    var onVoiceToggle: (() -> Unit)? = null
+        set(value) {
+            field = value
+            topPipOverlay.onVoiceToggle = value
+        }
+    var onQuickCommand: ((String) -> Unit)? = null
+        set(value) {
+            field = value
+            topPipOverlay.onQuickCommand = value
+        }
+    var onTopPipClosed: (() -> Unit)? = null
+        set(value) {
+            field = value
+            topPipOverlay.onCloseTopBar = value
+        }
     var onCursorLeft: (() -> Unit)? = null
     var onCursorRight: (() -> Unit)? = null
     var onCursorBackspace: (() -> Unit)? = null
@@ -272,6 +347,104 @@ class OverlayController(private val context: Context) {
     var onCursorAiReply: (() -> Unit)? = null
     var onCursorAiChipSelected: ((reply: String, autoSend: Boolean, alreadyInserted: Boolean, previousInserted: String) -> Unit)? = null
     var onCursorBarClose: (() -> Unit)? = null
+
+    private fun performPointerHaptic(view: View) {
+        if (!appSettings.hapticClickEnabled) return
+        try {
+            view.performHapticFeedback(
+                HapticFeedbackConstants.CLOCK_TICK,
+                HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING
+            )
+        } catch (_: Exception) {}
+    }
+
+    fun showTopPipBar() = topPipOverlay.showTopBar()
+    fun hideTopPipBar() = topPipOverlay.hideTopBar()
+    fun openQuickCommandComposer() = topPipOverlay.showComposer()
+    fun hideQuickCommandComposer() = topPipOverlay.hideComposer()
+    fun updateTopPipStatus(status: String) = topPipOverlay.updateStatus(status)
+    fun updateTopPipVoice(active: Boolean) = topPipOverlay.updateVoiceState(active)
+    fun showAbortCountdownBlocking(label: String, durationMs: Long = 1500L): Boolean =
+        topPipOverlay.showAbortCountdownBlocking(label, durationMs)
+
+    fun setPointerMode(mode: PointerMode) {
+        activePointerMode = mode
+        main.post { pointer?.setPointerMode(mode) }
+    }
+
+    fun showTargetLock(
+        leftPx: Int,
+        topPx: Int,
+        rightPx: Int,
+        bottomPx: Int,
+        label: String = "",
+        highRisk: Boolean = false
+    ) {
+        main.post {
+            if (!canDraw() || appSettings.stealthExecution) return@post
+            val view = ensurePointer() ?: return@post
+            view.refreshWindowOrigin()
+            targetLockClearRunnable?.let { main.removeCallbacks(it) }
+            targetLockClearRunnable = null
+            val dm = context.resources.displayMetrics
+            val box = PointerSpringPhysics.inflateBox(
+                left = leftPx,
+                top = topPx,
+                right = rightPx,
+                bottom = bottomPx,
+                screenW = dm.widthPixels,
+                screenH = dm.heightPixels,
+                padPx = 4f * dm.density
+            ).copy(label = SecretMasker.maskShort(label, 24), highRisk = highRisk)
+            view.setTargetLock(box)
+        }
+    }
+
+    fun clearTargetLock(delayMs: Long = 0L) {
+        main.post {
+            targetLockClearRunnable?.let { main.removeCallbacks(it) }
+            if (delayMs <= 0L) {
+                pointer?.setTargetLock(null)
+            } else {
+                val r = Runnable { pointer?.setTargetLock(null) }
+                targetLockClearRunnable = r
+                main.postDelayed(r, delayMs)
+            }
+        }
+    }
+
+    private fun cancelEdgePark() {
+        edgeParkRunnable?.let { main.removeCallbacks(it) }
+        edgeParkRunnable = null
+    }
+
+    private fun scheduleEdgePark(delayMs: Long = 1250L) {
+        cancelEdgePark()
+        if (!appSettings.smoothCursorEnabled) return
+        val r = Runnable {
+            val view = pointer ?: return@Runnable
+            if (pointerThinking || springRunning) return@Runnable
+            val dm = context.resources.displayMetrics
+            val (px, py) = PointerSpringPhysics.edgeParkPosition(
+                currentX = livePointerX.takeIf { it >= 0f } ?: dm.widthPixels * 0.5f,
+                currentY = livePointerY.takeIf { it >= 0f } ?: dm.heightPixels * 0.5f,
+                screenWidthPx = dm.widthPixels,
+                screenHeightPx = dm.heightPixels,
+                density = dm.density
+            )
+            view.setTargetLock(null)
+            view.animateIdleAlpha(0.32f, 280L)
+            springTargetX = px
+            springTargetY = py
+            springStiffness = 220f
+            springClickOnArrive = false
+            springLastNanos = 0L
+            springRunning = true
+            Choreographer.getInstance().postFrameCallback(springCallback)
+        }
+        edgeParkRunnable = r
+        main.postDelayed(r, delayMs)
+    }
 
     // Skyfall bubble state: explicit listening/working/speaking/confirm/
     // paused/done/error machine rendered as the bubble glyph + description.
@@ -283,6 +456,7 @@ class OverlayController(private val context: Context) {
     /** Drive the bubble through the Skyfall state machine (glyph + a11y label). */
     fun onBubbleEvent(event: BubbleEvent) {
         val next = bubbleMachine.onEvent(event)
+        SharedCompanionBus.onAgentState(next)
         main.post {
             bubble?.text = SkyfallBubble.glyph(next)
             bubble?.contentDescription = SkyfallBubble.contentDescriptionBn(next)
@@ -291,6 +465,7 @@ class OverlayController(private val context: Context) {
 
     fun setBubbleState(state: BubbleState) {
         bubbleMachine.set(state)
+        SharedCompanionBus.onAgentState(state)
         main.post {
             bubble?.text = SkyfallBubble.glyph(state)
             bubble?.contentDescription = SkyfallBubble.contentDescriptionBn(state)
@@ -400,6 +575,7 @@ class OverlayController(private val context: Context) {
             bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
             bubble = null
         }
+        topPipOverlay.releaseAll()
         hideStatus(); hideMarker(); hidePointer(); hideApproval(); hideTakeover(); hideDebugElements(); hideAnnotations(); hideCursorBar()
     }
 
@@ -413,6 +589,8 @@ class OverlayController(private val context: Context) {
             cursorBar?.visibility = View.INVISIBLE
             floatingReplyStrip?.visibility = View.INVISIBLE
             pointer?.visibility = View.INVISIBLE
+            topPipOverlay.setVisibleForCapture(false)
+            SharedCompanionBus.setCaptureHidden(true)
             return
         }
         val latch = java.util.concurrent.CountDownLatch(1)
@@ -424,6 +602,8 @@ class OverlayController(private val context: Context) {
             cursorBar?.visibility = View.INVISIBLE
             floatingReplyStrip?.visibility = View.INVISIBLE
             pointer?.visibility = View.INVISIBLE
+            topPipOverlay.setVisibleForCapture(false)
+            SharedCompanionBus.setCaptureHidden(true)
             latch.countDown()
         }
         try { latch.await(80, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
@@ -438,11 +618,13 @@ class OverlayController(private val context: Context) {
     fun prepareAnnotationForCapture() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             annotationOverlayView?.visibility = View.INVISIBLE
+            SharedCompanionBus.setCaptureHidden(true)
             return
         }
         val latch = java.util.concurrent.CountDownLatch(1)
         main.post {
             annotationOverlayView?.visibility = View.INVISIBLE
+            SharedCompanionBus.setCaptureHidden(true)
             latch.countDown()
         }
         try { latch.await(80, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
@@ -456,6 +638,7 @@ class OverlayController(private val context: Context) {
             if (annotationOverlayView != null) {
                 annotationOverlayView?.visibility = View.VISIBLE
             }
+            SharedCompanionBus.setCaptureHidden(false)
         }
     }
 
@@ -469,6 +652,8 @@ class OverlayController(private val context: Context) {
             annotationOverlayView?.visibility = View.VISIBLE
             statusPill?.visibility = View.VISIBLE
             pointer?.visibility = View.VISIBLE
+            topPipOverlay.setVisibleForCapture(true)
+            SharedCompanionBus.setCaptureHidden(false)
         }
     }
 
@@ -492,7 +677,7 @@ class OverlayController(private val context: Context) {
                     textSize = 11.5f
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.END
-                    maxWidth = dp(160)
+                    maxWidth = dp(220)
                 }
                 val stop = TextView(context).apply {
                     this.text = SkyfallBubble.STOP_LABEL_BN
@@ -535,6 +720,7 @@ class OverlayController(private val context: Context) {
             statusText?.text = text
             statusStopBtn?.visibility = if (showStop) View.VISIBLE else View.GONE
             statusPill?.setPadding(dp(12), dp(if (showStop) 2 else 6), dp(if (showStop) 4 else 12), dp(if (showStop) 2 else 6))
+            topPipOverlay.updateStatus(text)
         }
     }
 
@@ -713,6 +899,9 @@ class OverlayController(private val context: Context) {
         val view = ensurePointer() ?: return
         val density = context.resources.displayMetrics.density
         view.refreshWindowOrigin()
+        cancelEdgePark()
+        view.animateIdleAlpha(1f, 110L)
+        view.setPointerMode(activePointerMode)
         pointerThinking = false
         thinkingAnimator?.cancel(); thinkingAnimator = null
         view.setThinking(false, 0f, 0L)
@@ -722,53 +911,35 @@ class OverlayController(private val context: Context) {
         val startY = if (livePointerY >= 0f) livePointerY else if (pointerY >= 0) pointerY.toFloat() else py.toFloat()
         val actualDist = PointerMotion.distance(startX, startY, px.toFloat(), py.toFloat())
         pointerAnimator?.cancel()
-        if (actualDist <= 4f) {
+        if (actualDist <= 4f || !appSettings.smoothCursorEnabled) {
+            springRunning = false
+            springState.x = px.toFloat(); springState.y = py.toFloat()
+            springState.vx = 0f; springState.vy = 0f
             view.setCursor(px.toFloat(), py.toFloat(), tiltDeg = 0f, progress = 1f)
             view.setDragging(false)
             pointerX = px; pointerY = py
             livePointerX = px.toFloat(); livePointerY = py.toFloat()
-            if (clickOnArrive) view.ripple(px.toFloat(), py.toFloat())
+            if (clickOnArrive) {
+                performPointerHaptic(view)
+                view.ripple(px.toFloat(), py.toFloat())
+            }
+            scheduleEdgePark()
             return
         }
-        val (c1, c2) = PointerMotion.cubicControlPoints(
-            startX, startY, px.toFloat(), py.toFloat(), density
-        )
-        val dur = PointerMotion.adaptiveDurationMs(actualDist, density, fastPath = fastPath)
-        view.beginTrail(startX, startY, dur + 180L)
-        var prevX = startX
-        var prevY = startY
-        var smoothTilt = 0f
-        pointerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = dur.coerceAtLeast(1L)
-            addUpdateListener { anim ->
-                val t = anim.animatedValue as Float
-                val e = PointerMotion.easeMinimumJerk(t)
-                val (cx, cy) = PointerMotion.cubicBezier(
-                    startX, startY, c1.first, c1.second, c2.first, c2.second, px.toFloat(), py.toFloat(), e
-                )
-                val targetTilt = PointerMotion.pointerTiltDeg(cx - prevX, cy - prevY, t, density)
-                smoothTilt += (targetTilt - smoothTilt) * 0.35f
-                prevX = cx
-                prevY = cy
-                livePointerX = cx
-                livePointerY = cy
-                view.pushTrailPoint(cx, cy)
-                view.setCursor(cx, cy, tiltDeg = if (t >= 0.99f) 0f else smoothTilt, progress = e)
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                private var cancelled = false
-                override fun onAnimationCancel(animation: Animator) { cancelled = true }
-                override fun onAnimationEnd(animation: Animator) {
-                    if (cancelled) return
-                    view.setDragging(false)
-                    view.setCursor(px.toFloat(), py.toFloat(), tiltDeg = 0f, progress = 1f)
-                    view.fadeOutTrail(170L)
-                    if (clickOnArrive) {
-                        view.ripple(px.toFloat(), py.toFloat())
-                    }
-                }
-            })
-            start()
+        // Continuous critically-damped spring glide carrying over velocity when redirected mid-flight.
+        if (!springRunning) {
+            springState.x = startX
+            springState.y = startY
+        }
+        springTargetX = px.toFloat()
+        springTargetY = py.toFloat()
+        springStiffness = PointerSpringPhysics.adaptiveStiffness(actualDist, density) * (if (fastPath) 1.25f else 1f)
+        springClickOnArrive = clickOnArrive
+        springLastNanos = 0L
+        view.beginTrail(springState.x, springState.y, 260L)
+        if (!springRunning) {
+            springRunning = true
+            Choreographer.getInstance().postFrameCallback(springCallback)
         }
         pointerX = px; pointerY = py
     }
@@ -778,6 +949,12 @@ class OverlayController(private val context: Context) {
         main.post {
             val view = ensurePointer() ?: return@post
             view.refreshWindowOrigin()
+            cancelEdgePark()
+            view.animateIdleAlpha(1f, 80L)
+            springRunning = false
+            springClickOnArrive = false
+            springState.x = px.toFloat(); springState.y = py.toFloat()
+            springState.vx = 0f; springState.vy = 0f
             pointerThinking = false
             thinkingAnimator?.cancel(); thinkingAnimator = null
             view.setThinking(false, 0f, 0L)
@@ -787,7 +964,9 @@ class OverlayController(private val context: Context) {
             livePointerX = px.toFloat(); livePointerY = py.toFloat()
             view.setCursor(px.toFloat(), py.toFloat(), tiltDeg = 0f, progress = 1f)
             view.fadeOutTrail(140L)
+            performPointerHaptic(view)
             view.ripple(px.toFloat(), py.toFloat())
+            scheduleEdgePark()
         }
     }
 
@@ -810,6 +989,11 @@ class OverlayController(private val context: Context) {
 
     fun hidePointer() {
         main.post {
+            cancelEdgePark()
+            targetLockClearRunnable?.let { main.removeCallbacks(it) }
+            targetLockClearRunnable = null
+            springRunning = false
+            Choreographer.getInstance().removeFrameCallback(springCallback)
             pointerThinking = false
             thinkingAnimator?.cancel(); thinkingAnimator = null
             pointerAnimator?.cancel(); pointerAnimator = null
@@ -921,6 +1105,45 @@ class OverlayController(private val context: Context) {
         private var isThinking = false
         private var thinkingPulse = 0f
         private var thinkingElapsedMs = 0L
+        private var pointerMode = PointerMode.ARROW
+        private var targetLock: TargetLockRect? = null
+        private val lockFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(34, 34, 211, 238)
+            style = Paint.Style.FILL
+        }
+        private val lockStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#22D3EE")
+            style = Paint.Style.STROKE
+        }
+        private val lockTagBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#EB0F172A")
+            style = Paint.Style.FILL
+        }
+        private val lockTagTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            isFakeBoldText = true
+        }
+        private val iBeamPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#22D3EE")
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        fun setPointerMode(mode: PointerMode) {
+            if (pointerMode != mode) {
+                pointerMode = mode
+                postInvalidateOnAnimation()
+            }
+        }
+
+        fun setTargetLock(rect: TargetLockRect?) {
+            targetLock = rect
+            postInvalidateOnAnimation()
+        }
+
+        fun animateIdleAlpha(targetAlpha: Float, durationMs: Long) {
+            animate().alpha(targetAlpha.coerceIn(0.2f, 1f)).setDuration(durationMs).start()
+        }
 
         fun setThinking(active: Boolean, pulse: Float, elapsedMs: Long = 0L) {
             isThinking = active
@@ -1143,6 +1366,39 @@ class OverlayController(private val context: Context) {
                 }
             }
 
+            // Magnetic Target-Lock box + floating label pill matching real button bounds
+            targetLock?.let { lock ->
+                val l = lock.leftPx - ox
+                val t = lock.topPx - oy
+                val r = lock.rightPx - ox
+                val b = lock.bottomPx - oy
+                if (r > l && b > t) {
+                    val accent = if (lock.highRisk) Color.parseColor("#FB7185") else Color.parseColor("#22D3EE")
+                    lockFillPaint.color = if (lock.highRisk) Color.argb(38, 251, 113, 133) else Color.argb(30, 34, 211, 238)
+                    lockStrokePaint.color = accent
+                    lockStrokePaint.strokeWidth = 2.0f * d
+                    canvas.drawRoundRect(l, t, r, b, 10f * d, 10f * d, lockFillPaint)
+                    canvas.drawRoundRect(l, t, r, b, 10f * d, 10f * d, lockStrokePaint)
+                    if (lock.label.isNotBlank()) {
+                        val tag = if (lock.highRisk) "⚠ ${lock.label}" else "◎ ${lock.label}"
+                        lockTagTextPaint.textSize = 10.5f * d
+                        val tw = lockTagTextPaint.measureText(tag)
+                        val padH = 7f * d
+                        val pillH = 18f * d
+                        val pillW = tw + padH * 2f
+                        val above = PointerSpringPhysics.labelAboveTarget(lock.topPx, d)
+                        val pillTop = if (above) (t - pillH - 4f * d) else (b + 4f * d)
+                        val pillLeft = ((l + r - pillW) * 0.5f).coerceIn(6f * d, (width - pillW - 6f * d).coerceAtLeast(6f * d))
+                        reticleRect.set(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+                        lockStrokePaint.strokeWidth = 1.1f * d
+                        canvas.drawRoundRect(reticleRect, 9f * d, 9f * d, lockTagBgPaint)
+                        canvas.drawRoundRect(reticleRect, 9f * d, 9f * d, lockStrokePaint)
+                        val baseline = pillTop + pillH * 0.5f - (lockTagTextPaint.descent() + lockTagTextPaint.ascent()) * 0.5f
+                        canvas.drawText(tag, pillLeft + padH, baseline, lockTagTextPaint)
+                    }
+                }
+            }
+
             // Executive precision pointer anchored with its exact tip at (0, 0)
             if (tipX >= 0f && tipY >= 0f) {
                 ensureArrowGeometry(d)
@@ -1150,10 +1406,10 @@ class OverlayController(private val context: Context) {
                 val dy = tipY - oy
 
                 // Drag/swipe active hold ring under tip
-                if (isDragging) {
-                    dragHaloStroke.strokeWidth = 1.8f * d
-                    canvas.drawCircle(dx, dy, 11.5f * d, dragHaloFill)
-                    canvas.drawCircle(dx, dy, 11.5f * d, dragHaloStroke)
+                if (isDragging || pointerMode == PointerMode.GRAB) {
+                    dragHaloStroke.strokeWidth = 1.9f * d
+                    canvas.drawCircle(dx, dy, 12.5f * d, dragHaloFill)
+                    canvas.drawCircle(dx, dy, 12.5f * d, dragHaloStroke)
                 }
 
                 // Dual-arc rotating thinking reticle while waiting (calm, zero clutter)
@@ -1173,32 +1429,52 @@ class OverlayController(private val context: Context) {
                     canvas.drawArc(reticleRect, -angle * 1.4f, 110f, false, thinkingArcInner)
                 }
 
-                // Soft layered ambient shadow (GPU-accelerated, zero blur stall)
-                canvas.save()
-                canvas.translate(dx + 2.2f * d, dy + 4.0f * d)
-                canvas.rotate(tiltDeg)
-                canvas.scale(clickScale * 1.03f, clickScale * 1.03f)
-                canvas.drawPath(arrowPath, softShadowPaint)
-                canvas.restore()
+                if (pointerMode == PointerMode.I_BEAM) {
+                    // Crisp typing I-beam cursor
+                    iBeamPaint.strokeWidth = 2.2f * d
+                    val hh = 11f * d
+                    val hw = 4.5f * d
+                    canvas.save()
+                    canvas.translate(dx, dy)
+                    canvas.scale(clickScale, clickScale)
+                    canvas.drawLine(0f, -hh, 0f, hh, iBeamPaint)
+                    canvas.drawLine(-hw, -hh, hw, -hh, iBeamPaint)
+                    canvas.drawLine(-hw, hh, hw, hh, iBeamPaint)
+                    canvas.restore()
+                } else {
+                    if (pointerMode == PointerMode.LONG_PRESS) {
+                        reticleRect.set(dx - 16f * d, dy - 16f * d, dx + 16f * d, dy + 16f * d)
+                        thinkingArcOuter.strokeWidth = 2.4f * d
+                        thinkingArcOuter.alpha = 210
+                        canvas.drawArc(reticleRect, -90f, 240f, false, thinkingArcOuter)
+                    }
+                    // Soft layered ambient shadow (GPU-accelerated, zero blur stall)
+                    canvas.save()
+                    canvas.translate(dx + 2.2f * d, dy + 4.0f * d)
+                    canvas.rotate(tiltDeg)
+                    canvas.scale(clickScale * 1.03f, clickScale * 1.03f)
+                    canvas.drawPath(arrowPath, softShadowPaint)
+                    canvas.restore()
 
-                canvas.save()
-                canvas.translate(dx + 1.1f * d, dy + 2.1f * d)
-                canvas.rotate(tiltDeg)
-                canvas.scale(clickScale, clickScale)
-                canvas.drawPath(arrowPath, coreShadowPaint)
-                canvas.restore()
+                    canvas.save()
+                    canvas.translate(dx + 1.1f * d, dy + 2.1f * d)
+                    canvas.rotate(tiltDeg)
+                    canvas.scale(clickScale, clickScale)
+                    canvas.drawPath(arrowPath, coreShadowPaint)
+                    canvas.restore()
 
-                // Foreground metallic pointer with delicate cyan rim aura & tip glint
-                canvas.save()
-                canvas.translate(dx, dy)
-                canvas.rotate(tiltDeg)
-                canvas.scale(clickScale, clickScale)
-                rimGlow.alpha = if (isDragging) 160 else 86
-                canvas.drawPath(arrowPath, rimGlow)
-                canvas.drawPath(arrowPath, fill)
-                canvas.drawPath(glintPath, tipGlintPaint)
-                canvas.drawPath(arrowPath, stroke)
-                canvas.restore()
+                    // Foreground metallic pointer with delicate cyan rim aura & tip glint
+                    canvas.save()
+                    canvas.translate(dx, dy)
+                    canvas.rotate(tiltDeg)
+                    canvas.scale(clickScale, clickScale)
+                    rimGlow.alpha = if (isDragging || pointerMode == PointerMode.GRAB) 165 else 86
+                    canvas.drawPath(arrowPath, rimGlow)
+                    canvas.drawPath(arrowPath, fill)
+                    canvas.drawPath(glintPath, tipGlintPaint)
+                    canvas.drawPath(arrowPath, stroke)
+                    canvas.restore()
+                }
             }
         }
     }
@@ -1503,6 +1779,10 @@ class OverlayController(private val context: Context) {
                     focusable = false
                 )
                 p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                if (Build.VERSION.SDK_INT >= 31) {
+                    val im = context.getSystemService(android.hardware.input.InputManager::class.java)
+                    p.alpha = im?.maximumObscuringOpacityForTouch?.coerceIn(0.1f, 0.8f) ?: 0.8f
+                }
                 try {
                     wm.addView(view, p)
                     annotationOverlayView = view

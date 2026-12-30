@@ -23,11 +23,13 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -768,20 +770,23 @@ fun WhereDivePilotWorksDialog(
 }
 
 /**
- * Compact flat dark plum Picture-in-Picture view: live task status, Pause, and bright red STOP.
+ * Compact flat dark plum Picture-in-Picture view: live status, Voice ON/OFF,
+ * Quick Chat Command trigger (opens top-docked overlay composer), Pause, and bright red STOP.
  */
 @Composable
 fun PipCompactScreen(
     state: DivePilotUiState,
     onTogglePause: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    onToggleVoice: () -> Unit = {},
+    onOpenCommand: () -> Unit = {}
 ) {
     val displaySnap by DisplayModeManager.state.collectAsState()
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(CockpitBg)
-            .padding(10.dp),
+            .padding(8.dp),
         verticalArrangement = Arrangement.SpaceBetween,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -789,7 +794,7 @@ fun PipCompactScreen(
             text = when {
                 displaySnap.paused -> "Paused"
                 state.activeStep > 0 -> "Step ${state.activeStep} • ${state.activePhase.ifBlank { "Working" }}"
-                state.liveActive -> "Live voice"
+                state.liveActive -> "Live voice ON"
                 state.running -> "Working…"
                 else -> "DivePilot Ready"
             },
@@ -800,41 +805,82 @@ fun PipCompactScreen(
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            Surface(
+                onClick = onToggleVoice,
+                color = if (state.liveActive) PilotEmerald.copy(alpha = 0.22f) else CockpitSurface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, if (state.liveActive) PilotEmerald else CockpitBorder),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("pip_voice_btn")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        if (state.liveActive) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                        contentDescription = if (state.liveActive) "Voice Off" else "Voice On",
+                        tint = if (state.liveActive) PilotEmerald else PilotInk,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+            Surface(
+                onClick = onOpenCommand,
+                color = CockpitSurface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, PilotCyan.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("pip_command_btn")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Rounded.ChatBubbleOutline,
+                        contentDescription = "Quick chat command",
+                        tint = PilotCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
             Surface(
                 onClick = onTogglePause,
                 color = CockpitSurface,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, CockpitBorder),
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
+                    .testTag("pip_pause_btn")
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         if (displaySnap.paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
                         contentDescription = "Pause or Resume",
                         tint = PilotInk,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
             Surface(
                 onClick = onStop,
                 color = PilotStopRed,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
-                    .weight(1.2f)
+                    .weight(1.3f)
                     .height(48.dp)
+                    .testTag("pip_stop_btn")
             ) {
                 Row(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "STOP", tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("STOP", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
+                    Icon(Icons.Rounded.Close, contentDescription = "STOP", tint = Color.White, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text("STOP", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
                 }
             }
         }

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.ScreenshotMonitor
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -35,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -418,6 +420,232 @@ fun SetupTab(
             }
         }
 
+        // Smart Cursor, Speed & Top-Docked PiP Overlay Controls
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, PilotCyan.copy(alpha = 0.28f)),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Rounded.Speed,
+                        contentDescription = null,
+                        tint = PilotCyan,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("স্মার্ট কার্সর ও টপ-ডকড PiP বার", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "চ্যাট UI ক্লিন রেখে PiP ও ভাসমান কন্ট্রোল থেকে ভয়েস ও কমান্ড চালান",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                }
+                SetupToggleRow(
+                    title = "টপ-ডকড PiP কন্ট্রোল বার",
+                    subtitle = "স্ক্রিনের একদম উপরে ভয়েস অন/অফ, চ্যাট কমান্ড ও STOP বার",
+                    checked = state.topPipOverlayEnabled,
+                    onCheckedChange = actions.onTopPipOverlayChange,
+                    testTag = "setup_top_pip_toggle"
+                )
+                if (state.topPipOverlayEnabled && state.overlayReady) {
+                    OutlinedButton(
+                        onClick = actions.onOpenTopPipComposer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("setup_open_top_composer_btn")
+                    ) {
+                        Text("এখনই চ্যাট কমান্ড বক্স খুলুন")
+                    }
+                }
+                SetupToggleRow(
+                    title = "Smooth Spring কার্সর ও Morphing",
+                    subtitle = "Arrow / I-Beam / Grab অ্যানিমেশন ও Target-Lock বক্স",
+                    checked = state.smoothCursorEnabled,
+                    onCheckedChange = actions.onSmoothCursorChange,
+                    testTag = "setup_smooth_cursor_toggle"
+                )
+                SetupToggleRow(
+                    title = "MCP ভিজ্যুয়াল ওভারলে ও Micro-HUD",
+                    subtitle = "MCP / Cache ক্লিকেও Target-Lock, রিপল ও স্পিড পিল দেখাবে",
+                    checked = state.mcpVisualOverlayEnabled,
+                    onCheckedChange = actions.onMcpVisualOverlayChange,
+                    testTag = "setup_mcp_overlay_toggle"
+                )
+                SetupToggleRow(
+                    title = "মাইক্রো-হ্যাপটিক ক্লিক ফিডব্যাক",
+                    subtitle = "প্রতিটি ট্যাপে হালকা ভাইব্রেশন টিক",
+                    checked = state.hapticClickEnabled,
+                    onCheckedChange = actions.onHapticClickChange,
+                    testTag = "setup_haptic_toggle"
+                )
+                SetupToggleRow(
+                    title = "১.৫s সেফটি কাউন্টডাউন (Send/Pay/Confirm)",
+                    subtitle = "ঝুঁকিপূর্ণ ক্লিকের আগে বাতিল করার সুযোগ দেবে",
+                    checked = state.confirmCountdownEnabled,
+                    onCheckedChange = actions.onConfirmCountdownChange,
+                    testTag = "setup_confirm_countdown_toggle"
+                )
+            }
+        }
+
+        // Cute Skydive Cat AI Screen Companion card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, PilotCyan.copy(alpha = 0.28f)),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "🐾 কিউট স্কাইডাইভ বিড়াল (AI Companion)",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    "স্ক্রিনের ওপরে আঁকা, নাচ, অফলাইন গান ও Live লিপ-সিঙ্ক। ব্যাংক/OTP/পাসওয়ার্ডে অটো-লুকায়।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+                SetupToggleRow(
+                    title = "স্কাইডাইভ বিড়াল চালু রাখুন",
+                    subtitle = "ট্যাপ = মিউ/আদর, ডাবল-ট্যাপ = কথা, লং-প্রেস = মিনি-মেনু",
+                    checked = state.companionEnabled,
+                    onCheckedChange = actions.onCompanionEnabledChange,
+                    testTag = "setup_companion_toggle"
+                )
+                SetupToggleRow(
+                    title = "অফলাইন গান ও মিউ সাউন্ড",
+                    subtitle = "AudioTrack সিন্থ মেলোডি ও AudioFocus সাপোর্টসহ",
+                    checked = state.companionSoundEnabled,
+                    onCheckedChange = actions.onCompanionSoundChange,
+                    testTag = "setup_companion_sound_toggle"
+                )
+                SetupToggleRow(
+                    title = "Shimeji রোমিং মোড (হালকা হাঁটাচলা)",
+                    subtitle = "অলস থাকলে কিনারা দিয়ে ধীরে ওপরে-নিচে ঘুরবে",
+                    checked = state.companionRoamingEnabled,
+                    onCheckedChange = actions.onCompanionRoamingChange,
+                    testTag = "setup_companion_roaming_toggle"
+                )
+                SetupToggleRow(
+                    title = "Shake Trigger (ফোন ঝাঁকালে উঁকি)",
+                    subtitle = "ডিফল্টে OFF — শুধু স্ক্রিন ON ও বিড়াল চালু থাকলেই সেন্সর চলে",
+                    checked = state.companionShakeEnabled,
+                    onCheckedChange = actions.onCompanionShakeChange,
+                    testTag = "setup_companion_shake_toggle"
+                )
+                Text("ক্যারেক্টার স্কিন", style = MaterialTheme.typography.labelMedium, color = PilotMuted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("cat" to "🐱 বিড়াল", "pilot" to "🪂 পাইলট", "bot" to "🤖 বট").forEach { (id, lbl) ->
+                        val selected = state.companionSkin == id
+                        OutlinedButton(
+                            onClick = { actions.onCompanionSkinChange(id) },
+                            border = BorderStroke(1.dp, if (selected) PilotCyan else PilotMuted.copy(alpha = 0.3f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("setup_skin_$id")
+                        ) { Text(lbl, maxLines = 1) }
+                    }
+                }
+                if (state.companionEnabled && state.overlayReady) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { actions.onCompanionPreview("heart") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("setup_cat_preview_heart")
+                        ) { Text("❤️ লাভ", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = { actions.onCompanionPreview("dance") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("setup_cat_preview_dance")
+                        ) { Text("💃 নাচ", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = { actions.onCompanionPreview("sing") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("setup_cat_preview_sing")
+                        ) { Text("🎵 গান", maxLines = 1) }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { actions.onCompanionPreview("sparkles") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("setup_cat_preview_sparkles")
+                        ) { Text("✨ তারা", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = { actions.onCompanionPreview("petals") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("setup_cat_preview_petals")
+                        ) { Text("🌸 পাপড়ি", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = { actions.onCompanionPreview("laser") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("setup_cat_preview_laser")
+                        ) { Text("🔴 খেলা", maxLines = 1) }
+                    }
+                }
+                Text("হোম স্ক্রিন উইজেট যোগ করুন", style = MaterialTheme.typography.labelMedium, color = PilotMuted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { actions.onPinWidget("cat") },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("setup_pin_cat_widget")
+                    ) { Text("🐾 বিড়াল", maxLines = 1) }
+                    OutlinedButton(
+                        onClick = { actions.onPinWidget("skills") },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("setup_pin_skills_widget")
+                    ) { Text("⚡ স্কিল", maxLines = 1) }
+                    OutlinedButton(
+                        onClick = { actions.onPinWidget("bar") },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("setup_pin_bar_widget")
+                    ) { Text("🎙 বার", maxLines = 1) }
+                }
+            }
+        }
+
         // MCP Bridge (Muse) entry card
         val mcpSnap by McpBridgeClient.state.collectAsState()
         SetupItemCard(
@@ -504,4 +732,31 @@ private fun StatusDot(ready: Boolean) {
         tint = if (ready) PilotEmerald else PilotAmber,
         modifier = Modifier.size(22.dp)
     )
+}
+
+@Composable
+private fun SetupToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = PilotMuted)
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag)
+        )
+    }
 }

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="cat_heart"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile"
+        android:shortcutShortLabel="@string/shortcut_heart_short"
+        android:shortcutLongLabel="@string/shortcut_heart_long">
+        <intent
+            android:action="com.farid.divepilot.WIDGET_HEART"
+            android:targetPackage="com.farid.divepilot"
+            android:targetClass="com.farid.divepilot.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="cat_dance"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile"
+        android:shortcutShortLabel="@string/shortcut_dance_short"
+        android:shortcutLongLabel="@string/shortcut_dance_long">
+        <intent
+            android:action="com.farid.divepilot.WIDGET_DANCE"
+            android:targetPackage="com.farid.divepilot"
+            android:targetClass="com.farid.divepilot.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="quick_voice"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile"
+        android:shortcutShortLabel="@string/shortcut_voice_short"
+        android:shortcutLongLabel="@string/shortcut_voice_long">
+        <intent
+            android:action="com.farid.divepilot.QUICK_VOICE"
+            android:targetPackage="com.farid.divepilot"
+            android:targetClass="com.farid.divepilot.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="stop_all"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile"
+        android:shortcutShortLabel="@string/shortcut_stop_short"
+        android:shortcutLongLabel="@string/shortcut_stop_long">
+        <intent
+            android:action="com.farid.divepilot.WIDGET_STOP"
+            android:targetPackage="com.farid.divepilot"
+            android:targetClass="com.farid.divepilot.MainActivity" />
+    </shortcut>
+</shortcuts>

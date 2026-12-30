@@ -616,6 +616,36 @@ class Settings(context: Context) {
     var approveEveryTap: Boolean
         get() = prefs.getBoolean("approveEveryTap", false)
         set(v) = prefs.edit().putBoolean("approveEveryTap", v).apply()
+    var smoothCursorEnabled: Boolean
+        get() = prefs.getBoolean("smoothCursorEnabled", true)
+        set(v) = prefs.edit().putBoolean("smoothCursorEnabled", v).apply()
+    var hapticClickEnabled: Boolean
+        get() = prefs.getBoolean("hapticClickEnabled", true)
+        set(v) = prefs.edit().putBoolean("hapticClickEnabled", v).apply()
+    var mcpVisualOverlayEnabled: Boolean
+        get() = prefs.getBoolean("mcpVisualOverlayEnabled", true)
+        set(v) = prefs.edit().putBoolean("mcpVisualOverlayEnabled", v).apply()
+    var topPipOverlayEnabled: Boolean
+        get() = prefs.getBoolean("topPipOverlayEnabled", false)
+        set(v) = prefs.edit().putBoolean("topPipOverlayEnabled", v).apply()
+    var confirmCountdownEnabled: Boolean
+        get() = prefs.getBoolean("confirmCountdownEnabled", true)
+        set(v) = prefs.edit().putBoolean("confirmCountdownEnabled", v).apply()
+    var companionEnabled: Boolean
+        get() = prefs.getBoolean("companionEnabled", true)
+        set(v) = prefs.edit().putBoolean("companionEnabled", v).apply()
+    var companionSoundEnabled: Boolean
+        get() = prefs.getBoolean("companionSoundEnabled", true)
+        set(v) = prefs.edit().putBoolean("companionSoundEnabled", v).apply()
+    var companionRoamingEnabled: Boolean
+        get() = prefs.getBoolean("companionRoamingEnabled", false)
+        set(v) = prefs.edit().putBoolean("companionRoamingEnabled", v).apply()
+    var companionSkin: String
+        get() = prefs.getString("companionSkin", CompanionSkin.CAT.id) ?: CompanionSkin.CAT.id
+        set(v) = prefs.edit().putString("companionSkin", CompanionSkin.fromId(v).id).apply()
+    var companionShakeEnabled: Boolean
+        get() = prefs.getBoolean("companionShakeEnabled", false)
+        set(v) = prefs.edit().putBoolean("companionShakeEnabled", v).apply()
     var onboardingDone: Boolean
         get() = prefs.getBoolean("onboardingDone", false)
         set(v) = prefs.edit().putBoolean("onboardingDone", v).apply()

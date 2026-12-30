@@ -171,7 +171,10 @@ object McpBridgeClient {
             detail = reason,
             reconnectAttempt = 0
         )
-        activeAppCtx?.let { McpBridgeService.updateNotification(it, "অফলাইন", reason) }
+        activeAppCtx?.let {
+            McpBridgeService.updateNotification(it, "অফলাইন", reason)
+            DivePilotWidgets.refreshAll(it)
+        }
     }
 
     fun onTokenRotatedOrCleared() {
@@ -246,6 +249,7 @@ object McpBridgeClient {
                 )
                 activeAppCtx?.let {
                     McpBridgeService.updateNotification(it, "অনলাইন", "Muse-এর সাথে সংযুক্ত")
+                    DivePilotWidgets.refreshAll(it)
                 }
                 startHeartbeatAndWatchdog(gen, webSocket)
             }

@@ -15,6 +15,7 @@ android {
         versionCode = ciVersionCode
         versionName = ciVersionName
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        resourceConfigurations += listOf("en", "bn")
     }
     signingConfigs {
         create("debugConfig") {
@@ -54,7 +55,25 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
+    bundle {
+        language { enableSplit = true }
+        density { enableSplit = true }
+        abi { enableSplit = true }
+    }
+    packaging {
+        resources {
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "META-INF/*.kotlin_module",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/services/kotlin.*",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json"
+            )
+        }
+    }
 }
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")

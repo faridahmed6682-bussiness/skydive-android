@@ -67,6 +67,8 @@ fun DivePilotApp(
     isInPip: Boolean = false,
     onEnterPip: () -> Unit = {},
     onTogglePause: () -> Unit = {},
+    onToggleVoice: () -> Unit = {},
+    onOpenCommand: () -> Unit = {},
     onSendToMuseQuick: (String) -> Unit = {}
 ) {
     DivePilotTheme {
@@ -81,6 +83,8 @@ fun DivePilotApp(
             PipCompactScreen(
                 state = state,
                 onTogglePause = onTogglePause,
+                onToggleVoice = onToggleVoice,
+                onOpenCommand = onOpenCommand,
                 onStop = {
                     DisplayModeManager.setPaused(false)
                     WebRtcSessionController.stop()

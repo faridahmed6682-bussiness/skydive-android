@@ -39,7 +39,17 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts"/>
         </activity>
+        <activity
+            android:name=".CompanionTrampolineActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.DivePilot.Trampoline"/>
         <service android:name=".PilotAccessibilityService" android:exported="true"
             android:label="DivePilot tap/type"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
@@ -94,6 +104,23 @@
             <meta-data android:name="android.appwidget.provider"
                 android:resource="@xml/divepilot_widget_info"/>
         </receiver>
+        <receiver android:name=".LivingCatWidgetProvider" android:exported="true"
+            android:label="@string/cat_widget_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/living_cat_widget_info"/>
+        </receiver>
+        <receiver android:name=".QuickSkillsWidgetProvider" android:exported="true"
+            android:label="@string/skills_widget_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/quick_skills_widget_info"/>
+        </receiver>
+        <receiver android:name=".WidgetActionReceiver" android:exported="false"/>
         <receiver android:name=".ScheduledAutomationReceiver" android:exported="false"/>
         <receiver android:name=".BootRescheduleReceiver" android:exported="true">
             <intent-filter>

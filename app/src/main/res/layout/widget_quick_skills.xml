@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/skills_widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_background"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:padding="8dp">
+
+    <TextView
+        android:id="@+id/skill_btn_1"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_bg"
+        android:contentDescription="@string/widget_skill_desc"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="2"
+        android:padding="4dp"
+        android:text="✨ লাভ"
+        android:textColor="#E2E8F0"
+        android:textSize="11sp" />
+
+    <TextView
+        android:id="@+id/skill_btn_2"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_marginStart="5dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_bg"
+        android:contentDescription="@string/widget_skill_desc"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="2"
+        android:padding="4dp"
+        android:text="💃 নাচ"
+        android:textColor="#E2E8F0"
+        android:textSize="11sp" />
+
+    <TextView
+        android:id="@+id/skill_btn_3"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_marginStart="5dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_bg"
+        android:contentDescription="@string/widget_skill_desc"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="2"
+        android:padding="4dp"
+        android:text="🎵 গান"
+        android:textColor="#E2E8F0"
+        android:textSize="11sp" />
+
+    <TextView
+        android:id="@+id/skill_btn_bridge"
+        android:layout_width="48dp"
+        android:layout_height="match_parent"
+        android:layout_marginStart="5dp"
+        android:background="@drawable/widget_btn_bg"
+        android:contentDescription="@string/widget_bridge_desc"
+        android:gravity="center"
+        android:text="⚡"
+        android:textColor="#34D399"
+        android:textSize="16sp" />
+
+    <TextView
+        android:id="@+id/skill_btn_stop"
+        android:layout_width="52dp"
+        android:layout_height="match_parent"
+        android:layout_marginStart="5dp"
+        android:background="@drawable/widget_stop_bg"
+        android:contentDescription="@string/shortcut_stop_long"
+        android:gravity="center"
+        android:text="STOP"
+        android:textColor="#FFFFFF"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+</LinearLayout>

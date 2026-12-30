@@ -5,4 +5,10 @@
         <item name="android:statusBarColor">#251E2B</item>
         <item name="android:navigationBarColor">#251E2B</item>
     </style>
+    <style name="Theme.DivePilot.Trampoline" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

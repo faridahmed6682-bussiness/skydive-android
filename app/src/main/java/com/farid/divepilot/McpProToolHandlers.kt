@@ -184,8 +184,16 @@ object McpProToolHandlers {
             "recents" -> a11y.recents()
             else -> false
         }
-        if (ok) a11y.awaitUiEvent(beforeSeq, 650L)
-        Thread.sleep(150L)
+        if (ok) {
+            a11y.awaitQuietSettle(
+                sinceSeq = beforeSeq,
+                policy = AdaptiveSettlePolicy.forAction(
+                    action = if (key == "enter" || key == "search") "enter" else "tap",
+                    fastTier = false,
+                    browser = false
+                )
+            )
+        }
         val afterPkg = PilotAccessibilityService.currentPackage
         if (key == "home" || key == "recents" || (key == "back" && afterPkg != beforePkg)) {
             resetStuckBrake()
@@ -232,6 +240,7 @@ object McpProToolHandlers {
         val curPkg = PilotAccessibilityService.currentPackage
         val curAct = PilotAccessibilityService.currentActivity
         val skillCount = McpActionCache.listSkills(appCtx).size
+        val timing = McpTimingStats.snapshot()
 
         return JSONObject()
             .put("status", "success")
@@ -248,11 +257,15 @@ object McpProToolHandlers {
             .put("currentPackage", curPkg)
             .put("currentActivity", curAct)
             .put("cachedSkills", skillCount)
+            .put("timingLastMs", timing.lastMs)
+            .put("timingP50Ms", timing.p50Ms)
+            .put("timingLastTier", timing.lastTier)
+            .put("timingSummary", timing.summary)
             .put(
                 "message",
                 "Battery ${batteryPct}% (${if (charging) "charging" else "discharging"}), " +
                     "network=$networkType, screen=${if (screenOn) "on" else "off"}, " +
-                    "locked=$locked, a11y=$a11yReady, skills=$skillCount"
+                    "locked=$locked, a11y=$a11yReady, skills=$skillCount, ${timing.summary}"
             )
     }
 

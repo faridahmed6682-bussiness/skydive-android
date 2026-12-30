@@ -60,9 +60,15 @@ class PilotAccessibilityService : AccessibilityService() {
             if (pkg.isNotBlank() && pkg != packageName && pkg != "com.android.systemui") {
                 if (pkg != currentPackage) currentActivity = ""
                 currentPackage = pkg
+                val pwdFocused = try { event.isPassword || focusedIsPassword() } catch (_: Exception) { false }
+                SharedCompanionBus.updatePrivacy(pkg, focusedIsPassword = pwdFocused)
             }
         }
         val type = event?.eventType ?: 0
+        if (type == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+            val pwd = try { event?.isPassword == true || focusedIsPassword() } catch (_: Exception) { false }
+            SharedCompanionBus.updatePrivacy(currentPackage, focusedIsPassword = pwd)
+        }
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val evPkg = event?.packageName?.toString().orEmpty()
             val cls = event?.className?.toString().orEmpty()
@@ -115,6 +121,50 @@ class PilotAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Event-driven adaptive settle wait: stops waiting the moment UI changes settle quietly
+     * (saving 150-350ms vs fixed Thread.sleep on fast screens).
+     */
+    fun awaitQuietSettle(sinceSeq: Long, policy: SettlePolicy): SettleDecision {
+        val startMs = System.currentTimeMillis()
+        var lastSeq = sinceSeq
+        var lastChangeMs = startMs
+        var sawChange = uiChangeSeq.get() != sinceSeq
+        if (sawChange) {
+            lastSeq = uiChangeSeq.get()
+            lastChangeMs = startMs
+        }
+        while (true) {
+            val now = System.currentTimeMillis()
+            val curSeq = uiChangeSeq.get()
+            if (curSeq != lastSeq) {
+                lastSeq = curSeq
+                lastChangeMs = now
+                sawChange = true
+            }
+            val decision = AdaptiveSettlePolicy.decide(
+                policy = policy,
+                elapsedMs = now - startMs,
+                msSinceLastChange = now - lastChangeMs,
+                sawChange = sawChange
+            )
+            if (decision != SettleDecision.WAIT) return decision
+            val remCap = (policy.capMs - (now - startMs)).coerceAtLeast(1L)
+            val waitSlice = if (sawChange) {
+                (policy.quietMs - (now - lastChangeMs)).coerceIn(1L, remCap)
+            } else {
+                remCap.coerceAtMost(80L)
+            }
+            synchronized(uiChangeLock) {
+                if (uiChangeSeq.get() == lastSeq) {
+                    try { uiChangeLock.wait(waitSlice) } catch (_: InterruptedException) {
+                        return if (sawChange) SettleDecision.TIMED_OUT_CHANGED else SettleDecision.TIMED_OUT_NO_CHANGE
+                    }
+                }
+            }
+        }
+    }
+
     override fun onInterrupt() { /* user/system interrupted feedback */ }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
@@ -131,7 +181,7 @@ class PilotAccessibilityService : AccessibilityService() {
 
     fun tap(x: Float, y: Float, longPress: Boolean = false, onDone: (Boolean) -> Unit) {
         val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, if (longPress) 650 else 90)
+        val stroke = GestureDescription.StrokeDescription(path, 0, if (longPress) 650 else 48)
         val queued = dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(),
             object : GestureResultCallback() {
                 override fun onCompleted(g: GestureDescription?) = onDone(true)

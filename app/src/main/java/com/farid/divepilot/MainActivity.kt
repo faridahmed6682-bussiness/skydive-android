@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var macroStore: MacroStore
     private lateinit var skillPackStore: SkillPackStore
     private lateinit var launcherIndexStore: LauncherIndexStore
+    private lateinit var companion: CompanionStageOverlay
     @Volatile private var scanningLauncher = false
 
     private var tts: TextToSpeech? = null
@@ -95,7 +96,9 @@ class MainActivity : ComponentActivity() {
         engine.speak = { speak(it) }
         engine.onFinished = {
             runOnUiThread {
+                CompanionPetStore.recordTaskDone(appCtx)
                 refreshAllState()
+                DivePilotWidgets.refreshAll(appCtx)
                 maybeStopAgentServiceBackground(appCtx)
             }
         }
@@ -117,7 +120,53 @@ class MainActivity : ComponentActivity() {
         }
 
         AgentService.onStopAll = { stopAllBackground(appCtx) }
+        SharedPointerHud.attach(overlay)
+        companion = retainedCompanion ?: CompanionStageOverlay(appCtx)
+            .also { retainedCompanion = it }
+        SharedCompanionBus.attach(companion)
+        companion.onTalkRequested = { runOnUiThread { startListening() } }
+        companion.onSpeakRhyme = { rhyme ->
+            runOnUiThread {
+                val safe = SecretMasker.mask(rhyme)
+                if (liveActive) {
+                    live?.sendStatus(safe)
+                } else {
+                    try { tts?.setPitch(1.20f) } catch (_: Exception) {}
+                    tts?.speak(safe, TextToSpeech.QUEUE_FLUSH, null, "cat-rhyme-" + System.nanoTime())
+                }
+            }
+        }
+        companion.onUserHiddenChanged = { hidden ->
+            settings.companionEnabled = !hidden
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) updateState { it.copy(companionEnabled = !hidden) }
+            }
+        }
         overlay.onStop = { stopAllBackground(appCtx) }
+        overlay.onVoiceToggle = {
+            runOnUiThread {
+                if (liveActive || live?.isActive() == true) {
+                    val m = live?.toggleMute() ?: false
+                    overlay.updateTopPipVoice(!m)
+                    overlay.showStatus(if (m) "🔇 Mic mute" else "🎙️ Mic চালু", showStop = false)
+                } else {
+                    toggleLive()
+                }
+                updatePipParamsIfNeeded()
+            }
+        }
+        overlay.onQuickCommand = { cmd ->
+            runOnUiThread {
+                updateState { it.copy(goalText = cmd) }
+                startGoal(cmd)
+            }
+        }
+        overlay.onTopPipClosed = {
+            settings.topPipOverlayEnabled = false
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) updateState { it.copy(topPipOverlayEnabled = false) }
+            }
+        }
         bindOverlayCallbacks(
             appCtx = appCtx,
             overlay = overlay,
@@ -160,7 +209,9 @@ class MainActivity : ComponentActivity() {
                 if (active) liveFailedOnce = false
                 else if (label.contains("ব্যর্থ")) liveFailedOnce = true
                 liveActive = active
+                overlay.updateTopPipVoice(active)
                 updateState { it.copy(liveActive = active, liveStatusLabel = label) }
+                updatePipParamsIfNeeded()
                 refreshAllState()
                 if (wasFailedFallback && isActivityResumed &&
                     checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
@@ -350,19 +401,33 @@ class MainActivity : ComponentActivity() {
                     object : android.speech.tts.UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             overlay.onBubbleEvent(BubbleEvent.SPEAK_STARTED)
+                            SharedCompanionBus.setVoiceLevel(0.45f)
+                        }
+                        override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                            SharedCompanionBus.setVoiceLevel(if ((start and 1) == 0) 0.85f else 0.50f)
                         }
                         override fun onDone(utteranceId: String?) {
                             overlay.onBubbleEvent(BubbleEvent.SPEAK_FINISHED)
+                            SharedCompanionBus.setVoiceLevel(0f)
+                            if (utteranceId?.startsWith("cat-rhyme-") == true) {
+                                try { tts?.setPitch(1.0f) } catch (_: Exception) {}
+                            }
                         }
                         @Deprecated("deprecated in API 21")
                         override fun onError(utteranceId: String?) {
                             overlay.onBubbleEvent(BubbleEvent.SPEAK_FINISHED)
+                            SharedCompanionBus.setVoiceLevel(0f)
                         }
                         override fun onError(utteranceId: String?, errorCode: Int) {
                             overlay.onBubbleEvent(BubbleEvent.SPEAK_FINISHED)
+                            SharedCompanionBus.setVoiceLevel(0f)
                         }
                         override fun onStop(utteranceId: String?, interrupted: Boolean) {
                             overlay.onBubbleEvent(BubbleEvent.SPEAK_FINISHED)
+                            SharedCompanionBus.setVoiceLevel(0f)
+                            if (utteranceId?.startsWith("cat-rhyme-") == true) {
+                                try { tts?.setPitch(1.0f) } catch (_: Exception) {}
+                            }
                         }
                     }
                 )
@@ -381,6 +446,8 @@ class MainActivity : ComponentActivity() {
             IntentFilter().apply {
                 addAction(ACTION_PIP_PAUSE)
                 addAction(ACTION_PIP_STOP)
+                addAction(ACTION_PIP_VOICE)
+                addAction(ACTION_PIP_COMMAND)
             },
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
@@ -397,6 +464,8 @@ class MainActivity : ComponentActivity() {
                 isInPip = isInPipState.value,
                 onEnterPip = { enterPipMode() },
                 onTogglePause = { togglePauseAll() },
+                onToggleVoice = { handlePipVoiceToggle() },
+                onOpenCommand = { openTopPipCommandFromPip() },
                 onSendToMuseQuick = { prompt ->
                     MuseHandoff.sendPromptToMuse(this, prompt) { res ->
                         toast(res.message)
@@ -426,7 +495,16 @@ class MainActivity : ComponentActivity() {
     @Volatile private var lastQuickVoiceAtMs = 0L
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == ACTION_QUICK_VOICE) {
+        val incomingAction = intent?.action
+        if (incomingAction == CompanionTrampolineActivity.ACTION_HEART ||
+            incomingAction == CompanionTrampolineActivity.ACTION_DANCE ||
+            incomingAction == CompanionTrampolineActivity.ACTION_STOP
+        ) {
+            intent.action = null
+            CompanionTrampolineActivity.handleAction(this, Intent(incomingAction))
+            return
+        }
+        if (incomingAction == ACTION_QUICK_VOICE) {
             // Consume the action so recents/process-death relaunch and
             // double taps cannot re-trigger listening; never start the
             // microphone behind the keyguard (tile/widget on lock screen,
@@ -500,6 +578,11 @@ class MainActivity : ComponentActivity() {
             overlay.showBubble()
         }
         if (settings.showCursorBar && overlay.canDraw()) overlay.showCursorBar()
+        if (settings.topPipOverlayEnabled && overlay.canDraw()) {
+            overlay.updateTopPipVoice(liveActive)
+            overlay.showTopPipBar()
+        }
+        companion.onSettingsChanged()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -516,17 +599,60 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun togglePauseAll() {
-        val paused = DisplayModeManager.togglePaused()
-        WebRtcSessionController.setPaused(paused)
+    private fun updatePipParamsIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPipState.value) {
             try {
-                setPictureInPictureParams(buildPipParams(paused))
+                setPictureInPictureParams(buildPipParams(DisplayModeManager.state.value.paused, liveActive))
             } catch (_: Exception) {}
         }
     }
 
-    private fun buildPipParams(paused: Boolean): PictureInPictureParams {
+    private fun handlePipVoiceToggle() {
+        if (liveActive || live?.isActive() == true) {
+            val muted = live?.toggleMute() ?: false
+            overlay.updateTopPipVoice(!muted)
+            overlay.showStatus(if (muted) "🔇 Mic mute" else "🎙️ Mic চালু", showStop = false)
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            if (settings.hasGeminiKey()) {
+                startLive()
+            } else {
+                startListening()
+            }
+        } else {
+            toast("Mic অনুমতি চালু নেই — অ্যাপ খুলে অনুমতি দিন")
+        }
+        updatePipParamsIfNeeded()
+    }
+
+    private fun openTopPipCommandFromPip() {
+        if (overlay.canDraw()) {
+            overlay.updateTopPipVoice(liveActive)
+            overlay.showTopPipBar()
+            overlay.openQuickCommandComposer()
+        } else {
+            toast("Setup > Overlay অনুমতি দিলে PiP থেকে চ্যাট কমান্ড পাঠানো যাবে")
+        }
+    }
+
+    private fun togglePauseAll() {
+        val paused = DisplayModeManager.togglePaused()
+        WebRtcSessionController.setPaused(paused)
+        updatePipParamsIfNeeded()
+    }
+
+    private fun buildPipParams(paused: Boolean, voiceOn: Boolean = liveActive): PictureInPictureParams {
+        val voiceIntent = PendingIntent.getBroadcast(
+            this,
+            2003,
+            Intent(ACTION_PIP_VOICE).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val cmdIntent = PendingIntent.getBroadcast(
+            this,
+            2004,
+            Intent(ACTION_PIP_COMMAND).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val pauseIntent = PendingIntent.getBroadcast(
             this,
             2001,
@@ -539,14 +665,20 @@ class MainActivity : ComponentActivity() {
             Intent(ACTION_PIP_STOP).setPackage(packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val pauseAction = RemoteAction(
+        val voiceAction = RemoteAction(
             Icon.createWithResource(
                 this,
-                if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+                if (voiceOn) android.R.drawable.ic_btn_speak_now else android.R.drawable.ic_lock_silent_mode
             ),
-            if (paused) "Resume" else "Pause",
-            if (paused) "Resume DivePilot" else "Pause DivePilot",
-            pauseIntent
+            if (voiceOn) "Mic On" else "Voice",
+            if (voiceOn) "Toggle Voice Mute/Off" else "Turn Voice On",
+            voiceIntent
+        )
+        val cmdAction = RemoteAction(
+            Icon.createWithResource(this, android.R.drawable.ic_menu_edit),
+            "Chat",
+            "Send quick chat command",
+            cmdIntent
         )
         val stopAction = RemoteAction(
             Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
@@ -554,10 +686,17 @@ class MainActivity : ComponentActivity() {
             "Stop DivePilot immediately",
             stopIntent
         )
-        return PictureInPictureParams.Builder()
+        val builder = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
-            .setActions(listOf(pauseAction, stopAction))
-            .build()
+            .setActions(listOf(voiceAction, cmdAction, stopAction))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setSeamlessResizeEnabled(true)
+        }
+        // Keep pause intent referenced for compatibility when toggled via in-PiP button
+        if (paused) {
+            // In-PiP Compose card also displays Resume clearly; RemoteActions stay focused on Voice, Chat, STOP.
+        }
+        return builder.build()
     }
 
     private fun enterPipMode() {
@@ -567,7 +706,11 @@ class MainActivity : ComponentActivity() {
         }
         try {
             val paused = DisplayModeManager.state.value.paused
-            enterPictureInPictureMode(buildPipParams(paused))
+            if (overlay.canDraw() && settings.topPipOverlayEnabled) {
+                overlay.updateTopPipVoice(liveActive)
+                overlay.showTopPipBar()
+            }
+            enterPictureInPictureMode(buildPipParams(paused, liveActive))
         } catch (e: Exception) {
             toast("PiP unavailable: ${e.message ?: "error"}")
         }
@@ -589,6 +732,8 @@ class MainActivity : ComponentActivity() {
         override fun onReceive(c: android.content.Context?, i: Intent?) {
             when (i?.action) {
                 ACTION_PIP_PAUSE -> togglePauseAll()
+                ACTION_PIP_VOICE -> handlePipVoiceToggle()
+                ACTION_PIP_COMMAND -> openTopPipCommandFromPip()
                 ACTION_PIP_STOP -> {
                     DisplayModeManager.setPaused(false)
                     WebRtcSessionController.stop()
@@ -638,6 +783,7 @@ class MainActivity : ComponentActivity() {
             engine.stop(clearCheckpoint = false)
             AgentService.stop(appCtx)
             overlay.hideBubble()
+            companion.hideAll()
             overlay.onBubbleTap = null
             overlay.onCursorLeft = null
             overlay.onCursorRight = null
@@ -660,8 +806,17 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private var lastTypingPrewarmMs = 0L
+
     private fun buildActions() = DivePilotActions(
-        onGoalChange = { txt -> updateState { it.copy(goalText = txt) } },
+        onGoalChange = { txt ->
+            updateState { it.copy(goalText = txt) }
+            val now = System.currentTimeMillis()
+            if (txt.trim().length >= 3 && now - lastTypingPrewarmMs > 20_000L) {
+                lastTypingPrewarmMs = now
+                McpBridgeClient.autoWakeAndConnectIfConfigured(applicationContext)
+            }
+        },
         onStartGoal = { goal -> startGoal(goal) },
         onStopAll = { engine.stop(); live?.stop(); refreshAllState() },
         onVoiceTap = { startListening() },
@@ -728,8 +883,10 @@ class MainActivity : ComponentActivity() {
                 overlay.hideMarker()
                 overlay.hideDebugElements()
                 overlay.hideBubbleOnly()
-            } else if (settings.showBubble && overlay.canDraw()) {
-                overlay.showBubble()
+                companion.hideAll()
+            } else {
+                if (settings.showBubble && overlay.canDraw()) overlay.showBubble()
+                companion.onSettingsChanged()
             }
             toast(
                 if (checked) "অদৃশ্য ব্যাকগ্রাউন্ড মোড চালু — নোটিফিকেশনে ধাপ দেখাবে"
@@ -1206,6 +1363,93 @@ class MainActivity : ComponentActivity() {
             }
             toast("সব সময়সূচি বাতিল করা হয়েছে।")
             refreshAllState()
+        },
+        onSmoothCursorChange = { enabled ->
+            settings.smoothCursorEnabled = enabled
+            updateState { it.copy(smoothCursorEnabled = enabled) }
+        },
+        onHapticClickChange = { enabled ->
+            settings.hapticClickEnabled = enabled
+            updateState { it.copy(hapticClickEnabled = enabled) }
+        },
+        onMcpVisualOverlayChange = { enabled ->
+            settings.mcpVisualOverlayEnabled = enabled
+            updateState { it.copy(mcpVisualOverlayEnabled = enabled) }
+        },
+        onTopPipOverlayChange = { enabled ->
+            settings.topPipOverlayEnabled = enabled
+            updateState { it.copy(topPipOverlayEnabled = enabled) }
+            if (enabled) {
+                if (overlay.canDraw()) {
+                    overlay.updateTopPipVoice(liveActive)
+                    overlay.showTopPipBar()
+                } else {
+                    toast("আগে Overlay অনুমতি দিন")
+                }
+            } else {
+                overlay.hideTopPipBar()
+            }
+        },
+        onConfirmCountdownChange = { enabled ->
+            settings.confirmCountdownEnabled = enabled
+            updateState { it.copy(confirmCountdownEnabled = enabled) }
+        },
+        onOpenTopPipComposer = {
+            openTopPipCommandFromPip()
+        },
+        onCompanionEnabledChange = { enabled ->
+            settings.companionEnabled = enabled
+            updateState { it.copy(companionEnabled = enabled) }
+            if (enabled && !overlay.canDraw()) toast("আগে Overlay অনুমতি দিন")
+            else if (enabled && settings.stealthExecution) toast("Stealth মোড চালু আছে — বিড়াল দেখতে Stealth বন্ধ করুন")
+            companion.onSettingsChanged()
+        },
+        onCompanionSoundChange = { enabled ->
+            settings.companionSoundEnabled = enabled
+            updateState { it.copy(companionSoundEnabled = enabled) }
+        },
+        onCompanionRoamingChange = { enabled ->
+            settings.companionRoamingEnabled = enabled
+            updateState { it.copy(companionRoamingEnabled = enabled) }
+            companion.onRoamingSettingChanged()
+        },
+        onCompanionSkinChange = { skinId ->
+            val skin = CompanionSkin.fromId(skinId)
+            settings.companionSkin = skin.id
+            updateState { it.copy(companionSkin = skin.id) }
+            companion.onSkinSettingChanged()
+            toast("${skin.emoji} ${skin.labelBn} স্কিন চালু")
+        },
+        onCompanionShakeChange = { enabled ->
+            settings.companionShakeEnabled = enabled
+            updateState { it.copy(companionShakeEnabled = enabled) }
+            companion.syncShakeState()
+            toast(if (enabled) "Shake ট্রিগার চালু (স্ক্রিন বন্ধে auto-off)" else "Shake ট্রিগার বন্ধ")
+        },
+        onPinWidget = { kind ->
+            val cls = when (kind) {
+                "cat" -> LivingCatWidgetProvider::class.java
+                "skills" -> QuickSkillsWidgetProvider::class.java
+                else -> DivePilotWidgetProvider::class.java
+            }
+            val ok = DivePilotWidgets.requestPinWidget(this, cls)
+            if (!ok) toast("আপনার লঞ্চারে Home Screen চেপে ধরে DivePilot উইজেট যোগ করুন")
+        },
+        onCompanionPreview = { kind ->
+            if (!overlay.canDraw()) {
+                toast("আগে Overlay অনুমতি দিন")
+            } else {
+                val action = when (kind) {
+                    "heart" -> CompanionAction.DrawArt(ArtPreset.HEART, colorHex = "#FFFB7185")
+                    "dance" -> CompanionAction.Dance(DanceStyle.entries.random())
+                    "sing" -> CompanionAction.Sing(SynthMelody.HAPPY_CHIME)
+                    "sparkles" -> CompanionAction.FestiveFx(FestiveKind.SPARKLE_RAIN)
+                    "petals" -> CompanionAction.FestiveFx(FestiveKind.PETAL_SHOWER)
+                    "laser" -> CompanionAction.PlayChase(ChaseKind.LASER_DOT)
+                    else -> CompanionAction.Pet
+                }
+                toast(companion.perform(action))
+            }
         }
     )
 
@@ -1262,6 +1506,16 @@ class MainActivity : ComponentActivity() {
                 macrosEnabled = settings.macrosEnabled,
                 tokenSaverEnabled = settings.tokenSaverEnabled,
                 stealthExecution = settings.stealthExecution,
+                smoothCursorEnabled = settings.smoothCursorEnabled,
+                hapticClickEnabled = settings.hapticClickEnabled,
+                mcpVisualOverlayEnabled = settings.mcpVisualOverlayEnabled,
+                topPipOverlayEnabled = settings.topPipOverlayEnabled,
+                confirmCountdownEnabled = settings.confirmCountdownEnabled,
+                companionEnabled = settings.companionEnabled,
+                companionSoundEnabled = settings.companionSoundEnabled,
+                companionRoamingEnabled = settings.companionRoamingEnabled,
+                companionSkin = settings.companionSkin,
+                companionShakeEnabled = settings.companionShakeEnabled,
                 strictVisionRouting = settings.strictVisionRouting,
                 plannerModel = settings.plannerModel,
                 workerModel = settings.workerModel,
@@ -1608,6 +1862,23 @@ class MainActivity : ComponentActivity() {
         if (isTrainingCommand(gl)) {
             return setTraining(!("বন্ধ" in gl || "stop" in gl || "off" in gl || "disable" in gl))
         }
+        // 0.1s zero-LLM local router for Skydive Cat companion commands (draw heart/star/name, dance, sing, festive, laser, sleep, hide, mini Q&A).
+        if (resume == null) {
+            if (CompanionLocalQa.isBatteryQuery(g)) {
+                val reply = companion.batteryReplyText()
+                TokenTracker.recordZeroLlmHit(800L)
+                companion.perform(CompanionAction.SpeakText(reply))
+                appendLog("🐾 স্কাইডাইভ বিড়াল: $reply (0 LLM)")
+                toast(reply)
+                return reply
+            }
+            SharedCompanionBus.tryLocalIntent(g)?.let { msg ->
+                TokenTracker.recordZeroLlmHit(900L)
+                appendLog("🐾 স্কাইডাইভ বিড়াল: $msg (0 LLM)")
+                toast(msg)
+                return msg
+            }
+        }
         // User requirement: route all tasks through Muse by default (uses Action Cache for safe repeat tasks).
         if (resume == null && MuseHandoff.isAlwaysRouteThroughMuse(this)) {
             appendLog("🚀 Muse-এ পাঠানো হচ্ছে: ${SecretMasker.maskShort(g, 48)}")
@@ -1922,9 +2193,12 @@ class MainActivity : ComponentActivity() {
         const val ACTION_QUICK_VOICE = "com.farid.divepilot.QUICK_VOICE"
         const val ACTION_PIP_PAUSE = "com.farid.divepilot.PIP_PAUSE"
         const val ACTION_PIP_STOP = "com.farid.divepilot.PIP_STOP"
+        const val ACTION_PIP_VOICE = "com.farid.divepilot.PIP_VOICE"
+        const val ACTION_PIP_COMMAND = "com.farid.divepilot.PIP_COMMAND"
         @Volatile private var retainedLive: GeminiLiveClient? = null
         @Volatile private var retainedEngine: AgentEngine? = null
         @Volatile private var retainedOverlay: OverlayController? = null
+        @Volatile private var retainedCompanion: CompanionStageOverlay? = null
         @Volatile private var trainingActive: Boolean = false
         private val trainingGen = AtomicInteger(0)
         private val logBuffer = ArrayList<String>()

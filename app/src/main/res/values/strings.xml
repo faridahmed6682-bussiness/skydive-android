@@ -6,7 +6,24 @@
     <string name="quick_tile_ready">ভয়েস শুরু</string>
     <string name="quick_tile_running">চলছে…</string>
     <string name="quick_tile_setup">Setup বাকি</string>
-    <string name="widget_description">এক ট্যাপে DivePilot ভয়েস শুরু</string>
+    <string name="widget_description">এক ট্যাপে ভয়েস, বিড়াল আদর ও Bridge কন্ট্রোল</string>
+    <string name="cat_widget_title">স্কাইডাইভ বিড়াল</string>
+    <string name="cat_widget_desc">লিভিং বিড়াল উইজেট: লাভ আর্ট, নাচ, আদর ও ভয়েস</string>
+    <string name="skills_widget_title">DivePilot স্কিল বার</string>
+    <string name="skills_widget_desc">১-সেকেন্ড ফাস্ট স্কিল, Bridge টগল ও STOP বাটন</string>
+    <string name="widget_voice_desc">ভয়েস শুরু করুন</string>
+    <string name="widget_pet_desc">বিড়ালকে আদর দিন</string>
+    <string name="widget_feed_desc">মাছ খাওয়ান ও আদর দিন</string>
+    <string name="widget_bridge_desc">MCP Bridge চালু বা বন্ধ করুন</string>
+    <string name="widget_skill_desc">দ্রুত স্কিল চালান</string>
+    <string name="shortcut_heart_short">লাভ আর্ট</string>
+    <string name="shortcut_heart_long">হোম স্ক্রিনে লাভ আর্ট</string>
+    <string name="shortcut_dance_short">নাচাও</string>
+    <string name="shortcut_dance_long">স্কাইডাইভ বিড়াল নাচাও</string>
+    <string name="shortcut_voice_short">ভয়েস</string>
+    <string name="shortcut_voice_long">ভয়েস কমান্ড শুরু</string>
+    <string name="shortcut_stop_short">থামাও</string>
+    <string name="shortcut_stop_long">সব কাজ থামাও</string>
     <string name="ime_label">DivePilot Keyboard</string>
     <string name="ime_subtype_label">Bangla / English + AI Chat</string>
 </resources>
