@@ -67,8 +67,9 @@ object McpUiFormatter {
     }
 
     /**
-     * Pick the best matching element for `tap_by_text`.
-     * Preference order: exact match > word-boundary/contains match, interactive kind first.
+     * Pick the best matching element for `tap_by_text` / `wait_for_text`.
+     * Preference order: exact literal > literal contains > exact bilingual synonym > synonym contains,
+     * interactive kind first, shorter label first. Always skips `[REDACTED]` nodes.
      */
     fun findByText(
         nodes: List<IndexedUiNode>,
@@ -79,16 +80,15 @@ object McpUiFormatter {
         val needle = query.trim().lowercase()
         if (needle.isEmpty()) return null
         val interactiveKinds = setOf("btn", "button", "tab", "link", "input", "check", "switch", "item")
-        val matches = nodes.filter { node ->
-            val lbl = node.safeLabel.trim().lowercase()
-            if (lbl.isEmpty() || lbl.startsWith("[redacted]")) return@filter false
-            if (exact) lbl == needle else needle in lbl
+        val scored = nodes.mapNotNull { node ->
+            val score = McpBilingualMatcher.matchScore(node.safeLabel, needle, exact = exact)
+            if (score > 0) node to score else null
         }.sortedWith(
-            compareByDescending<IndexedUiNode> { it.safeLabel.trim().lowercase() == needle }
-                .thenByDescending { it.kind.lowercase() in interactiveKinds }
-                .thenBy { it.safeLabel.length }
+            compareByDescending<Pair<IndexedUiNode, Int>> { it.second }
+                .thenByDescending { it.first.kind.lowercase() in interactiveKinds }
+                .thenBy { it.first.safeLabel.length }
         )
-        if (matches.isEmpty()) return null
-        return matches[index.coerceIn(0, matches.lastIndex)]
+        if (scored.isEmpty()) return null
+        return scored[index.coerceIn(0, scored.lastIndex)].first
     }
 }

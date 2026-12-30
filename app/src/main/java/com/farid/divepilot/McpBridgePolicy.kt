@@ -14,6 +14,7 @@ object McpBridgePolicy {
     const val RECONNECT_BASE_MS = 2_000L
     const val RECONNECT_MAX_MS = 30_000L
     const val APPROVAL_TIMEOUT_MS = 90_000L
+    const val SESSION_APPROVAL_MS = 10 * 60_000L
     const val SCREENSHOT_MAX_WIDTH = 720
     const val SCREENSHOT_JPEG_QUALITY = 70
 
@@ -80,10 +81,15 @@ object McpBridgePolicy {
         "bank."
     )
 
-    private val bankingTitleWords = listOf(
-        "bkash", "nagad", "বিকাশ", "নগদ", "send money", "cash out", "make payment",
-        "bank transfer", "netbanking", "mobile banking", "pin enter", "enter pin",
-        "enter your pin", "পিন দিন", "টাকা পাঠান"
+    private val bankingTitleActionWords = listOf(
+        "send money", "cash out", "make payment", "bank transfer", "netbanking",
+        "mobile banking", "pin enter", "enter pin", "enter your pin", "পিন দিন", "টাকা পাঠান"
+    )
+
+    private val highRiskButtonWords = listOf(
+        "pay", "send money", "cash out", "transfer", "confirm", "delete", "uninstall",
+        "remove account", "factory reset", "deactivate", "পেমেন্ট", "টাকা পাঠান",
+        "ক্যাশ আউট", "মুছে", "আনইনস্টল", "নিশ্চিত"
     )
 
     private val sensitiveFieldWords = listOf(
@@ -182,21 +188,57 @@ object McpBridgePolicy {
         return screenshotBlockedPackageMarkers.any { it in low }
     }
 
-    /** True when the current app or screen looks like a banking/payment app. */
+    /** True when the current app or screen looks like a real banking/payment app (avoids false positives on ordinary articles mentioning bKash/Nagad). */
     fun isBankingOrPaymentApp(pkg: String, visibleLabels: Collection<String> = emptyList()): Boolean {
         val lowPkg = pkg.trim().lowercase()
         if (lowPkg.isNotEmpty() && bankingPackageMarkers.any { it in lowPkg }) return true
         if (visibleLabels.isNotEmpty()) {
             val joined = visibleLabels.joinToString(" ").lowercase()
-            if (bankingTitleWords.any { it in joined }) return true
+            if (bankingTitleActionWords.any { it in joined }) return true
         }
         return false
     }
 
+    /** True when tapping/typing targets an irreversible or financial action button. */
+    fun isHighRiskAction(label: String): Boolean {
+        val low = label.trim().lowercase()
+        if (low.isEmpty()) return false
+        return highRiskButtonWords.any { word ->
+            if (word.any { it.code >= 128 }) word in low
+            else Regex("(?<![a-z])" + Regex.escape(word) + "(?![a-z])").containsMatchIn(low)
+        }
+    }
+
+    /**
+     * Risk-tiered approval decision:
+     * - Harmless navigation in ordinary apps -> NO approval.
+     * - High-risk irreversible action button (Pay/Send Money/Cash Out/Transfer/Confirm/Delete) -> approval required unless session-approved (except financial payments).
+     * - Banking/payment app tap/type -> skipped if user granted a 10-minute session pass for non-final actions.
+     */
+    fun requiresApproval(
+        toolName: String,
+        pkg: String,
+        actionLabel: String,
+        visibleLabels: Collection<String> = emptyList(),
+        sessionApproved: Boolean = false
+    ): Boolean {
+        val isBank = isBankingOrPaymentApp(pkg, visibleLabels)
+        val highRiskBtn = isHighRiskAction(actionLabel)
+        if (!isBank && !highRiskBtn) return false
+        if (highRiskBtn && isBank) return true // Always confirm final Pay/Transfer/Confirm in bank apps.
+        if (sessionApproved && !highRiskBtn) return false
+        if (toolName == "type_text" && isBank) return !sessionApproved
+        return isBank || highRiskBtn
+    }
+
+    /** True when a screenshot block reason is a localized password/OTP box that can be safely black-box masked instead of blocked entirely. */
+    fun isMaskOnlyBlockReason(reason: String): Boolean =
+        reason == "blocked_password_screen" || reason == "blocked_otp_screen"
+
     /**
      * Strict screenshot block rule:
-     * - Password screen/field -> blocked
-     * - OTP screen/field -> blocked
+     * - Password screen/field -> blocked (or selectively box-masked if bounds exist)
+     * - OTP screen/field -> blocked (or selectively box-masked if bounds exist)
      * - bKash / Nagad -> blocked
      * - All other screens -> ALLOWED (returns null)
      */

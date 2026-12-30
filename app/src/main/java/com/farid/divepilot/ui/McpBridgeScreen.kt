@@ -3,6 +3,10 @@ package com.farid.divepilot.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings as AndroidSettings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -21,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
@@ -55,6 +60,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.farid.divepilot.McpApprovalCoordinator
 import com.farid.divepilot.McpApprovalRequest
 import com.farid.divepilot.McpBridgeClient
 import com.farid.divepilot.McpBridgePolicy
@@ -381,6 +387,127 @@ fun McpBridgeScreen(
                     },
                     testTag = "mcp_autowake_toggle"
                 )
+                val sessionCount by McpApprovalCoordinator.sessionCount.collectAsState()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("10m App Approvals", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = if (sessionCount > 0) "$sessionCount টি অ্যাপে ১০ মিনিটের অস্থায়ী অনুমতি চালু"
+                            else "কোনো অস্থায়ী অনুমতি চালু নেই",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            McpApprovalCoordinator.clearSessionApprovals()
+                            Toast.makeText(context, "সব অস্থায়ী অনুমতি বাতিল হয়েছে", Toast.LENGTH_SHORT).show()
+                        },
+                        enabled = sessionCount > 0,
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, CockpitBorder),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("mcp_clear_approvals_btn")
+                    ) {
+                        Text("Clear approvals", color = if (sessionCount > 0) PilotInk else PilotMuted)
+                    }
+                }
+            }
+        }
+
+        // One UI (Galaxy A07) Battery & Keep-Alive Health Card
+        val isUnrestricted = remember(context, snap.status) {
+            try {
+                context.getSystemService(PowerManager::class.java)
+                    ?.isIgnoringBatteryOptimizations(context.packageName) == true
+            } catch (_: Exception) {
+                false
+            }
+        }
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, if (isUnrestricted) PilotEmerald.copy(alpha = 0.45f) else PilotAmber.copy(alpha = 0.55f)),
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BatteryChargingFull,
+                        contentDescription = null,
+                        tint = if (isUnrestricted) PilotEmerald else PilotAmber,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = if (isUnrestricted) "Phone Health: Unrestricted" else "Phone Health: One UI may sleep app",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (isUnrestricted) PilotEmerald else PilotAmber
+                    )
+                }
+                Text(
+                    text = "Galaxy A07 (4GB) checklist:\n" +
+                        "• App info → Battery → Unrestricted\n" +
+                        "• Settings → Battery → Background limits → Never sleeping apps\n" +
+                        "• Recent Apps → Tap DivePilot icon → Keep open",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                context.startActivity(
+                                    Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "Could not open Battery settings", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, CockpitBorder),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("mcp_battery_settings_btn")
+                    ) {
+                        Text("Battery", color = PilotInk)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                context.startActivity(
+                                    Intent(
+                                        AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null)
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "Could not open App info", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, CockpitBorder),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("mcp_app_info_btn")
+                    ) {
+                        Text("App info", color = PilotInk)
+                    }
+                }
             }
         }
 
@@ -406,9 +533,10 @@ fun McpBridgeScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("নিরাপত্তা নিয়ম (সর্বদা চালু)", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "• Password, OTP, bKash ও Nagad screen/app-এ screenshot কখনো পাঠানো হবে না।\n" +
+                        "• bKash ও Nagad অ্যাপে screenshot সম্পূর্ণ বন্ধ।\n" +
+                            "• সাধারণ স্ক্রিনে Password/OTP input থাকলে শুধু ওই বক্স কালো করে ঢেকে বাকি স্ক্রিন পাঠানো হয় (বক্স না পেলে পুরো স্ক্রিন বন্ধ)।\n" +
                             "• ui_tree-তে password/OTP-র আসল লেখা যাবে না (শুধু label যাবে)।\n" +
-                            "• ব্যাংক/পেমেন্ট অ্যাপে tap বা type করার আগে ফোনে approval dialog আসবে (৯০ সেকেন্ডে জবাব না দিলে বাতিল)।\n" +
+                            "• সাধারণ নেভিগেশনে approval চায় না; ঝুঁকিপূর্ণ বাটন (Pay/Send/Cash Out/Confirm/Delete) ও ব্যাংক অ্যাপে approval চায় (১০ মি. session pass দেওয়া যায়, ৯০ সেকেন্ডে জবাব না দিলে বাতিল)।\n" +
                             "• Screenshot সর্বোচ্চ ~720px JPEG করে পাঠানো হয়।",
                         style = MaterialTheme.typography.bodySmall,
                         color = PilotMuted
@@ -475,7 +603,8 @@ private fun ToggleRow(
 fun McpApprovalDialog(
     request: McpApprovalRequest,
     onApprove: () -> Unit,
-    onDeny: () -> Unit
+    onDeny: () -> Unit,
+    onAllowSession: () -> Unit = onApprove
 ) {
     AlertDialog(
         onDismissRequest = onDeny,
@@ -488,13 +617,26 @@ fun McpApprovalDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(request.detail, style = MaterialTheme.typography.bodyMedium, color = PilotInk)
                 Text(
-                    "৯০ সেকেন্ডের মধ্যে জবাব না দিলে এটি স্বয়ংক্রিয়ভাবে বাতিল (deny) হবে।",
+                    "৯০ সেকেন্ডের মধ্যে জবাব না দিলে এটি স্বয়ংক্রিয়ভাবে বাতিল (deny) হবে। ব্যাংক অ্যাপে চূড়ান্ত Pay/Send/Confirm বাটনে সবসময় নতুন করে অনুমতি চাইবে।",
                     style = MaterialTheme.typography.bodySmall,
                     color = PilotMuted
                 )
+                if (request.pkg.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = onAllowSession,
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, PilotEmerald.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("mcp_approval_session_btn")
+                    ) {
+                        Text("এই অ্যাপ (১০ মি.)", color = PilotEmerald)
+                    }
+                }
             }
         },
         confirmButton = {
@@ -504,7 +646,7 @@ fun McpApprovalDialog(
                     .height(48.dp)
                     .testTag("mcp_approval_allow_btn")
             ) {
-                Text("অনুমতি দিন")
+                Text("একবার অনুমতি")
             }
         },
         dismissButton = {

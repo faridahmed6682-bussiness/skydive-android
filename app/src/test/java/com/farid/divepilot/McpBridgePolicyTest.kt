@@ -202,4 +202,121 @@ class McpBridgePolicyTest {
         val log = McpBridgePolicy.redactForLog("Connecting with Bearer $tok failed", tok)
         assertFalse(log.contains(tok))
     }
+
+    // ---- Smart false-positive fix, risk tiers, and selective masking ----
+
+    @Test
+    fun ordinaryAppsMentioningBkashOrNagadDoNotTriggerBankingApproval() {
+        assertFalse(
+            McpBridgePolicy.isBankingOrPaymentApp(
+                "com.facebook.katana",
+                listOf("News", "How to use bKash safely", "Comment")
+            )
+        )
+        assertFalse(
+            McpBridgePolicy.isBankingOrPaymentApp(
+                "com.google.android.youtube",
+                listOf("Nagad offer review", "Subscribe", "নগদ তথ্য")
+            )
+        )
+        assertTrue(
+            McpBridgePolicy.isBankingOrPaymentApp(
+                "com.android.chrome",
+                listOf("Send Money", "Enter PIN")
+            )
+        )
+        assertTrue(
+            McpBridgePolicy.isBankingOrPaymentApp("com.bKash.customerapp", listOf("Home"))
+        )
+    }
+
+    @Test
+    fun riskTieredRequiresApprovalAndSessionPassBehavior() {
+        // Harmless navigation in ordinary app -> never asks
+        assertFalse(
+            McpBridgePolicy.requiresApproval(
+                toolName = "tap",
+                pkg = "com.google.android.youtube",
+                actionLabel = "Search",
+                visibleLabels = listOf("Home", "Subscriptions"),
+                sessionApproved = false
+            )
+        )
+
+        // High-risk irreversible button in ordinary app -> always asks even if session-approved
+        assertTrue(
+            McpBridgePolicy.requiresApproval(
+                toolName = "tap",
+                pkg = "com.android.settings",
+                actionLabel = "Uninstall",
+                visibleLabels = listOf("App info"),
+                sessionApproved = false
+            )
+        )
+        assertTrue(
+            McpBridgePolicy.requiresApproval(
+                toolName = "tap",
+                pkg = "com.android.settings",
+                actionLabel = "Delete",
+                visibleLabels = listOf("Storage"),
+                sessionApproved = true
+            )
+        )
+
+        // Non-final tap in bank app -> asks before session pass, skipped during 10m pass
+        assertTrue(
+            McpBridgePolicy.requiresApproval(
+                toolName = "tap",
+                pkg = "com.bKash.customerapp",
+                actionLabel = "Statements",
+                visibleLabels = listOf("Home"),
+                sessionApproved = false
+            )
+        )
+        assertFalse(
+            McpBridgePolicy.requiresApproval(
+                toolName = "tap",
+                pkg = "com.bKash.customerapp",
+                actionLabel = "Statements",
+                visibleLabels = listOf("Home"),
+                sessionApproved = true
+            )
+        )
+
+        // Final financial buttons in bank app ALWAYS ask even with 10m session pass
+        for (btn in listOf("Pay", "Send Money", "Cash Out", "Transfer", "Confirm", "টাকা পাঠান", "নিশ্চিত")) {
+            assertTrue(
+                "Expected high-risk button '$btn' to match",
+                McpBridgePolicy.isHighRiskAction(btn)
+            )
+            assertTrue(
+                "Expected '$btn' in bank app to always require approval",
+                McpBridgePolicy.requiresApproval(
+                    toolName = "tap",
+                    pkg = "com.bKash.customerapp",
+                    actionLabel = btn,
+                    visibleLabels = listOf("Amount"),
+                    sessionApproved = true
+                )
+            )
+        }
+
+        // Typing in bank app respects 10m session pass
+        assertTrue(
+            McpBridgePolicy.requiresApproval("type_text", "com.dbbl.nexuspay", "Amount", emptyList(), sessionApproved = false)
+        )
+        assertFalse(
+            McpBridgePolicy.requiresApproval("type_text", "com.dbbl.nexuspay", "Amount", emptyList(), sessionApproved = true)
+        )
+    }
+
+    @Test
+    fun selectiveMaskingAppliesOnlyToLocalizedPasswordOrOtpReasons() {
+        assertTrue(McpBridgePolicy.isMaskOnlyBlockReason("blocked_password_screen"))
+        assertTrue(McpBridgePolicy.isMaskOnlyBlockReason("blocked_otp_screen"))
+        assertFalse(McpBridgePolicy.isMaskOnlyBlockReason("blocked_sensitive_app:com.bKash.customerapp"))
+        assertFalse(McpBridgePolicy.isMaskOnlyBlockReason("blocked_sensitive_app:com.konasl.nagad"))
+        assertFalse(McpBridgePolicy.isMaskOnlyBlockReason("blocked_sensitive_payment_screen"))
+        assertFalse(McpBridgePolicy.isMaskOnlyBlockReason("secure_or_black_screen"))
+    }
 }

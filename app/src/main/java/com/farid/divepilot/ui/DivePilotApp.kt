@@ -252,7 +252,13 @@ fun DivePilotApp(
             McpApprovalDialog(
                 request = req,
                 onApprove = { McpApprovalCoordinator.resolve(req.id, true) },
-                onDeny = { McpApprovalCoordinator.resolve(req.id, false) }
+                onDeny = { McpApprovalCoordinator.resolve(req.id, false) },
+                onAllowSession = {
+                    McpApprovalCoordinator.resolveDecision(
+                        req.id,
+                        McpApprovalCoordinator.ApprovalDecision.ALLOW_APP_10_MIN
+                    )
+                }
             )
         }
 

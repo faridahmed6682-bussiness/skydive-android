@@ -3,6 +3,10 @@ package com.farid.divepilot
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -14,7 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import android.net.Uri
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,19 +39,68 @@ data class McpApprovalRequest(
  * when overlay permission is granted. Auto-denies after 90 seconds.
  */
 object McpApprovalCoordinator {
+    enum class ApprovalDecision {
+        DENY,
+        ALLOW_ONCE,
+        ALLOW_APP_10_MIN
+    }
+
     private val _pending = MutableStateFlow<McpApprovalRequest?>(null)
     val pending: StateFlow<McpApprovalRequest?> = _pending.asStateFlow()
 
-    @Volatile
-    private var activeCallback: ((Boolean) -> Unit)? = null
+    private val sessionApprovals = ConcurrentHashMap<String, Long>()
+    private val _sessionCount = MutableStateFlow(0)
+    val sessionCount: StateFlow<Int> = _sessionCount.asStateFlow()
 
-    fun resolve(requestId: String, approved: Boolean) {
+    @Volatile
+    private var activeCallback: ((ApprovalDecision) -> Unit)? = null
+
+    private fun pruneExpired(nowMs: Long = System.currentTimeMillis()): Int {
+        val iter = sessionApprovals.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value <= nowMs) iter.remove()
+        }
+        val size = sessionApprovals.size
+        _sessionCount.value = size
+        return size
+    }
+
+    fun isSessionApproved(pkg: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val key = pkg.trim().lowercase()
+        if (key.isEmpty()) return false
+        pruneExpired(nowMs)
+        val exp = sessionApprovals[key] ?: return false
+        return exp > nowMs
+    }
+
+    fun grantSessionApproval(pkg: String, nowMs: Long = System.currentTimeMillis()) {
+        val key = pkg.trim().lowercase()
+        if (key.isEmpty()) return
+        sessionApprovals[key] = nowMs + McpBridgePolicy.SESSION_APPROVAL_MS
+        pruneExpired(nowMs)
+    }
+
+    fun activeSessionCount(nowMs: Long = System.currentTimeMillis()): Int = pruneExpired(nowMs)
+
+    fun clearSessionApprovals() {
+        sessionApprovals.clear()
+        _sessionCount.value = 0
+    }
+
+    fun resolveDecision(requestId: String, decision: ApprovalDecision) {
         val current = _pending.value
         if (current != null && current.id != requestId) return
+        if (decision == ApprovalDecision.ALLOW_APP_10_MIN && current != null) {
+            grantSessionApproval(current.pkg)
+        }
         val cb = activeCallback
         activeCallback = null
         _pending.value = null
-        cb?.invoke(approved)
+        cb?.invoke(decision)
+    }
+
+    fun resolve(requestId: String, approved: Boolean) {
+        resolveDecision(requestId, if (approved) ApprovalDecision.ALLOW_ONCE else ApprovalDecision.DENY)
     }
 
     fun requestApprovalBlocking(
@@ -60,13 +113,16 @@ object McpApprovalCoordinator {
     ): Boolean {
         val id = "mcp-appr-${System.nanoTime()}"
         val latch = CountDownLatch(1)
-        val decision = AtomicBoolean(false)
+        val allowed = AtomicBoolean(false)
         val finished = AtomicBoolean(false)
         val overlay = if (AndroidSettings.canDrawOverlays(context)) OverlayController(context.applicationContext) else null
 
-        val complete: (Boolean) -> Unit = { approved ->
+        val complete: (ApprovalDecision) -> Unit = { decision ->
             if (finished.compareAndSet(false, true)) {
-                decision.set(approved)
+                if (decision == ApprovalDecision.ALLOW_APP_10_MIN) {
+                    grantSessionApproval(pkg)
+                }
+                allowed.set(decision != ApprovalDecision.DENY)
                 if (_pending.value?.id == id) {
                     _pending.value = null
                 }
@@ -92,7 +148,9 @@ object McpApprovalCoordinator {
                 title = title,
                 detail = "${detail}\n(৯০ সেকেন্ডে জবাব না দিলে বাতিল হবে)",
                 modeBadge = "MCP Bridge",
-                onResult = { approved -> complete(approved) }
+                onResult = { approved ->
+                    complete(if (approved) ApprovalDecision.ALLOW_ONCE else ApprovalDecision.DENY)
+                }
             )
         }
 
@@ -102,10 +160,10 @@ object McpApprovalCoordinator {
             false
         }
         if (!answered || McpBridgePolicy.approvalTimedOut(startedAt, System.currentTimeMillis())) {
-            complete(false)
+            complete(ApprovalDecision.DENY)
             return false
         }
-        return decision.get()
+        return allowed.get()
     }
 }
 
@@ -221,6 +279,26 @@ class McpBridgeToolExecutor(private val context: Context) {
                 "scroll_until_text" -> execScrollUntilText(args)
                 "open_app" -> execOpenApp(args)
                 "open_url" -> execOpenUrl(args)
+                "open_settings_panel" -> McpProToolHandlers.execOpenSettingsPanel(
+                    appCtx = appCtx,
+                    args = args,
+                    resetStuckBrake = { stuckBrake.reset() },
+                    attachObserve = { target, a11y, a, bp, bl -> attachAutoObserve(target, a11y, a, bp, bl) }
+                )
+                "list_apps" -> McpProToolHandlers.execListApps(appCtx, args)
+                "wait_for_text" -> McpProToolHandlers.execWaitForText(
+                    args = args,
+                    indexScreen = { a11y, lim -> indexScreenElements(a11y, lim).first },
+                    attachObserve = { target, a11y, a, bp, bl -> attachAutoObserve(target, a11y, a, bp, bl) }
+                )
+                "press_key" -> McpProToolHandlers.execPressKey(
+                    args = args,
+                    resetStuckBrake = { stuckBrake.reset() },
+                    attachObserve = { target, a11y, a, bp, bl -> attachAutoObserve(target, a11y, a, bp, bl) }
+                )
+                "device_status" -> McpProToolHandlers.execDeviceStatus(appCtx)
+                "list_skills" -> McpProToolHandlers.execListSkills(appCtx, args)
+                "run_skill" -> McpProToolHandlers.execRunSkill(appCtx, args, this)
                 "press_back" -> execPressBack(args)
                 "press_home" -> execPressHome(args)
                 "batch_actions" -> execBatchActions(args)
@@ -240,7 +318,7 @@ class McpBridgeToolExecutor(private val context: Context) {
         val succeeded = result.optString("status") == "success" &&
             !result.optBoolean("blocked", false) &&
             !result.optBoolean("denied", false)
-        if (toolName != "batch_actions") {
+        if (toolName !in setOf("batch_actions", "run_skill", "list_skills", "list_apps", "device_status", "wait_for_text")) {
             McpActionCache.recordSemanticStep(
                 context = appCtx,
                 toolName = toolName,
@@ -292,11 +370,15 @@ class McpBridgeToolExecutor(private val context: Context) {
             .put("message", "Waited ${ms}ms")
     }
 
-    private fun detectSensitiveState(a11y: PilotAccessibilityService): Triple<Boolean, Boolean, List<String>> {
+    private fun detectSensitiveState(
+        a11y: PilotAccessibilityService,
+        preFetchedSignals: List<HandoffNodeSignal>? = null
+    ): Triple<Boolean, Boolean, List<String>> {
         val focusedSensitive = try { a11y.focusedIsPassword() } catch (_: Exception) { false }
-        val signals = try { a11y.handoffSignals(100) } catch (_: Exception) { emptyList() }
+        val signals = preFetchedSignals ?: try { a11y.handoffSignals(100) } catch (_: Exception) { emptyList() }
         val hasPassword = focusedSensitive || signals.any { it.isPassword }
         val hasOtp = signals.any { s ->
+            if (!s.isEditable) return@any false
             val low = s.haystack()
             "otp" in low || "ওটিপি" in low || "verification code" in low || "one-time" in low || "sms code" in low
         } || HandoffDetector.looksLikeSplitOtp(signals)
@@ -476,8 +558,13 @@ class McpBridgeToolExecutor(private val context: Context) {
     private fun execScreenshot(): JSONObject {
         val a11y = PilotAccessibilityService.instance
         val pkg = PilotAccessibilityService.currentPackage
+        val signals = if (a11y != null) {
+            try { a11y.handoffSignals(100) } catch (_: Exception) { emptyList() }
+        } else {
+            emptyList()
+        }
         val (hasPassword, hasOtp, labels) = if (a11y != null) {
-            detectSensitiveState(a11y)
+            detectSensitiveState(a11y, signals)
         } else {
             Triple(false, false, emptyList())
         }
@@ -488,7 +575,8 @@ class McpBridgeToolExecutor(private val context: Context) {
             hasOtpSignal = hasOtp,
             visibleLabels = labels
         )
-        if (blockReason != null) {
+        val needsMasking = blockReason != null && McpBridgePolicy.isMaskOnlyBlockReason(blockReason)
+        if (blockReason != null && !needsMasking) {
             return JSONObject()
                 .put("status", "failed")
                 .put("tool", "screenshot")
@@ -496,6 +584,31 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("reason", blockReason)
                 .put("package", pkg)
                 .put("message", "Screenshot blocked for privacy/security ($blockReason)")
+        }
+
+        val isSplitOtp = needsMasking && HandoffDetector.looksLikeSplitOtp(signals)
+        // HandoffNodeSignal bounds are normalized 0..1000 screen coordinates.
+        val maskBoxes = if (needsMasking) {
+            signals.filter { s ->
+                val validBounds = s.right > s.left && s.bottom > s.top
+                val sensitiveInput = s.isPassword ||
+                    (s.isEditable && McpBridgePolicy.isSensitiveLabelOrHint(s.haystack())) ||
+                    (isSplitOtp && s.isEditable && s.width in 18..150 && s.height in 24..160 &&
+                        (s.maxTextLength == 1 || s.maxTextLength == 2 || s.width <= 110))
+                validBounds && sensitiveInput
+            }
+        } else {
+            emptyList()
+        }
+        // Fail closed when sensitive password/OTP state has no locatable bounding box to redact.
+        if (needsMasking && maskBoxes.isEmpty()) {
+            return JSONObject()
+                .put("status", "failed")
+                .put("tool", "screenshot")
+                .put("blocked", true)
+                .put("reason", "${blockReason}_no_bounds")
+                .put("package", pkg)
+                .put("message", "Screenshot blocked because sensitive input bounds could not be isolated")
         }
 
         val rawBmp: Bitmap? = try {
@@ -513,6 +626,7 @@ class McpBridgeToolExecutor(private val context: Context) {
         }
 
         var scaled: Bitmap? = null
+        var redactedBmp: Bitmap? = null
         return try {
             if (ModelClient.isNearBlack(rawBmp)) {
                 return JSONObject()
@@ -526,11 +640,37 @@ class McpBridgeToolExecutor(private val context: Context) {
             val targetW = rawBmp.width.coerceAtMost(McpBridgePolicy.SCREENSHOT_MAX_WIDTH)
             val targetH = ((rawBmp.height.toLong() * targetW) / rawBmp.width.coerceAtLeast(1))
                 .toInt().coerceAtLeast(1)
-            val outBmp = if (rawBmp.width > targetW) {
+            val baseBmp = if (rawBmp.width > targetW) {
                 Bitmap.createScaledBitmap(rawBmp, targetW, targetH, true).also { scaled = it }
             } else {
                 rawBmp
             }
+            val outBmp = if (needsMasking) {
+                val mutable = baseBmp.copy(Bitmap.Config.ARGB_8888, true)
+                redactedBmp = mutable
+                val canvas = Canvas(mutable)
+                val paint = Paint().apply {
+                    color = Color.BLACK
+                    style = Paint.Style.FILL
+                    isAntiAlias = false
+                }
+                val outW = mutable.width.toFloat()
+                val outH = mutable.height.toFloat()
+                val padPx = 8f
+                for (box in maskBoxes) {
+                    val leftPx = (box.left * outW / 1000f - padPx).coerceAtLeast(0f)
+                    val topPx = (box.top * outH / 1000f - padPx).coerceAtLeast(0f)
+                    val rightPx = (box.right * outW / 1000f + padPx).coerceAtMost(outW)
+                    val bottomPx = (box.bottom * outH / 1000f + padPx).coerceAtMost(outH)
+                    if (rightPx > leftPx && bottomPx > topPx) {
+                        canvas.drawRect(leftPx, topPx, rightPx, bottomPx, paint)
+                    }
+                }
+                mutable
+            } else {
+                baseBmp
+            }
+
             val bos = ByteArrayOutputStream(48 * 1024)
             outBmp.compress(Bitmap.CompressFormat.JPEG, McpBridgePolicy.SCREENSHOT_JPEG_QUALITY, bos)
             val jpegBytes = bos.toByteArray()
@@ -544,9 +684,19 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("width", outBmp.width)
                 .put("height", outBmp.height)
                 .put("sizeBytes", jpegBytes.size)
+                .put("redacted", needsMasking)
+                .put("redactedBoxes", maskBoxes.size)
                 .put("imageBase64", b64)
-                .put("message", "Captured ${outBmp.width}x${outBmp.height} JPEG (${jpegBytes.size / 1024} KB)")
+                .put(
+                    "message",
+                    if (needsMasking) {
+                        "Captured ${outBmp.width}x${outBmp.height} JPEG with ${maskBoxes.size} sensitive box(es) blacked out"
+                    } else {
+                        "Captured ${outBmp.width}x${outBmp.height} JPEG (${jpegBytes.size / 1024} KB)"
+                    }
+                )
         } finally {
+            try { redactedBmp?.recycle() } catch (_: Exception) {}
             try { scaled?.recycle() } catch (_: Exception) {}
             try { rawBmp.recycle() } catch (_: Exception) {}
         }
@@ -593,14 +743,24 @@ class McpBridgeToolExecutor(private val context: Context) {
     private fun requireApprovalIfBanking(
         toolName: String,
         pkg: String,
+        actionLabel: String,
         labels: List<String>,
         detail: String
     ): Boolean {
-        if (!McpBridgePolicy.isBankingOrPaymentApp(pkg, labels)) return true
+        val sessionApproved = McpApprovalCoordinator.isSessionApproved(pkg)
+        if (!McpBridgePolicy.requiresApproval(toolName, pkg, actionLabel, labels, sessionApproved)) {
+            return true
+        }
+        val isBank = McpBridgePolicy.isBankingOrPaymentApp(pkg, labels)
+        val title = if (isBank) {
+            "ব্যাংক/পেমেন্ট অ্যাপে দূরবর্তী $toolName"
+        } else {
+            "সংবেদনশীল অ্যাকশন ($toolName)"
+        }
         return McpApprovalCoordinator.requestApprovalBlocking(
             context = appCtx,
             toolName = toolName,
-            title = "ব্যাংক/পেমেন্ট অ্যাপে দূরবর্তী $toolName",
+            title = title,
             detail = "App: $pkg\n$detail",
             pkg = pkg,
             timeoutMs = McpBridgePolicy.APPROVAL_TIMEOUT_MS
@@ -626,12 +786,12 @@ class McpBridgeToolExecutor(private val context: Context) {
         }
         val labels = listOf(label) + beforeLabels
 
-        if (!requireApprovalIfBanking(toolName, beforePkg, labels, "Tap at ($px, $py) ${label.take(40)}")) {
+        if (!requireApprovalIfBanking(toolName, beforePkg, label, labels, "Tap at ($px, $py) ${label.take(40)}")) {
             return JSONObject()
                 .put("status", "failed")
                 .put("tool", toolName)
                 .put("denied", true)
-                .put("message", "User denied or approval timed out (90s) for banking/payment app")
+                .put("message", "User denied or approval timed out (90s) for sensitive action")
         }
 
         // Capture a safe semantic locator if not already populated by caller.
@@ -846,12 +1006,12 @@ class McpBridgeToolExecutor(private val context: Context) {
         }
 
         val maskedPreview = SecretMasker.maskShort(text, 40)
-        if (!requireApprovalIfBanking("type_text", beforePkg, labels, "Type text: $maskedPreview")) {
+        if (!requireApprovalIfBanking("type_text", beforePkg, resolved?.third.orEmpty(), labels, "Type text: $maskedPreview")) {
             return JSONObject()
                 .put("status", "failed")
                 .put("tool", "type_text")
                 .put("denied", true)
-                .put("message", "User denied or approval timed out (90s) for banking/payment app")
+                .put("message", "User denied or approval timed out (90s) for sensitive action")
         }
 
         val beforeSeq = a11y.currentUiSeq()
@@ -1085,7 +1245,8 @@ class McpBridgeToolExecutor(private val context: Context) {
 
         val allowedBatchTools = setOf(
             "tap", "tap_id", "tap_by_text", "type_text", "swipe", "scroll_until_text",
-            "open_app", "open_url", "press_back", "press_home", "wait"
+            "wait_for_text", "press_key", "open_app", "open_url", "open_settings_panel",
+            "press_back", "press_home", "wait"
         )
         val results = JSONArray()
         var aborted = false

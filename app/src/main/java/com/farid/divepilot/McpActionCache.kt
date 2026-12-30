@@ -255,6 +255,11 @@ object McpActionCachePolicy {
 
             if (wantLbl.isNotEmpty() && nodeLbl == wantLbl) score += 80
             else if (wantLbl.length >= 2 && nodeLbl.contains(wantLbl)) score += 45
+            else if (wantLbl.isNotEmpty()) {
+                val bi = McpBilingualMatcher.matchScore(nodeLbl, wantLbl, exact = false)
+                if (bi == 2) score += 65
+                else if (bi == 1) score += 35
+            }
 
             if (wantZone.isNotEmpty() && nodeZone == wantZone) score += 25
             if (wantKind.isNotEmpty() && n.kind.trim().lowercase() == wantKind) score += 15
@@ -604,6 +609,27 @@ object McpActionCache {
     }
 
     fun count(context: Context): Int = loadPlans(context).size
+
+    /** Expose non-expired cached plans as reusable MCP skills. */
+    fun listSkills(context: Context, maxItems: Int = SkillMatchPolicy.MAX_SKILLS_RETURNED): List<CachedActionPlan> {
+        return loadPlans(context).filter { plan ->
+            val openedPkg = plan.steps.firstOrNull { it.tool == "open_app" }?.let { s ->
+                try { JSONObject(s.argsJson).optString("package_name", "") } catch (_: Exception) { "" }
+            }.orEmpty()
+            val targetPkg = openedPkg.ifBlank { plan.startPkg }
+            val curVer = if (targetPkg.isNotBlank()) readAppVersionCode(context, targetPkg) else 0L
+            !McpActionCachePolicy.shouldExpire(plan, curVer)
+        }.take(maxItems.coerceIn(1, 50))
+    }
+
+    /** Find a skill by exact key first, then by normalized prompt or `{query}` template match. */
+    fun findSkill(context: Context, keyOrPrompt: String, startPkg: String = ""): LookupResult? {
+        val needle = keyOrPrompt.trim()
+        if (needle.isEmpty()) return null
+        val active = listSkills(context, 50)
+        active.firstOrNull { it.key == needle }?.let { return LookupResult(it) }
+        return lookupMatch(context, needle, startPkg)
+    }
 
     fun clear(context: Context) {
         synchronized(lock) {
