@@ -14,9 +14,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import android.net.Uri
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class McpApprovalRequest(
     val id: String,
@@ -136,6 +138,52 @@ class McpBridgeToolExecutor(private val context: Context) {
     @Volatile
     private var lastObservedLabels: List<String> = emptyList()
 
+    private val screenVersion = AtomicLong(1L)
+
+    @Volatile
+    private var lastVersionSig: String = ""
+
+    private val stuckBrake = StuckLoopBrake(StuckLoopBrake.DEFAULT_THRESHOLD)
+
+    private fun currentScreenVersion(pkg: String, labels: List<String>): Long {
+        val sig = "${pkg.trim().lowercase()}::${labels.joinToString("|").hashCode()}"
+        if (lastVersionSig.isEmpty()) {
+            lastVersionSig = sig
+        } else if (lastVersionSig != sig) {
+            lastVersionSig = sig
+            screenVersion.incrementAndGet()
+        }
+        return screenVersion.get()
+    }
+
+    private fun checkScreenFreshness(
+        a11y: PilotAccessibilityService,
+        toolName: String,
+        args: JSONObject
+    ): JSONObject? {
+        if (!args.has("screen_version")) return null
+        val expected = args.optLong("screen_version", -1L)
+        if (expected <= 0L) return null
+        val curPkg = PilotAccessibilityService.currentPackage
+        val curLabels = a11y.screenElements(40).map { it.label }.filter { it.isNotBlank() }
+        val curVersion = currentScreenVersion(curPkg, curLabels)
+        val check = ScreenVersionGuard.checkFreshness(expected, curVersion, toolName)
+        if (check.ok) return null
+        return attachAutoObserve(
+            JSONObject()
+                .put("status", "stale")
+                .put("tool", toolName)
+                .put("staleScreen", true)
+                .put("expectedScreenVersion", expected)
+                .put("currentScreenVersion", curVersion)
+                .put("message", check.message),
+            a11y,
+            JSONObject().put("observe", true),
+            curPkg,
+            lastObservedLabels
+        )
+    }
+
     fun execute(toolName: String, args: JSONObject): JSONObject {
         val result = try {
             when (toolName) {
@@ -149,7 +197,9 @@ class McpBridgeToolExecutor(private val context: Context) {
                 "tap_by_text" -> execTapByText(args)
                 "type_text" -> execTypeText(args)
                 "swipe" -> execSwipe(args)
+                "scroll_until_text" -> execScrollUntilText(args)
                 "open_app" -> execOpenApp(args)
+                "open_url" -> execOpenUrl(args)
                 "press_back" -> execPressBack(args)
                 "press_home" -> execPressHome(args)
                 "batch_actions" -> execBatchActions(args)
@@ -295,8 +345,11 @@ class McpBridgeToolExecutor(private val context: Context) {
         val sensitive = McpBridgePolicy.isBlockedScreenshotPackage(afterPkg) || hasPassword || hasOtp
         lastObservedPkg = afterPkg
         lastObservedLabels = afterLabels
+        val ver = currentScreenVersion(afterPkg, afterLabels)
 
         return JSONObject()
+            .put("status", "success")
+            .put("screenVersion", ver)
             .put("package", afterPkg)
             .put("activity", PilotAccessibilityService.currentActivity)
             .put("count", indexed.size)
@@ -377,9 +430,11 @@ class McpBridgeToolExecutor(private val context: Context) {
             }
         }
 
+        val ver = currentScreenVersion(afterPkg, afterLabels)
         return JSONObject()
             .put("status", "success")
             .put("tool", "ui_tree")
+            .put("screenVersion", ver)
             .put("package", afterPkg)
             .put("activity", PilotAccessibilityService.currentActivity)
             .put("screenWidth", w)
@@ -389,7 +444,7 @@ class McpBridgeToolExecutor(private val context: Context) {
             .put("compactText", McpUiFormatter.toCompactText(indexed, McpUiFormatter.MAX_COMPACT_LINES))
             .put("elements", arr)
             .put("redactedFields", redactedInputs)
-            .put("message", "Returned ${arr.length()} UI elements with short IDs (e1..e${arr.length()}); sensitive values redacted")
+            .put("message", "Returned ${arr.length()} UI elements (screenVersion=$ver); sensitive values redacted")
     }
 
     private fun execScreenshot(): JSONObject {
@@ -563,18 +618,20 @@ class McpBridgeToolExecutor(private val context: Context) {
         val afterPkg = PilotAccessibilityService.currentPackage
         val afterSeq = a11y.currentUiSeq()
         val afterSnap = a11y.screenSnapshot(80)
+        val stuck = stuckBrake.recordAndCheck(afterPkg, afterSnap)
         val verify = McpBridgePolicy.evaluateActionResult(
             dispatched, beforePkg, afterPkg, beforeSnap, afterSnap, beforeSeq, afterSeq, toolName
         )
         val out = JSONObject()
-            .put("status", verify.status)
+            .put("status", if (stuck) "stuck" else verify.status)
             .put("tool", toolName)
             .put("screenChanged", verify.screenChanged)
+            .put("stuckLoop", stuck)
             .put("x", px)
             .put("y", py)
             .put("label", SecretMasker.mask(label.take(60)))
             .put("package", afterPkg)
-            .put("message", verify.message)
+            .put("message", if (stuck) StuckLoopBrake.STUCK_MESSAGE_BN else verify.message)
         for ((k, v) in extraFields) out.put(k, v)
         return attachAutoObserve(out, a11y, args, beforePkg, beforeLabels)
     }
@@ -585,6 +642,8 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("status", "failed")
                 .put("tool", "tap")
                 .put("error", "Accessibility service is not enabled")
+
+        checkScreenFreshness(a11y, "tap", args)?.let { return it }
 
         val resolved = resolveCoords(a11y, args)
             ?: return JSONObject()
@@ -602,6 +661,8 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("status", "failed")
                 .put("tool", "tap_id")
                 .put("error", "Accessibility service is not enabled")
+
+        checkScreenFreshness(a11y, "tap_id", args)?.let { return it }
 
         val id = args.optString("id", "").ifBlank { args.optString("element_id", "") }.trim()
         if (id.isEmpty()) {
@@ -626,6 +687,8 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("status", "failed")
                 .put("tool", "tap_by_text")
                 .put("error", "Accessibility service is not enabled")
+
+        checkScreenFreshness(a11y, "tap_by_text", args)?.let { return it }
 
         val query = args.optString("text", "").trim()
         if (query.isEmpty()) {
@@ -669,6 +732,8 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("status", "failed")
                 .put("tool", "type_text")
                 .put("error", "Accessibility service is not enabled")
+
+        checkScreenFreshness(a11y, "type_text", args)?.let { return it }
 
         val text = args.optString("text", "")
         if (text.isEmpty()) {
@@ -929,8 +994,8 @@ class McpBridgeToolExecutor(private val context: Context) {
         val beforeLabels = lastIndexedNodes.map { it.safeLabel }
 
         val allowedBatchTools = setOf(
-            "tap", "tap_id", "tap_by_text", "type_text", "swipe",
-            "open_app", "press_back", "press_home", "wait"
+            "tap", "tap_id", "tap_by_text", "type_text", "swipe", "scroll_until_text",
+            "open_app", "open_url", "press_back", "press_home", "wait"
         )
         val results = JSONArray()
         var aborted = false
@@ -969,10 +1034,12 @@ class McpBridgeToolExecutor(private val context: Context) {
             )
             val blocked = stepRes.optBoolean("blocked", false)
             val denied = stepRes.optBoolean("denied", false)
+            val stale = stepRes.optBoolean("staleScreen", false)
+            val stuck = stepRes.optBoolean("stuckLoop", false)
             val failed = stepRes.optString("status") == "failed"
 
-            if (blocked || denied) {
-                overallStatus = "failed"
+            if (blocked || denied || stale || stuck) {
+                overallStatus = if (stuck) "stuck" else if (stale) "stale" else "failed"
                 aborted = true
                 break
             }
@@ -999,6 +1066,141 @@ class McpBridgeToolExecutor(private val context: Context) {
             out.put("uiSummary", buildUiSummary(a11y, beforePkg, beforeLabels, limit = 80))
         }
         return out
+    }
+
+    /**
+     * Fast-path tool: scroll on-device until target text appears (max 10 scrolls).
+     * Stops early if scrolling reaches the end of the page (unchanged snapshot).
+     */
+    private fun execScrollUntilText(args: JSONObject): JSONObject {
+        val a11y = PilotAccessibilityService.instance
+            ?: return JSONObject()
+                .put("status", "failed")
+                .put("tool", "scroll_until_text")
+                .put("error", "Accessibility service is not enabled")
+
+        val query = args.optString("text", "").trim()
+        if (query.isEmpty()) {
+            return JSONObject()
+                .put("status", "failed")
+                .put("tool", "scroll_until_text")
+                .put("error", "text is required")
+        }
+        val exact = args.optBoolean("exact", false)
+        val direction = args.optString("direction", "up").trim().lowercase().let {
+            if (it in setOf("up", "down", "left", "right")) it else "up"
+        }
+        val maxScrolls = args.optInt("max_scrolls", 6).coerceIn(1, 10)
+        val tapWhenFound = args.optBoolean("tap_when_found", false)
+        val beforePkg = PilotAccessibilityService.currentPackage
+        val beforeLabels = lastIndexedNodes.map { it.safeLabel }
+        val (w, h) = a11y.realScreenSize()
+
+        val coords = when (direction) {
+            "down" -> listOf(w * 0.5f, h * 0.25f, w * 0.5f, h * 0.78f)
+            "left" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
+            "right" -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
+            else -> listOf(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.25f)
+        }
+
+        var scrollsDone = 0
+        var lastSnap = ""
+        var sameCount = 0
+
+        for (attempt in 0..maxScrolls) {
+            val (indexed, _) = indexScreenElements(a11y, 180)
+            val match = McpUiFormatter.findByText(indexed, query, exact = exact)
+            if (match != null) {
+                if (tapWhenFound) {
+                    val px = (match.cx * w / 1000).coerceIn(0, w - 1)
+                    val py = (match.cy * h / 1000).coerceIn(0, h - 1)
+                    return performVerifiedTap(
+                        a11y = a11y,
+                        toolName = "scroll_until_text",
+                        px = px,
+                        py = py,
+                        label = match.safeLabel,
+                        args = args,
+                        extraFields = mapOf("found" to true, "scrolls" to scrollsDone, "matchedId" to match.shortId)
+                    )
+                }
+                val out = JSONObject()
+                    .put("status", "success")
+                    .put("tool", "scroll_until_text")
+                    .put("found", true)
+                    .put("scrolls", scrollsDone)
+                    .put("matchedId", match.shortId)
+                    .put("label", SecretMasker.mask(match.safeLabel.take(60)))
+                    .put("message", "Found '${query}' (${match.shortId}) after $scrollsDone scroll(s)")
+                return attachAutoObserve(out, a11y, args, beforePkg, beforeLabels)
+            }
+            if (attempt == maxScrolls) break
+            val curSnap = a11y.screenSnapshot(80)
+            if (curSnap.isNotBlank() && curSnap == lastSnap) {
+                sameCount++
+                if (sameCount >= 2) break
+            } else {
+                sameCount = 0
+            }
+            lastSnap = curSnap
+            val beforeSeq = a11y.currentUiSeq()
+            val ok = runGestureBlocking { done ->
+                a11y.swipe(coords[0], coords[1], coords[2], coords[3], onDone = done)
+            }
+            scrollsDone++
+            if (ok) a11y.awaitUiEvent(beforeSeq, 750L)
+            Thread.sleep(220L)
+        }
+
+        val out = JSONObject()
+            .put("status", "failed")
+            .put("tool", "scroll_until_text")
+            .put("found", false)
+            .put("scrolls", scrollsDone)
+            .put("stuckLoop", sameCount >= 2)
+            .put("message", "Could not find '$query' after $scrollsDone scroll(s)")
+        return attachAutoObserve(out, a11y, args, beforePkg, beforeLabels)
+    }
+
+    /**
+     * Fast-path tool: open a safe HTTPS URL directly (blocks http/javascript/file/content/credentials).
+     */
+    private fun execOpenUrl(args: JSONObject): JSONObject {
+        val rawUrl = args.optString("url", "").trim()
+        val check = OpenUrlPolicy.validate(rawUrl)
+        if (!check.allowed) {
+            return JSONObject()
+                .put("status", "failed")
+                .put("tool", "open_url")
+                .put("blocked", true)
+                .put("reason", check.reason)
+                .put("message", "Blocked unsafe URL (${check.reason}). Only https:// URLs without credentials are allowed.")
+        }
+        val beforePkg = PilotAccessibilityService.currentPackage
+        val beforeLabels = lastIndexedNodes.map { it.safeLabel }
+        val a11y = PilotAccessibilityService.instance
+        val beforeSeq = a11y?.currentUiSeq() ?: 0L
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(check.normalizedUrl))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appCtx.startActivity(intent)
+            if (a11y != null) a11y.awaitUiEvent(beforeSeq, 1_800L)
+            Thread.sleep(300L)
+            val afterPkg = PilotAccessibilityService.currentPackage
+            val out = JSONObject()
+                .put("status", "success")
+                .put("tool", "open_url")
+                .put("url", check.normalizedUrl)
+                .put("currentPackage", afterPkg)
+                .put("screenChanged", afterPkg != beforePkg)
+                .put("message", "Opened URL in browser/app")
+            attachAutoObserve(out, a11y, args, beforePkg, beforeLabels)
+        } catch (e: Exception) {
+            JSONObject()
+                .put("status", "failed")
+                .put("tool", "open_url")
+                .put("error", e.message ?: "Could not open URL")
+        }
     }
 
     private fun runGestureBlocking(block: ((Boolean) -> Unit) -> Unit): Boolean {

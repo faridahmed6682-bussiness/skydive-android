@@ -401,9 +401,10 @@ async def tap(
     y: int | None = None,
     ref: str | None = None,
     id: str | None = None,
+    screen_version: int | None = None,
     observe: bool = True,
 ) -> str:
-    """Tap screen by short id (e.g. e3), element ref, or (x, y). Returns auto-observed compact uiSummary when observe=True."""
+    """Tap screen by short id (e.g. e3), element ref, or (x, y). Pass screen_version from ui_tree/uiSummary to prevent stale mis-taps."""
     args: dict[str, Any] = {"observe": bool(observe)}
     if x is not None:
         args["x"] = int(x)
@@ -413,17 +414,23 @@ async def tap(
         args["id"] = id.strip()
     if ref is not None and ref.strip():
         args["ref"] = ref.strip()
+    if screen_version is not None and int(screen_version) > 0:
+        args["screen_version"] = int(screen_version)
     res = await hub.call_tool("tap", args)
     return _json_text(res)
 
 
 @mcp.tool()
-async def tap_id(element_id: str, observe: bool = True) -> str:
-    """Tap a UI element directly by its short ID from ui_tree/uiSummary (e.g. 'e4'). More accurate than pixel guessing."""
-    res = await hub.call_tool(
-        "tap_id",
-        {"id": element_id.strip(), "observe": bool(observe)},
-    )
+async def tap_id(
+    element_id: str,
+    screen_version: int | None = None,
+    observe: bool = True,
+) -> str:
+    """Tap a UI element directly by its short ID (e.g. 'e4'). Pass screen_version to reject stale clicks if screen changed."""
+    args: dict[str, Any] = {"id": element_id.strip(), "observe": bool(observe)}
+    if screen_version is not None and int(screen_version) > 0:
+        args["screen_version"] = int(screen_version)
+    res = await hub.call_tool("tap_id", args)
     return _json_text(res)
 
 
@@ -432,18 +439,19 @@ async def tap_by_text(
     text: str,
     exact: bool = False,
     index: int = 0,
+    screen_version: int | None = None,
     observe: bool = True,
 ) -> str:
     """Tap the best matching visible UI element by label/text. Prefers interactive controls."""
-    res = await hub.call_tool(
-        "tap_by_text",
-        {
-            "text": text.strip(),
-            "exact": bool(exact),
-            "index": max(0, int(index)),
-            "observe": bool(observe),
-        },
-    )
+    args: dict[str, Any] = {
+        "text": text.strip(),
+        "exact": bool(exact),
+        "index": max(0, int(index)),
+        "observe": bool(observe),
+    }
+    if screen_version is not None and int(screen_version) > 0:
+        args["screen_version"] = int(screen_version)
+    res = await hub.call_tool("tap_by_text", args)
     return _json_text(res)
 
 
@@ -454,6 +462,7 @@ async def type_text(
     y: int | None = None,
     ref: str | None = None,
     id: str | None = None,
+    screen_version: int | None = None,
     clear_first: bool = True,
     observe: bool = True,
 ) -> str:
@@ -471,6 +480,8 @@ async def type_text(
         args["id"] = id.strip()
     if ref is not None and ref.strip():
         args["ref"] = ref.strip()
+    if screen_version is not None and int(screen_version) > 0:
+        args["screen_version"] = int(screen_version)
     res = await hub.call_tool("type_text", args)
     return _json_text(res)
 
@@ -496,11 +507,45 @@ async def swipe(
 
 
 @mcp.tool()
+async def scroll_until_text(
+    text: str,
+    direction: str = "up",
+    max_scrolls: int = 6,
+    exact: bool = False,
+    tap_when_found: bool = False,
+    observe: bool = True,
+) -> str:
+    """Scroll on-device until the target text appears (with end-of-page stuck brake). Optionally taps immediately."""
+    res = await hub.call_tool(
+        "scroll_until_text",
+        {
+            "text": text.strip(),
+            "direction": direction.strip().lower(),
+            "max_scrolls": max(1, min(int(max_scrolls), 10)),
+            "exact": bool(exact),
+            "tap_when_found": bool(tap_when_found),
+            "observe": bool(observe),
+        },
+    )
+    return _json_text(res)
+
+
+@mcp.tool()
 async def open_app(package_name: str, observe: bool = True) -> str:
     """Launch an installed Android app by package name and verify foreground app changed."""
     res = await hub.call_tool(
         "open_app",
         {"package_name": package_name.strip(), "observe": bool(observe)},
+    )
+    return _json_text(res)
+
+
+@mcp.tool()
+async def open_url(url: str, observe: bool = True) -> str:
+    """Open a safe HTTPS URL directly (http/javascript/file/credentials are blocked)."""
+    res = await hub.call_tool(
+        "open_url",
+        {"url": url.strip(), "observe": bool(observe)},
     )
     return _json_text(res)
 
@@ -525,7 +570,7 @@ async def batch_actions(
     stop_on_error: bool = True,
     observe_after: bool = True,
 ) -> str:
-    """Execute up to 8 action steps in ONE round-trip (tap, tap_id, tap_by_text, type_text, swipe, open_app, press_back, press_home, wait). Stops on privacy block/denial/error and returns one compact uiSummary."""
+    """Execute up to 8 action steps in ONE round-trip (tap, tap_id, tap_by_text, type_text, swipe, scroll_until_text, open_app, open_url, press_back, press_home, wait). Stops on privacy block/denial/stale/stuck/error and returns one compact uiSummary."""
     trimmed = steps[:8] if isinstance(steps, list) else []
     res = await hub.call_tool(
         "batch_actions",

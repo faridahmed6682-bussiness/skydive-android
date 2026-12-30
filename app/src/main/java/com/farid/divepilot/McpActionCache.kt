@@ -33,6 +33,7 @@ object McpActionCachePolicy {
         "tap_by_text",
         "type_text",
         "swipe",
+        "scroll_until_text",
         "open_app",
         "press_back",
         "press_home",

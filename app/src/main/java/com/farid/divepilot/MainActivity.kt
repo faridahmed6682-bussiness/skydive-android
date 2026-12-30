@@ -1608,6 +1608,15 @@ class MainActivity : ComponentActivity() {
         if (isTrainingCommand(gl)) {
             return setTraining(!("বন্ধ" in gl || "stop" in gl || "off" in gl || "disable" in gl))
         }
+        // User requirement: route all tasks through Muse by default (uses Action Cache for safe repeat tasks).
+        if (resume == null && MuseHandoff.isAlwaysRouteThroughMuse(this)) {
+            appendLog("🚀 Muse-এ পাঠানো হচ্ছে: ${SecretMasker.maskShort(g, 48)}")
+            MuseHandoff.sendPromptToMuse(this, g) { res ->
+                appendLog("🤖 Muse: ${res.message}")
+                toast(res.message)
+            }
+            return "Muse-এ পাঠানো হয়েছে"
+        }
         // Day-1 zero-LLM direct shortcut: works even before Accessibility/API keys are set.
         if (resume == null && !hasFollowUpAction(g)) {
             AppLauncher.tryDirectIntent(this, g)?.let { desc ->

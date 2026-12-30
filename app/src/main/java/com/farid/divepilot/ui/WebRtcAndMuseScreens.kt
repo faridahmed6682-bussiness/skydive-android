@@ -271,6 +271,7 @@ fun MuseHandoffScreen(
     var targetUrl by remember { mutableStateOf(MuseHandoff.getTargetUrl(context)) }
     var prompt by remember { mutableStateOf(initialPrompt) }
     var statusMsg by remember { mutableStateOf("") }
+    var alwaysRouteMuse by remember { mutableStateOf(MuseHandoff.isAlwaysRouteThroughMuse(context)) }
 
     Column(
         modifier = modifier
@@ -293,8 +294,25 @@ fun MuseHandoffScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Always run tasks via Muse", style = MaterialTheme.typography.titleSmall, color = PilotInk)
+                        Text("Every typed/voice goal routes through Muse MCP", style = MaterialTheme.typography.bodySmall, color = PilotMuted)
+                    }
+                    Switch(
+                        checked = alwaysRouteMuse,
+                        onCheckedChange = { enabled ->
+                            alwaysRouteMuse = enabled
+                            MuseHandoff.setAlwaysRouteThroughMuse(context, enabled)
+                        },
+                        modifier = Modifier.testTag("muse_always_route_toggle")
+                    )
+                }
                 Text(
-                    "Uses your real Muse account (no API keys or cookie scraping). DivePilot opens Muse, pastes your prompt, and wakes MCP Bridge so Muse can run tools on your phone.",
+                    "Uses your real Muse account (no API keys or cookie scraping). DivePilot checks Action Cache for safe repeat tasks, otherwise opens Muse, pastes your prompt, and wakes MCP Bridge.",
                     style = MaterialTheme.typography.bodySmall,
                     color = PilotMuted
                 )

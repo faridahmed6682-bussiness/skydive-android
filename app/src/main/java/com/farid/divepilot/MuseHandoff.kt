@@ -41,6 +41,18 @@ object MuseHandoff {
     private const val PREFS = "divepilot_muse_handoff"
     private const val KEY_PKG = "muse_package"
     private const val KEY_URL = "muse_url"
+    private const val KEY_ROUTE_MUSE = "always_route_through_muse"
+
+    fun isAlwaysRouteThroughMuse(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ROUTE_MUSE, true)
+
+    fun setAlwaysRouteThroughMuse(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ROUTE_MUSE, enabled)
+            .apply()
+    }
 
     fun getTargetPackage(context: Context): String =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

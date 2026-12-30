@@ -594,8 +594,13 @@ fun FreediveHomeScreen(
             }
 
             // Minimal caption
+            val museFirst = remember(context) { com.farid.divepilot.MuseHandoff.isAlwaysRouteThroughMuse(context) }
             Text(
-                text = "Mode: ${displaySnap.effectiveMode.label} • Ready for Muse MCP & free models",
+                text = if (museFirst) {
+                    "Mode: ${displaySnap.effectiveMode.label} • All tasks run via Muse MCP"
+                } else {
+                    "Mode: ${displaySnap.effectiveMode.label} • Local agent & Muse MCP"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = PilotMuted,
                 maxLines = 1,

@@ -133,6 +133,29 @@ class BridgeServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["executedSteps"], 2)
 
+    async def test_skydive_guards_and_fastpath_tools(self) -> None:
+        hub = server.BridgeHub()
+        ws = FakeWebSocket()
+        await hub.register(ws)
+
+        task = asyncio.create_task(
+            hub.call_tool(
+                "scroll_until_text",
+                {"text": "Settings", "direction": "up", "max_scrolls": 5, "tap_when_found": True},
+                timeout_s=2.0,
+            )
+        )
+        await asyncio.sleep(0.05)
+        sent = json.loads(ws.sent[0])
+        self.assertEqual(sent["params"]["name"], "scroll_until_text")
+        self.assertTrue(sent["params"]["arguments"]["tap_when_found"])
+        await hub.handle_inbound_text(
+            ws,
+            json.dumps({"jsonrpc": "2.0", "id": sent["id"], "result": {"status": "success", "found": True}}),
+        )
+        res = await task
+        self.assertTrue(res["found"])
+
 
 if __name__ == "__main__":
     unittest.main()
