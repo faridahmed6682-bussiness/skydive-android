@@ -202,8 +202,10 @@ class TopPipOverlay(private val context: Context) {
                         val dx = (ev.rawX - touchX).toInt()
                         val dy = (ev.rawY - touchY).toInt()
                         if (abs(dx) > dp(4) || abs(dy) > dp(4)) moved = true
-                        lp.x = startX + dx
-                        lp.y = (startY + dy).coerceIn(dp(2), (context.resources.displayMetrics.heightPixels - dp(120)).coerceAtLeast(dp(20)))
+                        val dm = context.resources.displayMetrics
+                        val maxAbsX = (dm.widthPixels / 2 - dp(60)).coerceAtLeast(0)
+                        lp.x = (startX + dx).coerceIn(-maxAbsX, maxAbsX)
+                        lp.y = (startY + dy).coerceIn(dp(2), (dm.heightPixels - dp(120)).coerceAtLeast(dp(20)))
                         try { wm.updateViewLayout(bar, lp) } catch (_: Exception) {}
                         true
                     }
@@ -397,8 +399,10 @@ class TopPipOverlay(private val context: Context) {
                 composerInput = input
                 input.requestFocus()
                 input.postDelayed({
-                    val imm = context.getSystemService(InputMethodManager::class.java)
-                    imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                    if (composerInput === input && input.isAttachedToWindow) {
+                        val imm = context.getSystemService(InputMethodManager::class.java)
+                        imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                    }
                 }, 80L)
             } catch (_: Exception) {}
         }

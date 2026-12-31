@@ -187,5 +187,10 @@ class ChromeAndSecurityAuditTest {
         assertTrue(ChromeIntentPlanner.isSensitiveWebUrl("https://secure.aamarpay.com/pay"))
         assertTrue(ChromeIntentPlanner.isSensitiveWebUrl("https://engine.shurjopay.com.bd"))
         assertTrue(ChromeIntentPlanner.isSensitiveWebUrl("https://example.com/oauth/authorize"))
+
+        // 8. Protocol-relative manifest pack entries are rejected.
+        val manifest = """{"packs":["universal.json","//evil.com/pack.json","http://insecure.com/p.json"]}"""
+        val urls = SkillPackCodec.decodeManifestPackUrls(manifest, "https://raw.githubusercontent.com/org/repo/main/skills/divepilot-skills.json")
+        assertEquals(listOf("https://raw.githubusercontent.com/org/repo/main/skills/universal.json"), urls)
     }
 }

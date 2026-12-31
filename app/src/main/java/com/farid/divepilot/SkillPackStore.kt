@@ -181,6 +181,7 @@ object SkillPackCodec {
         return when {
             trimmed.startsWith("https://", ignoreCase = true) -> trimmed
             trimmed.startsWith("http://", ignoreCase = true) -> null
+            trimmed.startsWith("//") -> null
             trimmed.contains("..") -> null
             baseDir.startsWith("https://", ignoreCase = true) -> "$baseDir/${trimmed.trimStart('/')}"
             else -> null
@@ -1275,47 +1276,58 @@ class SkillPackStore(context: Context) {
             return null to "❌ হোস্ট অনুমোদিত নয় ($rejection): " +
                 (HostAllowlist.configuredHost(url) ?: "unknown")
         }
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            setRequestProperty("Accept", "application/json")
-            connectTimeout = 12_000
-            readTimeout = 20_000
-            instanceFollowRedirects = false
-        }
+        var conn: HttpURLConnection? = null
         return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/json")
+                connectTimeout = 12_000
+                readTimeout = 20_000
+                instanceFollowRedirects = false
+            }
             val code = conn.responseCode
             if (code in setOf(301, 302, 303, 307, 308)) {
                 val location = conn.getHeaderField("Location")?.trim().orEmpty()
                 conn.disconnect()
+                conn = null
                 if (location.isBlank() || redirectsLeft <= 0) {
                     return null to "❌ স্কিল প্যাক নামানো যায়নি (HTTP $code redirect)"
                 }
+                val resolved = try {
+                    java.net.URI(url).resolve(location).toString()
+                } catch (_: Exception) {
+                    ""
+                }
+                if (resolved.isBlank()) {
+                    return null to "❌ স্কিল প্যাক redirect লিংক অবৈধ"
+                }
                 return downloadHttpsJson(
-                    location, maxBytes, userConfiguredHosts, redirectsLeft - 1
+                    resolved, maxBytes, userConfiguredHosts, redirectsLeft - 1
                 )
             }
             if (code !in 200..299) {
                 null to "❌ স্কিল প্যাক নামানো যায়নি (HTTP $code)"
             } else {
-                val stream = conn.inputStream
                 val buf = java.io.ByteArrayOutputStream()
                 val chunk = ByteArray(8192)
                 var total = 0
-                while (true) {
-                    val n = stream.read(chunk)
-                    if (n <= 0) break
-                    total += n
-                    if (total > maxBytes) {
-                        return null to "❌ ফাইলটি অনেক বড় (সর্বোচ্চ ${maxBytes / (1024 * 1024)} MB)"
+                conn.inputStream.use { stream ->
+                    while (true) {
+                        val n = stream.read(chunk)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            return null to "❌ ফাইলটি অনেক বড় (সর্বোচ্চ ${maxBytes / (1024 * 1024)} MB)"
+                        }
+                        buf.write(chunk, 0, n)
                     }
-                    buf.write(chunk, 0, n)
                 }
                 buf.toString("UTF-8") to null
             }
         } catch (e: Exception) {
             null to "❌ নেটওয়ার্ক ত্রুটি: ${e.message?.take(100) ?: "unknown"}"
         } finally {
-            conn.disconnect()
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 

@@ -189,8 +189,10 @@ Reply with ONE JSON object only, coordinates 0..1000 from top-left:
                         resp.code !in 200..299 -> null
                         else -> {
                             val raw = resp.body?.string().orEmpty()
-                            val msg = JSONObject(raw).getJSONArray("choices")
-                                .getJSONObject(0).getJSONObject("message")
+                            val msg = JSONObject(raw).optJSONArray("choices")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("message")
+                                ?: return@use null
                             val content = when (val c = msg.opt("content")) {
                                 is String -> c
                                 is JSONArray -> buildString {

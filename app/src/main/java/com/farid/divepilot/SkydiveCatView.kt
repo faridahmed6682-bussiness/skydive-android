@@ -184,7 +184,7 @@ class SkydiveCatView(context: Context) : View(context) {
                     abs(earWobbleV) > 0.05f ||
                     smoothVoiceLevel > 0.02f ||
                     abs(dragTiltDeg) > 0.5f ||
-                    mood in setOf(
+                    when (mood) {
                         CompanionMood.LISTENING,
                         CompanionMood.THINKING,
                         CompanionMood.SPEAKING,
@@ -195,8 +195,9 @@ class SkydiveCatView(context: Context) : View(context) {
                         CompanionMood.DANCING,
                         CompanionMood.SINGING,
                         CompanionMood.PETTED,
-                        CompanionMood.CHARGING
-                    )
+                        CompanionMood.CHARGING -> true
+                        else -> false
+                    }
                 )
             if (shouldKeepTicking) {
                 Choreographer.getInstance().postFrameCallback(this)

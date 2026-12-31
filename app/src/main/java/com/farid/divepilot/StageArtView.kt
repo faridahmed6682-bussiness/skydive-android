@@ -320,8 +320,11 @@ class StageArtView(context: Context) : View(context) {
 
         if (isTextOnlyArt && captionText.isNotBlank()) {
             val reveal = (elapsedSec / drawDurationSec).coerceIn(0f, 1f)
-            val visibleLen = (captionText.length * reveal).toInt().coerceAtLeast(1)
-            val shown = captionText.substring(0, visibleLen.coerceAtMost(captionText.length))
+            var visibleLen = (captionText.length * reveal).toInt().coerceIn(1, captionText.length)
+            if (visibleLen < captionText.length && Character.isLowSurrogate(captionText[visibleLen])) {
+                visibleLen++
+            }
+            val shown = captionText.substring(0, visibleLen)
             captionPaint.textSize = 30f * d
             val tw = captionPaint.measureText(captionText)
             val padH = 22f * d

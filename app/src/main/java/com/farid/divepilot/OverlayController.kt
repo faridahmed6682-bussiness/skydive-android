@@ -540,8 +540,8 @@ class OverlayController(private val context: Context) {
                         main.removeCallbacks(longPressRunnable)
                     }
                     val dm = context.resources.displayMetrics
-                    p.x = (startX + dx).coerceIn(0, dm.widthPixels - dp(56))
-                    p.y = (startY + dy).coerceIn(0, dm.heightPixels - dp(56))
+                    p.x = (startX + dx).coerceIn(0, (dm.widthPixels - dp(56)).coerceAtLeast(0))
+                    p.y = (startY + dy).coerceIn(0, (dm.heightPixels - dp(56)).coerceAtLeast(0))
                     try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
                     true
                 }
