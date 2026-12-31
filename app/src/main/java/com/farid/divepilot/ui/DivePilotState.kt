@@ -72,6 +72,7 @@ data class DivePilotUiState(
     val companionRoamingEnabled: Boolean = false,
     val companionSkin: String = "cat",
     val companionShakeEnabled: Boolean = false,
+    val chromeCdpEnabled: Boolean = false,
     val strictVisionRouting: Boolean = true,
     val plannerModel: String = "",
     val workerModel: String = "",
@@ -195,5 +196,6 @@ class DivePilotActions(
     val onCompanionSkinChange: (String) -> Unit = {},
     val onCompanionShakeChange: (Boolean) -> Unit = {},
     val onPinWidget: (String) -> Unit = {},
-    val onCompanionPreview: (String) -> Unit = {}
+    val onCompanionPreview: (String) -> Unit = {},
+    val onChromeCdpChange: (Boolean) -> Unit = {}
 )

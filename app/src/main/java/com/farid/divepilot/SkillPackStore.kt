@@ -458,7 +458,12 @@ object SkillPackCodec {
         return out.distinct().take(maxItems)
     }
 
-    fun decode(json: String?, defaultSource: String = "remote", maxRules: Int = SkillPackStore.MAX_REMOTE_RULES): List<SkillRule> {
+    fun decode(
+        json: String?,
+        defaultSource: String = "remote",
+        maxRules: Int = SkillPackStore.MAX_REMOTE_RULES,
+        blockBankingPackages: Boolean = false
+    ): List<SkillRule> {
         if (json.isNullOrBlank()) return emptyList()
         val trimmed = json.trim()
         val body = extractArrayBody(trimmed, "skills")
@@ -499,6 +504,14 @@ object SkillPackCodec {
                 .takeIf { it == "tap" || it == "deeplink" }.orEmpty()
             val rawUri = ActionParser.stringField(obj, "uri")?.trim().orEmpty()
             val deeplink = if (isSafeDeeplink(rawUri)) rawUri else ""
+            val audit = SkillPackSecurityAuditor.auditRule(
+                pkgPrefix = pkg,
+                ruleText = cleanRule,
+                deeplink = deeplink,
+                selectorLabel = selectorLabel,
+                blockBankingPackages = blockBankingPackages
+            )
+            if (!audit.safe) continue
             val failCount = (ActionParser.intField(obj, "fails") ?: 0).coerceAtLeast(0)
             out.add(
                 SkillRule(
@@ -1106,6 +1119,7 @@ class SkillPackStore(context: Context) {
         val cleanRule = SkillPrivacy.normalizeRule(ruleText)
         if (!SkillPrivacy.isSafeRule(cleanRule)) return null
         val pkg = SkillPrivacy.normalizePkg(pkgPrefix)
+        if (!SkillPackSecurityAuditor.auditRule(pkg, cleanRule).safe) return null
         val id = SkillPrivacy.stableId(pkg, cleanRule, "custom")
         val item = SkillRule(
             id = id,
@@ -1352,7 +1366,7 @@ class SkillPackStore(context: Context) {
                 val toFetch = if (onDemand) m.coreUrls else m.allPackUrls
                 for (u in toFetch) if (u !in visited && queue.size + visited.size < MAX_PACK_FILES) queue.addLast(u)
             } else {
-                val parsed = SkillPackCodec.decode(body, defaultSource = "remote", maxRules = MAX_REMOTE_RULES - collected.size)
+                val parsed = SkillPackCodec.decode(body, defaultSource = "remote", maxRules = MAX_REMOTE_RULES - collected.size, blockBankingPackages = true)
                 if (parsed.isNotEmpty()) {
                     loadedPackUrls.add(seed)
                     for (r in parsed) collected[r.id] = r
@@ -1373,7 +1387,7 @@ class SkillPackStore(context: Context) {
                 continue
             }
             totalBytes += body.toByteArray(Charsets.UTF_8).size
-            val parsed = SkillPackCodec.decode(body, defaultSource = "remote", maxRules = MAX_REMOTE_RULES - collected.size)
+            val parsed = SkillPackCodec.decode(body, defaultSource = "remote", maxRules = MAX_REMOTE_RULES - collected.size, blockBankingPackages = true)
             if (parsed.isNotEmpty()) {
                 loadedPackUrls.add(url)
                 for (r in parsed) collected[r.id] = r
@@ -1451,7 +1465,7 @@ class SkillPackStore(context: Context) {
                 }
                 val parsed = synchronized(this) {
                     val room = (MAX_REMOTE_RULES - rules.values.count { it.source == "remote" }).coerceAtLeast(0)
-                    SkillPackCodec.decode(body, defaultSource = "remote", maxRules = room)
+                    SkillPackCodec.decode(body, defaultSource = "remote", maxRules = room, blockBankingPackages = true)
                 }
                 val fileName = url.substringAfterLast('/')
                 synchronized(this) {
@@ -1481,7 +1495,7 @@ class SkillPackStore(context: Context) {
     private fun load() {
         try {
             if (file.exists()) {
-                SkillPackCodec.decode(file.readText(), defaultSource = "custom", maxRules = MAX_LOAD_RULES)
+                SkillPackCodec.decode(file.readText(), defaultSource = "custom", maxRules = MAX_LOAD_RULES, blockBankingPackages = true)
                     .forEach { rules[it.id] = it }
             }
         } catch (_: Exception) {}

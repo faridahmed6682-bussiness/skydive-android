@@ -1426,6 +1426,11 @@ class MainActivity : ComponentActivity() {
             companion.syncShakeState()
             toast(if (enabled) "Shake ট্রিগার চালু (স্ক্রিন বন্ধে auto-off)" else "Shake ট্রিগার বন্ধ")
         },
+        onChromeCdpChange = { enabled ->
+            settings.chromeCdpEnabled = enabled
+            updateState { it.copy(chromeCdpEnabled = enabled) }
+            toast(if (enabled) "Chrome CDP Turbo চালু (port 9222 না থাকলে Accessibility চলবে)" else "Chrome CDP Turbo বন্ধ")
+        },
         onPinWidget = { kind ->
             val cls = when (kind) {
                 "cat" -> LivingCatWidgetProvider::class.java
@@ -1516,6 +1521,7 @@ class MainActivity : ComponentActivity() {
                 companionRoamingEnabled = settings.companionRoamingEnabled,
                 companionSkin = settings.companionSkin,
                 companionShakeEnabled = settings.companionShakeEnabled,
+                chromeCdpEnabled = settings.chromeCdpEnabled,
                 strictVisionRouting = settings.strictVisionRouting,
                 plannerModel = settings.plannerModel,
                 workerModel = settings.workerModel,
@@ -1877,6 +1883,26 @@ class MainActivity : ComponentActivity() {
                 appendLog("🐾 স্কাইডাইভ বিড়াল: $msg (0 LLM)")
                 toast(msg)
                 return msg
+            }
+            ChromeIntentPlanner.tryParseVoiceCommand(g)?.let { cmd ->
+                TokenTracker.recordZeroLlmHit(1000L)
+                val appCtx = applicationContext
+                Thread {
+                    val res = when (cmd) {
+                        is ChromeVoiceCommand.Open -> ChromeController.openSmart(appCtx, cmd.target, cmd.mode)
+                        is ChromeVoiceCommand.TabAction -> ChromeController.performTabAction(appCtx, PilotAccessibilityService.instance, cmd.action, cmd.query)
+                        is ChromeVoiceCommand.FindInPage -> ChromeController.findInPage(PilotAccessibilityService.instance, cmd.query)
+                        is ChromeVoiceCommand.ReadPage -> ChromeController.readPageInfo(appCtx, PilotAccessibilityService.instance)
+                    }
+                    val msg = res.optString("message", res.optString("error", "ক্রোম কাজ সম্পন্ন"))
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) {
+                            appendLog("🌐 Chrome: $msg (0 LLM)")
+                            toast(msg)
+                        }
+                    }
+                }.apply { name = "chrome-voice-cmd"; isDaemon = true; start() }
+                return "ক্রোমে কাজ শুরু হয়েছে…"
             }
         }
         // User requirement: route all tasks through Muse by default (uses Action Cache for safe repeat tasks).

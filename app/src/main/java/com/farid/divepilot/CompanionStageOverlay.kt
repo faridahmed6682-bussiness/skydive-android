@@ -332,8 +332,8 @@ class CompanionStageOverlay(private val context: Context) {
         }
         if (action is CompanionAction.StopPerform) {
             audio.stop()
-            cancelPerfTimers()
             main.post {
+                cancelPerfTimers()
                 stageView?.stop()
                 brain.finishPerformance()
                 catView?.setMood(brain.mood)
@@ -409,7 +409,7 @@ class CompanionStageOverlay(private val context: Context) {
                 if (action.speakRhyme) {
                     val rhyme = SkydiveCatAudio.CUTE_BANGLA_RHYMES.random()
                     onSpeakRhyme?.invoke(rhyme)
-                    schedulePerfReset(5200L)
+                    main.post { schedulePerfReset(5200L) }
                     rhyme
                 } else if (settings.companionSoundEnabled) {
                     audio.playMelody(
@@ -425,7 +425,7 @@ class CompanionStageOverlay(private val context: Context) {
                     )
                     "${action.melody.labelBn} গাইছি ♪"
                 } else {
-                    schedulePerfReset(3600L)
+                    main.post { schedulePerfReset(3600L) }
                     "নীরবে গুনগুন করছি ♪"
                 }
             }
@@ -471,13 +471,15 @@ class CompanionStageOverlay(private val context: Context) {
                         kind = action.kind,
                         durationMs = action.durationMs,
                         onTargetPos = { tx, ty ->
+                            if (brain.isHidden()) return@startChaseTarget
                             val v = catView ?: return@startChaseTarget
                             val lp = catParams ?: return@startChaseTarget
+                            val dm = appCtx.resources.displayMetrics
                             val nx = (tx - size * 0.5f).toInt()
                             val ny = (ty - size * 0.5f).toInt()
                             val dx = nx - lp.x
-                            lp.x += (dx * 0.14f).toInt()
-                            lp.y += ((ny - lp.y) * 0.14f).toInt()
+                            lp.x = (lp.x + (dx * 0.14f).toInt()).coerceIn(0, (dm.widthPixels - size).coerceAtLeast(0))
+                            lp.y = (lp.y + ((ny - lp.y) * 0.14f).toInt()).coerceIn(dp(24), (dm.heightPixels - size - dp(24)).coerceAtLeast(dp(24)))
                             v.setFacingLeft(dx < 0)
                             try { wm.updateViewLayout(v, lp) } catch (_: Exception) {}
                         },

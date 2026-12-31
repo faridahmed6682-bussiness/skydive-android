@@ -545,6 +545,13 @@ fun SetupTab(
                     onCheckedChange = actions.onCompanionShakeChange,
                     testTag = "setup_companion_shake_toggle"
                 )
+                SetupToggleRow(
+                    title = "Chrome CDP Turbo (ঐচ্ছিক Pro)",
+                    subtitle = "ডিফল্টে OFF — Shizuku ও local loopback port 9222 থাকলেই চালু হয়; না থাকলে সাধারণ Accessibility চলে",
+                    checked = state.chromeCdpEnabled,
+                    onCheckedChange = actions.onChromeCdpChange,
+                    testTag = "setup_chrome_cdp_toggle"
+                )
                 Text("ক্যারেক্টার স্কিন", style = MaterialTheme.typography.labelMedium, color = PilotMuted)
                 Row(
                     modifier = Modifier.fillMaxWidth(),

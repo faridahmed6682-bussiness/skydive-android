@@ -646,6 +646,9 @@ class Settings(context: Context) {
     var companionShakeEnabled: Boolean
         get() = prefs.getBoolean("companionShakeEnabled", false)
         set(v) = prefs.edit().putBoolean("companionShakeEnabled", v).apply()
+    var chromeCdpEnabled: Boolean
+        get() = prefs.getBoolean("chromeCdpEnabled", false)
+        set(v) = prefs.edit().putBoolean("chromeCdpEnabled", v).apply()
     var onboardingDone: Boolean
         get() = prefs.getBoolean("onboardingDone", false)
         set(v) = prefs.edit().putBoolean("onboardingDone", v).apply()

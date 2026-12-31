@@ -38,14 +38,15 @@ class SkydiveCatAudio(context: Context) {
     fun stop() {
         generation.incrementAndGet()
         playing.set(false)
+        val t = activeTrack
+        activeTrack = null
         try {
-            activeTrack?.let {
+            t?.let {
                 it.pause()
                 it.flush()
                 it.release()
             }
         } catch (_: Exception) {}
-        activeTrack = null
         abandonFocus()
     }
 
@@ -86,7 +87,12 @@ class SkydiveCatAudio(context: Context) {
                     .setBufferSizeInBytes(minBuf * 2)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
+                if (gen != generation.get()) return@Thread
                 activeTrack = track
+                if (gen != generation.get()) {
+                    if (activeTrack === track) activeTrack = null
+                    return@Thread
+                }
                 track.play()
 
                 val chunkSamples = 735 // ~33ms frame sync chunk
@@ -132,14 +138,17 @@ class SkydiveCatAudio(context: Context) {
                 }
             } catch (_: Exception) {
             } finally {
-                onLevel(0f)
                 if (gen == generation.get()) {
+                    onLevel(0f)
                     playing.set(false)
-                    try {
-                        track?.stop()
-                        track?.release()
-                    } catch (_: Exception) {}
-                    if (activeTrack === track) activeTrack = null
+                }
+                if (activeTrack === track) activeTrack = null
+                try {
+                    track?.pause()
+                    track?.flush()
+                    track?.release()
+                } catch (_: Exception) {}
+                if (gen == generation.get()) {
                     abandonFocus()
                     onDone()
                 }

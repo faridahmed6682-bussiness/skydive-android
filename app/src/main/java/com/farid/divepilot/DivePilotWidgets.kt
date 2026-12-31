@@ -147,7 +147,11 @@ object DivePilotWidgets {
         btnIds.forEachIndexed { idx, id ->
             val skill = safeSkills.getOrNull(idx)
             if (skill != null) {
-                val label = "⚡ " + skill.prompt.trim().take(12)
+                val rawLabel = skill.prompt.trim().take(12)
+                val safeLabel = if (rawLabel.isNotEmpty() && Character.isHighSurrogate(rawLabel.last())) {
+                    rawLabel.dropLast(1)
+                } else rawLabel
+                val label = "⚡ $safeLabel"
                 views.setTextViewText(id, label)
                 views.setOnClickPendingIntent(
                     id,

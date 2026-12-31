@@ -96,12 +96,14 @@ object CompanionPetStore {
 
     private fun loadRaw(context: Context, nowMs: Long): PetStatus {
         val p = prefs(context)
+        val lastFeed = p.getLong("lastFeedMs", nowMs)
+        val lastDecay = p.getLong("lastDecayMs", lastFeed)
         return PetStatus(
             happiness = p.getInt("happiness", 82).coerceIn(0, 100),
             energy = p.getInt("energy", 90).coerceIn(0, 100),
             tasksDoneToday = p.getInt("tasksDone", 0).coerceAtLeast(0),
             petsToday = p.getInt("petsToday", 0).coerceAtLeast(0),
-            lastFeedMs = p.getLong("lastFeedMs", nowMs),
+            lastFeedMs = maxOf(lastFeed, lastDecay),
             lastActiveDayKey = p.getInt("dayKey", PetMath.dayKey(nowMs))
         )
     }
@@ -109,13 +111,14 @@ object CompanionPetStore {
     fun load(context: Context, nowMs: Long = System.currentTimeMillis()): PetStatus =
         PetMath.applyIdleDecay(loadRaw(context, nowMs), nowMs)
 
-    private fun save(context: Context, s: PetStatus) {
+    private fun save(context: Context, s: PetStatus, lastDecayMs: Long, actualFeedMs: Long = s.lastFeedMs) {
         prefs(context).edit()
             .putInt("happiness", s.happiness)
             .putInt("energy", s.energy)
             .putInt("tasksDone", s.tasksDoneToday)
             .putInt("petsToday", s.petsToday)
-            .putLong("lastFeedMs", s.lastFeedMs)
+            .putLong("lastFeedMs", actualFeedMs)
+            .putLong("lastDecayMs", lastDecayMs)
             .putInt("dayKey", s.lastActiveDayKey)
             .apply()
     }
@@ -123,15 +126,21 @@ object CompanionPetStore {
     fun feedOrPet(context: Context): PetStatus {
         val now = System.currentTimeMillis()
         val next = PetMath.feedOrPet(loadRaw(context, now), now)
-        save(context, next)
+        save(context, next, lastDecayMs = now, actualFeedMs = now)
         DivePilotWidgets.refreshAll(context)
         return next
     }
 
     fun recordTaskDone(context: Context): PetStatus {
         val now = System.currentTimeMillis()
-        val next = PetMath.recordTaskDone(loadRaw(context, now), now)
-        save(context, next)
+        val p = prefs(context)
+        val actualFeed = p.getLong("lastFeedMs", now)
+        val raw = loadRaw(context, now)
+        val next = PetMath.recordTaskDone(raw, now)
+        val elapsedMs = (now - raw.lastFeedMs).coerceAtLeast(0L)
+        val twoHours = 2L * 3_600_000L
+        val nextDecayMs = if (elapsedMs >= twoHours) now - (elapsedMs % twoHours) else raw.lastFeedMs
+        save(context, next, lastDecayMs = nextDecayMs, actualFeedMs = actualFeed)
         DivePilotWidgets.refreshAll(context)
         return next
     }
@@ -139,7 +148,7 @@ object CompanionPetStore {
     fun recordPlay(context: Context): PetStatus {
         val now = System.currentTimeMillis()
         val next = PetMath.recordPlay(loadRaw(context, now), now)
-        save(context, next)
+        save(context, next, lastDecayMs = now, actualFeedMs = now)
         DivePilotWidgets.refreshAll(context)
         return next
     }

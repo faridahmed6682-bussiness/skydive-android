@@ -74,6 +74,9 @@ object OpenUrlPolicy {
     fun validate(rawUrl: String): SafeUrlCheck {
         val raw = rawUrl.trim()
         if (raw.isEmpty()) return SafeUrlCheck(false, reason = "empty_url")
+        if (raw.any { it == '\\' || it.code < 0x20 || it.code == 0x7F }) {
+            return SafeUrlCheck(false, reason = "invalid_chars")
+        }
         val lower = raw.lowercase()
         if (!lower.startsWith("https://")) {
             return SafeUrlCheck(false, reason = "https_only_required")

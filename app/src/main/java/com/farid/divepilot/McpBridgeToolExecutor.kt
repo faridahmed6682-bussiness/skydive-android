@@ -357,6 +357,10 @@ class McpBridgeToolExecutor(private val context: Context) {
                 "batch_actions" -> execBatchActions(args)
                 "draw_screen_art" -> execDrawScreenArt(args)
                 "companion_perform" -> execCompanionPerform(args)
+                "chrome_open" -> execChromeOpen(args)
+                "chrome_tab_action" -> execChromeTabAction(args)
+                "chrome_read_page" -> ChromeController.readPageInfo(appCtx, PilotAccessibilityService.instance)
+                "chrome_find_in_page" -> ChromeController.findInPage(PilotAccessibilityService.instance, args.optString("query", ""))
                 else -> JSONObject()
                     .put("status", "failed")
                     .put("tool", toolName)
@@ -369,11 +373,30 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("error", e.message ?: e.javaClass.simpleName)
         }
 
+        // Attach concise actionable recovery hint when any tool fails (MCP Builder best practice).
+        if (result.optString("status") == "failed" && !result.has("hint")) {
+            val errMsg = result.optString("error", result.optString("message", ""))
+            McpActionableHints.suggest(
+                toolName = toolName,
+                errorMessage = errMsg,
+                blocked = result.optBoolean("blocked", false),
+                currentPkg = PilotAccessibilityService.currentPackage
+            )?.let { h ->
+                result.put("hint", h.hint)
+                if (h.suggestedTool.isNotBlank()) result.put("suggestedTool", h.suggestedTool)
+            }
+        }
+
         // Record safe successful actions + semantic locator into Action Cache v2 when a Muse session is active.
         val succeeded = result.optString("status") == "success" &&
             !result.optBoolean("blocked", false) &&
             !result.optBoolean("denied", false)
-        if (toolName !in setOf("batch_actions", "run_skill", "list_skills", "list_apps", "device_status", "wait_for_text", "draw_screen_art", "companion_perform")) {
+        if (toolName !in setOf(
+                "batch_actions", "run_skill", "list_skills", "list_apps",
+                "device_status", "wait_for_text", "draw_screen_art", "companion_perform",
+                "chrome_open", "chrome_tab_action", "chrome_read_page", "chrome_find_in_page"
+            )
+        ) {
             McpActionCache.recordSemanticStep(
                 context = appCtx,
                 toolName = toolName,
@@ -1551,6 +1574,7 @@ class McpBridgeToolExecutor(private val context: Context) {
         val allowedBatchTools = setOf(
             "tap", "tap_id", "tap_by_text", "type_text", "swipe", "scroll_until_text",
             "wait_for_text", "press_key", "open_app", "open_url", "open_settings_panel",
+            "chrome_open", "chrome_tab_action", "chrome_find_in_page",
             "press_back", "press_home", "wait"
         )
         val results = JSONArray()
@@ -1816,10 +1840,13 @@ class McpBridgeToolExecutor(private val context: Context) {
             .put("status", "failed")
             .put("tool", "draw_screen_art")
             .put("error", "Skydive Cat companion is not attached yet. Open DivePilot once to enable.")
+        val failed = msg.startsWith("Stealth ") || msg.startsWith("আগে Overlay") ||
+            msg.startsWith("একটু অপেক্ষা") || msg.startsWith("আঁকার ডেটা")
         return JSONObject()
-            .put("status", "success")
+            .put("status", if (failed) "failed" else "success")
             .put("tool", "draw_screen_art")
             .put("preset", effectivePreset.id)
+            .put(if (failed) "error" else "message", msg)
             .put("message", msg)
     }
 
@@ -1874,10 +1901,49 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("status", "failed")
                 .put("tool", "companion_perform")
                 .put("error", "Skydive Cat companion is not attached yet.")
+        val failed = msg.startsWith("Stealth ") || msg.startsWith("আগে Overlay") ||
+            msg.startsWith("একটু অপেক্ষা")
         return JSONObject()
-            .put("status", "success")
+            .put("status", if (failed) "failed" else "success")
             .put("tool", "companion_perform")
             .put("action", raw)
+            .put(if (failed) "error" else "message", msg)
             .put("message", msg)
+    }
+
+    /** MCP tool: smart Chrome opener with tab reuse vs new tab & Chrome App-Link lock. */
+    private fun execChromeOpen(args: JSONObject): JSONObject {
+        val target = args.optString("url", args.optString("query", "")).trim()
+        val modeRaw = args.optString("mode", "reuse").trim().lowercase()
+        val mode = if (modeRaw == "new_tab" || modeRaw == "new") ChromeTabMode.NEW_TAB else ChromeTabMode.REUSE
+        val preferChrome = args.optBoolean("prefer_chrome", true)
+        val group = args.optString("group", "default")
+        val beforePkg = PilotAccessibilityService.currentPackage
+        val beforeLabels = lastIndexedNodes.map { it.safeLabel }
+        val a11y = PilotAccessibilityService.instance
+        val out = ChromeController.openSmart(appCtx, target, mode, preferChrome, group, a11y)
+        if (out.optString("status") == "success") {
+            stuckBrake.reset()
+            return attachAutoObserve(out, a11y, args, beforePkg, beforeLabels)
+        }
+        return out
+    }
+
+    /** MCP tool: Chrome tab lifecycle & specialist actions (new/close/switch/reload/desktop_site/list_tabs/back/dismiss_popup/cdp_status). */
+    private fun execChromeTabAction(args: JSONObject): JSONObject {
+        val action = args.optString("action", "list_tabs").trim().lowercase()
+        if (action == "cdp_status") {
+            return ChromeCdpBridge.status(appCtx, Settings(appCtx).chromeCdpEnabled)
+                .put("status", "success")
+                .put("tool", "chrome_tab_action")
+                .put("action", "cdp_status")
+        }
+        val query = args.optString("query", args.optString("tab", ""))
+        val a11y = PilotAccessibilityService.instance
+        val out = ChromeController.performTabAction(appCtx, a11y, action, query)
+        if (out.optString("status") == "success" && action != "list_tabs") {
+            stuckBrake.reset()
+        }
+        return out
     }
 }

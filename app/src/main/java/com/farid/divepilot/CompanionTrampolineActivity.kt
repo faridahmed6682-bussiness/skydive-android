@@ -108,8 +108,18 @@ class CompanionTrampolineActivity : Activity() {
                 toastMain(appCtx, "Stealth মোড চালু — বিড়াল দেখতে Stealth বন্ধ করুন")
                 return
             }
-            val companion = SharedCompanionBus.get() ?: CompanionStageOverlay(appCtx).also {
-                SharedCompanionBus.attach(it)
+            val companion = SharedCompanionBus.get() ?: CompanionStageOverlay(appCtx).also { created ->
+                created.onTalkRequested = {
+                    try {
+                        appCtx.startActivity(
+                            Intent(appCtx, MainActivity::class.java).apply {
+                                this.action = MainActivity.ACTION_QUICK_VOICE
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    } catch (_: Exception) {}
+                }
+                SharedCompanionBus.attach(created)
             }
             companion.show()
             val compAction: CompanionAction = when (action) {
