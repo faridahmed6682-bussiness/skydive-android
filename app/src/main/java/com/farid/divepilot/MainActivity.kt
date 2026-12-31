@@ -468,7 +468,9 @@ class MainActivity : ComponentActivity() {
                 onToggleVoice = { handlePipVoiceToggle() },
                 onOpenCommand = { openTopPipCommandFromPip() },
                 onSendToMuseQuick = { prompt ->
+                    appendLog("🚀 Muse-এ পাঠানো হচ্ছে: ${SecretMasker.maskShort(prompt, 48)}")
                     MuseHandoff.sendPromptToMuse(this, prompt) { res ->
+                        appendLog("🤖 Muse: ${res.message}")
                         toast(res.message)
                     }
                 }
@@ -820,6 +822,7 @@ class MainActivity : ComponentActivity() {
             }
         },
         onStartGoal = { goal -> startGoal(goal) },
+        onStartGoalLocal = { goal -> startGoal(goal, forceLocalApi = true) },
         onStopAll = { engine.stop(); live?.stop(); refreshAllState() },
         onVoiceTap = { startListening() },
         onToggleLive = { toggleLive() },
@@ -1860,7 +1863,11 @@ class MainActivity : ComponentActivity() {
         live?.start(LiveProtocol.orderPoolForLive(settings.keyPool("gemini")), settings.liveModel)
     }
 
-    private fun startGoal(goal: String, resume: TaskCheckpoint? = null): String {
+    private fun startGoal(
+        goal: String,
+        resume: TaskCheckpoint? = null,
+        forceLocalApi: Boolean = false
+    ): String {
         val g = goal.trim()
         if (g.isBlank()) { toast("আগে কাজটা লিখুন বা বলুন"); return "কাজ খালি" }
         if (g.lowercase() in setOf("stop", "থামো", "বন্ধ করো", "থামাও")) {
@@ -1907,8 +1914,8 @@ class MainActivity : ComponentActivity() {
                 return "ক্রোমে কাজ শুরু হয়েছে…"
             }
         }
-        // User requirement: route all tasks through Muse by default (uses Action Cache for safe repeat tasks).
-        if (resume == null && MuseHandoff.isAlwaysRouteThroughMuse(this)) {
+        // Route goals through Muse when enabled, unless user explicitly tapped the Own API button.
+        if (resume == null && !forceLocalApi && MuseHandoff.isAlwaysRouteThroughMuse(this)) {
             appendLog("🚀 Muse-এ পাঠানো হচ্ছে: ${SecretMasker.maskShort(g, 48)}")
             MuseHandoff.sendPromptToMuse(this, g) { res ->
                 appendLog("🤖 Muse: ${res.message}")
@@ -1970,12 +1977,16 @@ class MainActivity : ComponentActivity() {
         if (engine.isRunning()) return "আগের কাজ চলছে — আগে থামাতে হবে"
         if (settings.showBubble && !settings.stealthExecution) overlay.showBubble()
         AgentService.start(this, "কাজ চলছে")
-        moveTaskToBack(true)
         val started = if (resume != null) engine.start(g, resume.history, resume.nextStep)
         else engine.start(g)
         if (!started) {
             maybeStopAgentService()
             return "আগের কাজ চলছে — আগে থামাতে হবে"
+        }
+        if (DisplayModeManager.state.value.effectiveMode == WorkDisplayMode.PIP) {
+            enterPipMode()
+        } else {
+            moveTaskToBack(true)
         }
         refreshAllState()
         return "কাজ শুরু হয়েছে: $g"

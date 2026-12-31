@@ -117,6 +117,7 @@ data class DivePilotUiState(
 class DivePilotActions(
     val onGoalChange: (String) -> Unit,
     val onStartGoal: (String) -> Unit,
+    val onStartGoalLocal: (String) -> Unit = onStartGoal,
     val onStopAll: () -> Unit,
     val onVoiceTap: () -> Unit,
     val onToggleLive: () -> Unit,

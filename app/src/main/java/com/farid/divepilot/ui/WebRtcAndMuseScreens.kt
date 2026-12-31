@@ -303,7 +303,7 @@ fun MuseHandoffScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Always run tasks via Muse", style = MaterialTheme.typography.titleSmall, color = PilotInk)
-                        Text("Every typed/voice goal routes through Muse MCP", style = MaterialTheme.typography.bodySmall, color = PilotMuted)
+                        Text("Applies to voice & shortcuts. Home buttons always let you pick Own API or Muse.", style = MaterialTheme.typography.bodySmall, color = PilotMuted)
                     }
                     Switch(
                         checked = alwaysRouteMuse,

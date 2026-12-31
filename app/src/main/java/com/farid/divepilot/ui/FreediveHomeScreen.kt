@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
@@ -33,7 +34,6 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
@@ -65,6 +65,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -338,7 +341,7 @@ fun FreediveHomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            Icons.Rounded.Send,
+                            Icons.AutoMirrored.Rounded.Send,
                             contentDescription = null,
                             tint = PilotCyan,
                             modifier = Modifier.size(16.dp)
@@ -519,7 +522,7 @@ fun FreediveHomeScreen(
                 }
             }
 
-            // Bottom Composer Pill (30dp radius, soft pink Send button with dark icon)
+            // Bottom Composer Pill (30dp radius — spacious input + voice button)
             Surface(
                 color = CockpitSurface,
                 shape = RoundedCornerShape(30.dp),
@@ -567,31 +570,79 @@ fun FreediveHomeScreen(
                             modifier = Modifier.size(22.dp)
                         )
                     }
-                    Surface(
-                        onClick = {
-                            if (state.goalText.isNotBlank()) {
-                                val mode = DisplayModeManager.state.value.effectiveMode
-                                actions.onStartGoal(state.goalText)
-                                if (mode == WorkDisplayMode.PIP) onEnterPip()
-                            } else {
-                                actions.onVoiceTap()
-                            }
-                        },
-                        color = PilotCyan,
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("home_send_btn")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Rounded.ArrowUpward,
-                                contentDescription = "Send",
-                                tint = PilotOnAccent,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
+                }
+            }
+
+            // Dual Action Row: Run with Own API (left) vs Send to Muse (right)
+            val ownApiDesc = stringResource(R.string.home_run_own_api_desc)
+            val sendMuseDesc = stringResource(R.string.home_send_to_muse_desc)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = {
+                        actions.onStartGoalLocal(state.goalText)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PilotCyan,
+                        contentColor = PilotOnAccent
+                    ),
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .semantics { contentDescription = ownApiDesc }
+                        .testTag("home_send_api_btn")
+                ) {
+                    Icon(
+                        Icons.Rounded.ArrowUpward,
+                        contentDescription = null,
+                        tint = PilotOnAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.home_run_own_api),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        if (state.goalText.isNotBlank()) onSendToMuseQuick(state.goalText)
+                        else onOpenMuse()
+                    },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = CockpitSurface,
+                        contentColor = PilotInk
+                    ),
+                    border = BorderStroke(1.dp, PilotCyan.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .semantics { contentDescription = sendMuseDesc }
+                        .testTag("home_send_muse_btn")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = null,
+                        tint = PilotCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.home_send_to_muse),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -599,9 +650,9 @@ fun FreediveHomeScreen(
             val museFirst by com.farid.divepilot.MuseHandoff.alwaysRouteFlow(context).collectAsState()
             Text(
                 text = if (museFirst) {
-                    "Mode: ${displaySnap.effectiveMode.label} • All tasks run via Muse MCP"
+                    "Mode: ${displaySnap.effectiveMode.label} • Voice: Muse • Buttons: Choose"
                 } else {
-                    "Mode: ${displaySnap.effectiveMode.label} • Local agent & Muse MCP"
+                    "Mode: ${displaySnap.effectiveMode.label} • Own API or Muse MCP"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = PilotMuted,
