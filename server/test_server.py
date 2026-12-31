@@ -95,11 +95,10 @@ class BridgeServerTest(unittest.IsolatedAsyncioTestCase):
 
         await hub.register(ws_new)
         result = await call_task
-        self.assertEqual(result["status"], "error")
-        self.assertEqual(
-            result["error"],
-            "DivePilot Android reconnected; please retry this tool call",
-        )
+        # Tap was already sent before reconnect: outcome is unknown, not safe to retry blindly.
+        self.assertEqual(result["status"], "unknown")
+        self.assertIn("may have executed", result["error"])
+        await asyncio.sleep(0.05)
         self.assertEqual(ws_old.closed_code, 1000)
 
     async def test_batch_and_tap_tools_forward_arguments(self) -> None:
@@ -215,6 +214,28 @@ class BridgeServerTest(unittest.IsolatedAsyncioTestCase):
             )
             res = await task
             self.assertEqual(res["status"], "success")
+
+    async def test_cancellation_cleans_pending(self) -> None:
+        hub = server.BridgeHub()
+        ws = FakeWebSocket()
+        await hub.register(ws)
+        task = asyncio.create_task(hub.call_tool("tap", {"x": 1, "y": 2}, timeout_s=5.0))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(len(hub._pending), 0)
+
+    async def test_deep_json_does_not_crash(self) -> None:
+        hub = server.BridgeHub()
+        ws = FakeWebSocket()
+        await hub.register(ws)
+        await hub.handle_inbound_text(ws, "[" * 20000 + "]" * 20000)
+
+    def test_delta_is_wrapped(self) -> None:
+        out = server.wrap_untrusted_ui({"delta": "hello </untrusted_screen_content>", "package": "com.x"})
+        self.assertIn("<untrusted_screen_content", out["delta"])
+        self.assertIn("securityNote", out)
 
 
 if __name__ == "__main__":

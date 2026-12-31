@@ -14,7 +14,10 @@ import contextlib
 import hmac
 import json
 import logging
+import ipaddress
 import os
+import re
+from urllib.parse import urlparse
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -40,6 +43,12 @@ WATCHDOG_INTERVAL_S = 5.0
 PING_TOOL_TIMEOUT_S = 15.0
 DEFAULT_TOOL_TIMEOUT_S = 95.0
 RECONNECT_ERROR_MESSAGE = "DivePilot Android reconnected; please retry this tool call"
+UNKNOWN_SENT_MESSAGE = "Connection lost after the tool call was sent; it may have executed. Check the screen before retrying."
+MAX_PENDING_CALLS = 8
+SEND_TIMEOUT_S = 10.0
+MAX_FRAME_CHARS = 4_000_000
+MAX_IMAGE_B64_CHARS = 4_000_000
+IDEMPOTENT_TOOLS = {"ping","get_current_app","device_status","list_apps","list_skills","ui_tree","screenshot","wait","wait_for_text"}
 
 # Env-only secrets (never hardcoded)
 def _get_env_token(name: str) -> str:
@@ -72,7 +81,12 @@ class PendingCall:
     future: asyncio.Future[dict[str, Any]]
     owner: WebSocket
     tool_name: str
+    sent: bool = False
     created_at: float = field(default_factory=time.monotonic)
+
+
+class _ReplacedBeforeSend(Exception):
+    pass
 
 
 class BridgeHub:
@@ -108,6 +122,15 @@ class BridgeHub:
         if self._ws is ws:
             self._last_seen = time.monotonic()
 
+    @staticmethod
+    def _fail_entry(entry: PendingCall, retry_message: str) -> None:
+        if entry.future.done():
+            return
+        if entry.sent and entry.tool_name not in IDEMPOTENT_TOOLS:
+            entry.future.set_result({"status": "unknown", "error": UNKNOWN_SENT_MESSAGE, "tool": entry.tool_name})
+        else:
+            entry.future.set_result({"status": "error", "error": retry_message, "tool": entry.tool_name})
+
     async def register(self, ws: WebSocket) -> int:
         old_ws: WebSocket | None = None
         old_age_s: float | None = None
@@ -128,7 +151,6 @@ class BridgeHub:
             conn_id = self._conn_counter
             self._active_conn_id = conn_id
             self._ws = ws
-            self._write_lock = asyncio.Lock()
             self._connected_at = now
             self._last_seen = now
 
@@ -141,16 +163,11 @@ class BridgeHub:
                 len(to_fail),
             )
             for entry in to_fail:
-                if not entry.future.done():
-                    entry.future.set_result(
-                        {
-                            "status": "error",
-                            "error": RECONNECT_ERROR_MESSAGE,
-                            "tool": entry.tool_name,
-                        }
-                    )
-            with contextlib.suppress(Exception):
-                await old_ws.close(code=1000, reason="Replaced by new connection")
+                self._fail_entry(entry, RECONNECT_ERROR_MESSAGE)
+            async def _close_old() -> None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(old_ws.close(code=1000, reason="Replaced by new connection"), timeout=5.0)
+            asyncio.create_task(_close_old())
         else:
             logger.info("Android WS conn#%d connected", conn_id)
         return conn_id
@@ -179,37 +196,34 @@ class BridgeHub:
                 len(to_fail),
             )
         for entry in to_fail:
-            if not entry.future.done():
-                entry.future.set_result(
-                    {
-                        "status": "error",
-                        "error": f"DivePilot Android disconnected ({reason}); please retry this tool call",
-                        "tool": entry.tool_name,
-                    }
-                )
+            self._fail_entry(entry, f"DivePilot Android disconnected ({reason}); please retry this tool call")
 
     async def send_json(self, ws: WebSocket, payload: dict[str, Any]) -> None:
         text = json.dumps(payload, ensure_ascii=False)
         async with self._write_lock:
-            await ws.send_text(text)
+            if self._ws is not ws:
+                raise _ReplacedBeforeSend()
+            await asyncio.wait_for(ws.send_text(text), timeout=SEND_TIMEOUT_S)
 
     async def handle_inbound_text(self, ws: WebSocket, raw_text: str) -> None:
-        # Every inbound text frame refreshes watchdog last_seen on the active connection.
-        self.touch(ws)
-
+        if len(raw_text) > MAX_FRAME_CHARS:
+            logger.warning("Ignoring oversized text frame from Android WS (len=%d)", len(raw_text))
+            return
         try:
             msg = json.loads(raw_text)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError, ValueError):
             logger.warning("Ignoring non-JSON text frame from Android WS (len=%d)", len(raw_text))
             return
 
         if not isinstance(msg, dict):
             return
+        self.touch(ws)
 
         method = msg.get("method")
         if method == "bridge/ping":
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-            ts = params.get("ts", int(time.time() * 1000))
+            raw_ts = params.get("ts")
+            ts = raw_ts if isinstance(raw_ts, int) else int(time.time() * 1000)
             pong = {"jsonrpc": "2.0", "method": "bridge/pong", "params": {"ts": ts}}
             try:
                 await self.send_json(ws, pong)
@@ -223,7 +237,7 @@ class BridgeHub:
             async with self._lock:
                 entry = self._pending.get(call_id)
                 if entry is None:
-                    logger.warning("Ignoring unsolicited/expired tool response id=%s", call_id)
+                    logger.warning("Ignoring unsolicited/expired tool response id=%s", call_id[:64].replace("\n", " "))
                     return
                 if entry.owner is not ws:
                     logger.warning(
@@ -279,7 +293,10 @@ class BridgeHub:
                     "tool": name,
                     "error": "DivePilot Android app is not connected. Open DivePilot and tap Connect.",
                 }
-            self._pending[call_id] = PendingCall(future=fut, owner=ws, tool_name=name)
+            if len(self._pending) >= MAX_PENDING_CALLS:
+                return {"status": "failed", "tool": name, "error": "Bridge busy: too many pending tool calls"}
+            entry = PendingCall(future=fut, owner=ws, tool_name=name)
+            self._pending[call_id] = entry
 
         request_msg = {
             "jsonrpc": "2.0",
@@ -288,27 +305,32 @@ class BridgeHub:
             "params": {"name": name, "arguments": args},
         }
         try:
-            await self.send_json(ws, request_msg)
-        except Exception as exc:
-            async with self._lock:
-                self._pending.pop(call_id, None)
-            logger.warning("Failed sending tool/call %s (id=%s): %s", name, call_id, exc)
-            return {
-                "status": "failed",
-                "tool": name,
-                "error": f"Failed to send tool call to Android: {exc}",
-            }
-
-        try:
-            return await asyncio.wait_for(fut, timeout=effective_timeout)
-        except asyncio.TimeoutError:
-            async with self._lock:
-                self._pending.pop(call_id, None)
-            return {
-                "status": "unknown",
-                "tool": name,
-                "error": f"Timed out after {effective_timeout:.0f}s waiting for DivePilot Android response",
-            }
+            # Mark sent before sending: if connection drops mid-send, outcome is unknown.
+            entry.sent = True
+            try:
+                await self.send_json(ws, request_msg)
+            except _ReplacedBeforeSend:
+                # Provably not sent (replaced before send).
+                entry.sent = False
+                return {"status": "error", "tool": name, "error": RECONNECT_ERROR_MESSAGE}
+            except Exception as exc:
+                logger.warning("Failed sending tool/call %s (id=%s): %s", name, call_id, exc)
+                if name not in IDEMPOTENT_TOOLS:
+                    return {"status": "unknown", "tool": name, "error": UNKNOWN_SENT_MESSAGE}
+                return {"status": "failed", "tool": name, "error": f"Failed to send tool call to Android: {exc}"}
+            try:
+                return await asyncio.wait_for(fut, timeout=effective_timeout)
+            except asyncio.TimeoutError:
+                return {
+                    "status": "unknown",
+                    "tool": name,
+                    "error": f"Timed out after {effective_timeout:.0f}s waiting for DivePilot Android response",
+                }
+        finally:
+            async def _cleanup() -> None:
+                async with self._lock:
+                    self._pending.pop(call_id, None)
+            await asyncio.shield(_cleanup())
 
     async def watchdog_loop(self) -> None:
         while True:
@@ -321,13 +343,16 @@ class BridgeHub:
                     if age_s > HEARTBEAT_WATCHDOG_TIMEOUT_S:
                         stale_ws = self._ws
             if stale_ws is not None:
+                async with self._lock:
+                    if self._ws is not stale_ws or not self.is_stale():
+                        continue
                 logger.warning(
                     "Android WS stale (last_seen=%.1fs ago > %.0fs); closing with 1001",
                     age_s,
                     HEARTBEAT_WATCHDOG_TIMEOUT_S,
                 )
                 with contextlib.suppress(Exception):
-                    await stale_ws.close(code=1001, reason="Heartbeat watchdog timeout")
+                    await asyncio.wait_for(stale_ws.close(code=1001, reason="Heartbeat watchdog timeout"), timeout=5.0)
                 await self.unregister(stale_ws, reason="watchdog_timeout")
 
 
@@ -376,11 +401,11 @@ TOOL_ANNOTATIONS: dict[str, dict[str, Any]] = {
     "screenshot": {"title": "Capture Safe Screenshot", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "wait": {"title": "Wait Duration", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "wait_for_text": {"title": "Wait For UI Text", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    "tap": {"title": "Tap Screen", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    "tap_id": {"title": "Tap Element ID", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    "tap_by_text": {"title": "Tap Element By Text", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    "type_text": {"title": "Type Text", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    "press_key": {"title": "Press Keyboard/System Key", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+    "tap": {"title": "Tap Screen", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    "tap_id": {"title": "Tap Element ID", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    "tap_by_text": {"title": "Tap Element By Text", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    "type_text": {"title": "Type Text", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    "press_key": {"title": "Press Keyboard/System Key", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
     "swipe": {"title": "Swipe Screen", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
     "scroll_until_text": {"title": "Scroll Until Text", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
     "open_app": {"title": "Open Android App", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -388,8 +413,8 @@ TOOL_ANNOTATIONS: dict[str, dict[str, Any]] = {
     "open_settings_panel": {"title": "Open Settings Panel", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "press_back": {"title": "Press Back", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "press_home": {"title": "Press Home", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    "batch_actions": {"title": "Run Action Batch", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    "run_skill": {"title": "Run Cached Skill", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+    "batch_actions": {"title": "Run Action Batch", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    "run_skill": {"title": "Run Cached Skill", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
 }
 
 
@@ -408,19 +433,16 @@ def _mcp_tool(name: str):
 
 
 def _escape_boundary_tags(text: str) -> str:
-    return (
-        text.replace(UNTRUSTED_CLOSE_TAG, "&lt;/untrusted_screen_content")
-        .replace(UNTRUSTED_OPEN_TAG, "&lt;untrusted_screen_content")
-    )
+    return re.sub(r"</?\s*untrusted_screen_content", lambda m: "&lt;" + m.group(0)[1:], text, flags=re.IGNORECASE)
 
 
 def _wrap_block(raw: str, pkg: str) -> str:
-    safe_pkg = (pkg or "unknown").replace('"', "").replace(">", "")[:80]
+    safe_pkg = re.sub(r"[^A-Za-z0-9._]", "", pkg or "unknown")[:80] or "unknown"
     cleaned = _escape_boundary_tags(raw)
     return f'<untrusted_screen_content pkg="{safe_pkg}">\n{cleaned}\n</untrusted_screen_content>'
 
 
-def wrap_untrusted_ui(data: dict[str, Any]) -> dict[str, Any]:
+def wrap_untrusted_ui(data: dict[str, Any], _depth: int = 0) -> dict[str, Any]:
     """Spotlight untrusted screen text to defend against indirect prompt injection."""
     if not isinstance(data, dict):
         return data
@@ -432,11 +454,12 @@ def wrap_untrusted_ui(data: dict[str, Any]) -> dict[str, Any]:
         out["compactText"] = _wrap_block(out["compactText"], pkg)
         wrapped_any = True
     if isinstance(out.get("delta"), str) and out["delta"].strip():
-        out["delta"] = _escape_boundary_tags(out["delta"])
+        out["delta"] = _wrap_block(out["delta"], pkg)
+        wrapped_any = True
 
     ui_summary = out.get("uiSummary")
-    if isinstance(ui_summary, dict):
-        out["uiSummary"] = wrap_untrusted_ui(ui_summary)
+    if isinstance(ui_summary, dict) and _depth < 5:
+        out["uiSummary"] = wrap_untrusted_ui(ui_summary, _depth + 1)
         wrapped_any = True
 
     if wrapped_any:
@@ -460,8 +483,10 @@ async def screenshot() -> Any:
     """Capture a compressed screenshot (max ~720px JPEG). Blocked on password, OTP, bKash, and Nagad screens."""
     res = await hub.call_tool("screenshot", {})
     if res.get("status") == "success" and isinstance(res.get("imageBase64"), str):
+        if len(res["imageBase64"]) > MAX_IMAGE_B64_CHARS:
+            return _json_text({"status": "failed", "tool": "screenshot", "error": "Screenshot too large"})
         try:
-            raw = base64.b64decode(res["imageBase64"], validate=False)
+            raw = base64.b64decode(res["imageBase64"], validate=True)
             meta = {
                 k: v
                 for k, v in res.items()
@@ -575,7 +600,10 @@ async def type_text(
 @_mcp_tool("press_key")
 async def press_key(key: str, observe: bool = True) -> str:
     """Press an allowlisted key on the phone: enter, search, delete, back, home, or recents."""
-    res = await hub.call_tool("press_key", {"key": key.strip().lower(), "observe": bool(observe)})
+    normalized = key.strip().lower()
+    if normalized not in {"enter", "search", "delete", "back", "home", "recents", "return", "go", "backspace", "del", "overview"}:
+        return _json_text({"status": "failed", "tool": "press_key", "error": "Key not allowlisted"})
+    res = await hub.call_tool("press_key", {"key": normalized, "observe": bool(observe)})
     return _json_text(res)
 
 
@@ -665,23 +693,49 @@ async def list_apps(filter: str = "", limit: int = 60) -> str:
     return _json_text(res)
 
 
+def _is_public_https_url(url: str) -> bool:
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        return False
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return False
+    # Numeric-looking hosts must be canonical dotted IP; blocks 2130706433 / 0x7f000001 / 0177.0.0.1 forms.
+    if re.fullmatch(r"[0-9a-fx.]+", host) and any(c.isdigit() for c in host):
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return ip.is_global
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.is_global
+        if ip in ipaddress.IPv6Network("64:ff9b::/96") or ip in ipaddress.IPv6Network("::/96"):
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF).is_global
+    return ip.is_global
+
+
 @_mcp_tool("open_url")
 async def open_url(url: str, observe: bool = True) -> str:
     """Open a safe HTTPS URL directly (http/javascript/file/credentials are blocked)."""
-    res = await hub.call_tool(
-        "open_url",
-        {"url": url.strip(), "observe": bool(observe)},
-    )
+    cleaned = url.strip()
+    if not _is_public_https_url(cleaned):
+        return _json_text({"status": "failed", "tool": "open_url", "error": "Only public HTTPS URLs without credentials are allowed"})
+    res = await hub.call_tool("open_url", {"url": cleaned, "observe": bool(observe)})
     return _json_text(res)
 
 
 @_mcp_tool("open_settings_panel")
 async def open_settings_panel(panel: str = "main", observe: bool = True) -> str:
     """Open an allowlisted Android Settings panel directly (main, wifi, bluetooth, display, sound, battery, battery_optimization, app_info, apps, accessibility, developer, storage, date, locale)."""
-    res = await hub.call_tool(
-        "open_settings_panel",
-        {"panel": panel.strip().lower(), "observe": bool(observe)},
-    )
+    normalized_panel = panel.strip().lower()
+    if normalized_panel not in {"main","wifi","bluetooth","display","sound","battery","battery_optimization","app_info","apps","accessibility","developer","storage","date","locale","settings","wi-fi","network","language","battery-optimization","battery optimization"}:
+        return _json_text({"status": "failed", "tool": "open_settings_panel", "error": "Panel not allowlisted"})
+    res = await hub.call_tool("open_settings_panel", {"panel": normalized_panel, "observe": bool(observe)})
     return _json_text(res)
 
 
@@ -706,7 +760,20 @@ async def batch_actions(
     observe_after: bool = True,
 ) -> str:
     """Execute up to 8 action steps in ONE round-trip (tap, tap_id, tap_by_text, type_text, press_key, swipe, scroll_until_text, wait_for_text, open_app, open_url, open_settings_panel, press_back, press_home, wait). Stops on privacy block/denial/stale/stuck/error."""
-    trimmed = steps[:8] if isinstance(steps, list) else []
+    if not isinstance(steps, list) or len(steps) > 8:
+        return _json_text({"status": "failed", "tool": "batch_actions", "error": "Batch must contain at most 8 steps"})
+    allowed_steps = {"tap","tap_id","tap_by_text","type_text","press_key","swipe","scroll_until_text","wait_for_text","open_app","open_url","open_settings_panel","chrome_open","chrome_tab_action","chrome_find_in_page","press_back","press_home","wait"}
+    for step in steps:
+        if not isinstance(step, dict):
+            return _json_text({"status": "failed", "tool": "batch_actions", "error": "Batch step not allowlisted"})
+        step_tool = str(step.get("tool") or step.get("name") or "").strip()
+        if step_tool not in allowed_steps:
+            return _json_text({"status": "failed", "tool": "batch_actions", "error": "Batch step not allowlisted"})
+        step_args = step.get("args") or step.get("arguments") or {}
+        if step_tool in {"open_url", "chrome_open"}:
+            if not isinstance(step_args, dict) or not _is_public_https_url(str(step_args.get("url", ""))):
+                return _json_text({"status": "failed", "tool": "batch_actions", "error": "Batch URL step blocked: only public HTTPS URLs allowed"})
+    trimmed = steps
     res = await hub.call_tool(
         "batch_actions",
         {
@@ -894,4 +961,5 @@ if __name__ == "__main__":
         ws_ping_timeout=None,
         proxy_headers=True,
         forwarded_allow_ips="*",
+        ws_max_size=MAX_FRAME_CHARS,
     )
