@@ -159,12 +159,12 @@ class BubbleStateMachine(initial: BubbleState = BubbleState.IDLE) {
             preSpeakState = state
         }
         if (event == BubbleEvent.CONFIRM_NEEDED) preSpeakState = null
+        val savedPreSpeak = preSpeakState
         state = if (event == BubbleEvent.SPEAK_FINISHED &&
-            state == BubbleState.SPEAKING && preSpeakState != null
+            state == BubbleState.SPEAKING && savedPreSpeak != null
         ) {
-            val back = preSpeakState!!
             preSpeakState = null
-            back
+            savedPreSpeak
         } else {
             if (event != BubbleEvent.SPEAK_STARTED) preSpeakState = null
             SkyfallBubble.transition(state, event)

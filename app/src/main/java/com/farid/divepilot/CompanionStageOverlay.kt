@@ -138,7 +138,7 @@ class CompanionStageOverlay(private val context: Context) {
         // Prefer TYPE_ACCESSIBILITY_OVERLAY for click-through art when Accessibility is active
         // so Android 12+ untrusted-touch occlusion never drops touches on underlying apps.
         val type = when {
-            touchThrough && PilotAccessibilityService.instance != null && Build.VERSION.SDK_INT >= 22 ->
+            touchThrough && PilotAccessibilityService.instance != null ->
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             Build.VERSION.SDK_INT >= 26 ->
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -695,6 +695,7 @@ class CompanionStageOverlay(private val context: Context) {
                     if (moved) {
                         snapToNearestEdge(view, lp, sizePx)
                     } else if (!longPressed && e.action == MotionEvent.ACTION_UP) {
+                        view.performClick()
                         val now = System.currentTimeMillis()
                         if (now - lastTapMs < 320L) {
                             lastTapMs = 0L

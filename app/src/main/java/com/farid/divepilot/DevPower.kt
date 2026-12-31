@@ -171,10 +171,10 @@ object DevPower {
                 attrs[a.groupValues[1]] = unescapeXml(a.groupValues[2])
             }
             val b = boundsRe.matchEntire(attrs["bounds"].orEmpty()) ?: continue
-            val left = b.groupValues[1].toInt()
-            val top = b.groupValues[2].toInt()
-            val right = b.groupValues[3].toInt()
-            val bottom = b.groupValues[4].toInt()
+            val left = b.groupValues[1].toIntOrNull() ?: continue
+            val top = b.groupValues[2].toIntOrNull() ?: continue
+            val right = b.groupValues[3].toIntOrNull() ?: continue
+            val bottom = b.groupValues[4].toIntOrNull() ?: continue
             if (right <= 0 || bottom <= 0 || left >= screenW || top >= screenH) continue
             val className = attrs["class"].orEmpty()
             val clickable = attrs["clickable"] == "true" ||

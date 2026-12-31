@@ -23,7 +23,7 @@
             android:background="@drawable/widget_btn_bg"
             android:contentDescription="@string/widget_voice_desc"
             android:gravity="center"
-            android:text="🎙 Voice"
+            android:text="@string/widget_btn_voice_label"
             android:textColor="#22D3EE"
             android:textSize="12sp"
             android:textStyle="bold" />
@@ -37,7 +37,7 @@
             android:background="@drawable/widget_btn_bg"
             android:contentDescription="@string/widget_pet_desc"
             android:gravity="center"
-            android:text="🐾 Pet"
+            android:text="@string/widget_btn_pet_label"
             android:textColor="#FB7185"
             android:textSize="12sp"
             android:textStyle="bold" />
@@ -51,7 +51,7 @@
             android:background="@drawable/widget_btn_bg"
             android:contentDescription="@string/widget_bridge_desc"
             android:gravity="center"
-            android:text="⚡ Bridge"
+            android:text="@string/widget_btn_bridge_label"
             android:textColor="#34D399"
             android:textSize="12sp"
             android:textStyle="bold" />

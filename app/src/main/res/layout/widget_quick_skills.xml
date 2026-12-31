@@ -19,7 +19,7 @@
         android:gravity="center"
         android:maxLines="2"
         android:padding="4dp"
-        android:text="✨ লাভ"
+        android:text="@string/skill_btn_love_label"
         android:textColor="#E2E8F0"
         android:textSize="11sp" />
 
@@ -35,7 +35,7 @@
         android:gravity="center"
         android:maxLines="2"
         android:padding="4dp"
-        android:text="💃 নাচ"
+        android:text="@string/skill_btn_dance_label"
         android:textColor="#E2E8F0"
         android:textSize="11sp" />
 
@@ -51,7 +51,7 @@
         android:gravity="center"
         android:maxLines="2"
         android:padding="4dp"
-        android:text="🎵 গান"
+        android:text="@string/skill_btn_music_label"
         android:textColor="#E2E8F0"
         android:textSize="11sp" />
 
@@ -63,7 +63,7 @@
         android:background="@drawable/widget_btn_bg"
         android:contentDescription="@string/widget_bridge_desc"
         android:gravity="center"
-        android:text="⚡"
+        android:text="@string/cat_widget_energy_emoji"
         android:textColor="#34D399"
         android:textSize="16sp" />
 
@@ -75,7 +75,7 @@
         android:background="@drawable/widget_stop_bg"
         android:contentDescription="@string/shortcut_stop_long"
         android:gravity="center"
-        android:text="STOP"
+        android:text="@string/skill_btn_stop_label"
         android:textColor="#FFFFFF"
         android:textSize="11sp"
         android:textStyle="bold" />

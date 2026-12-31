@@ -566,9 +566,10 @@ class AgentEngine(
                 val tStepStart = System.currentTimeMillis()
                 val beforePkg = PilotAccessibilityService.currentPackage
                 val liveSeqNow = a11y.currentUiSeq()
+                val bundleNow = lastRefreshBundle
                 val reusedFrame = handedOffScreen?.takeIf { frame ->
                     frame.isReusable(beforePkg, liveSeqNow, steers.isNotEmpty()) &&
-                        (lastRefreshBundle == null || lastRefreshBundle!!.isReusable(
+                        (bundleNow == null || bundleNow.isReusable(
                             beforePkg, liveSeqNow, frame.screenSig, steers.isNotEmpty()
                         ))
                 }
@@ -2805,24 +2806,26 @@ class AgentEngine(
                     } else {
                         activeSweepSeed = null
                     }
-                } else if (ScrollGeometry.isScrollAction(execAction.action) && activeSweepSeed != null) {
-                    val seedNow = activeSweepSeed!!
-                    if (!ok || lastNoChange || afterPkg != seedNow.pkg) {
-                        activeSweepSeed = null
-                        if (lastNoChange && afterPkg == seedNow.pkg) {
-                            forcePlannerNext = true
-                            history.add("[PageSweep] ${execAction.action} reached end of list (NO_CHANGE). Switch scroll direction (scroll_left/right/up), pick another tab, or finish.")
-                            log("📜 পেজের শেষ প্রান্তে পৌঁছেছে — নতুন দিক বা ধাপ খুঁজছি")
-                        }
-                    } else {
-                        // Real scroll shifted the viewport: clear old screen-slot keys so new rows
-                        // (even with identical names like "Tanvir Islam") are swept cleanly.
-                        // Already-sent buttons are naturally skipped because apps flip them to Cancel/Requested/Following.
-                        sweptRowKeys.clear()
-                        if (PageBatchSweeper.countVisibleMatches(afterElems, seedNow, sweptRowKeys) == 0) {
-                            emptySweepScrolls = if (PageBatchSweeper.hasEndOfResults(afterElems)) 2 else emptySweepScrolls + 1
+                } else if (ScrollGeometry.isScrollAction(execAction.action)) {
+                    val seedNow = activeSweepSeed
+                    if (seedNow != null) {
+                        if (!ok || lastNoChange || afterPkg != seedNow.pkg) {
+                            activeSweepSeed = null
+                            if (lastNoChange && afterPkg == seedNow.pkg) {
+                                forcePlannerNext = true
+                                history.add("[PageSweep] ${execAction.action} reached end of list (NO_CHANGE). Switch scroll direction (scroll_left/right/up), pick another tab, or finish.")
+                                log("📜 পেজের শেষ প্রান্তে পৌঁছেছে — নতুন দিক বা ধাপ খুঁজছি")
+                            }
                         } else {
-                            emptySweepScrolls = 0
+                            // Real scroll shifted the viewport: clear old screen-slot keys so new rows
+                            // (even with identical names like "Tanvir Islam") are swept cleanly.
+                            // Already-sent buttons are naturally skipped because apps flip them to Cancel/Requested/Following.
+                            sweptRowKeys.clear()
+                            if (PageBatchSweeper.countVisibleMatches(afterElems, seedNow, sweptRowKeys) == 0) {
+                                emptySweepScrolls = if (PageBatchSweeper.hasEndOfResults(afterElems)) 2 else emptySweepScrolls + 1
+                            } else {
+                                emptySweepScrolls = 0
+                            }
                         }
                     }
                 }

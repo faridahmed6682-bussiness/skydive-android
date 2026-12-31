@@ -89,14 +89,16 @@ object IntentCommandParser {
         if ("timer" in low || "টাইমার" in low) {
             val m = Regex("(\\d+)\\s*(hour|hr|ঘণ্টা|ঘন্টা|min|minute|মিনিট|sec|second|সেকেন্ড)", RegexOption.IGNORE_CASE).find(low)
             if (m != null) {
-                val n = m.groupValues[1].toIntOrNull() ?: 0
+                val n = m.groupValues[1].toLongOrNull() ?: 0L
                 val unit = m.groupValues[2].lowercase()
                 val seconds = when {
-                    unit.startsWith("hour") || unit == "hr" || "ঘ" in unit -> n * 3600
-                    unit.startsWith("min") || "মি" in unit -> n * 60
+                    unit.startsWith("hour") || unit == "hr" || "ঘ" in unit ->
+                        if (n > 24L) -1L else n * 3600L
+                    unit.startsWith("min") || "মি" in unit ->
+                        if (n > 1440L) -1L else n * 60L
                     else -> n
                 }
-                if (seconds in 1..86_400) return DirectCommand.SetTimer(seconds, "DivePilot timer")
+                if (seconds in 1L..86_400L) return DirectCommand.SetTimer(seconds.toInt(), "DivePilot timer")
             }
         }
 
@@ -133,12 +135,12 @@ object IntentCommandParser {
                 Regex("(\\d{1,2})\\s*(?:am|pm|টায়|টায়|টা|o'?clock)(?=\\s|$|[.,।])", RegexOption.IGNORE_CASE).find(low)
             } else null
             if (hm != null || hourOnly != null) {
-                var hour = (hm ?: hourOnly)!!.groupValues[1].toIntOrNull() ?: -1
+                var hour = (hm ?: hourOnly)?.groupValues?.get(1)?.toIntOrNull() ?: -1
                 val minute = hm?.groupValues?.get(2)?.toIntOrNull() ?: 0
-                if (("pm" in low || "রাত" in low || "বিকাল" in low || "বিকেল" in low || "দুপুর" in low) && hour in 1..11) {
-                    hour += 12
-                } else if (("am" in low || "ভোর" in low || "সকাল" in low) && hour == 12) {
+                if (("am" in low || "ভোর" in low || "সকাল" in low || "রাত" in low || "midnight" in low) && hour == 12) {
                     hour = 0
+                } else if (("pm" in low || "রাত" in low || "বিকাল" in low || "বিকেল" in low || "দুপুর" in low) && hour in 1..11) {
+                    hour += 12
                 }
                 if (hour in 0..23 && minute in 0..59) {
                     return DirectCommand.SetAlarm(hour, minute, "DivePilot alarm")

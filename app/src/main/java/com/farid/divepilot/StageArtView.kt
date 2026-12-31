@@ -55,6 +55,32 @@ class StageArtView(context: Context) : View(context) {
     private val measure = PathMeasure()
     private val tipPos = FloatArray(2)
     private val sparkles = ArrayList<Sparkle>(48)
+    private val sparklePool = ArrayList<Sparkle>(48)
+
+    private fun spawnSparkle(
+        x: Float,
+        y: Float,
+        vx: Float,
+        vy: Float,
+        maxLife: Float,
+        size: Float,
+        color: Int
+    ) {
+        val reused = if (sparklePool.isNotEmpty()) sparklePool.removeAt(sparklePool.lastIndex) else null
+        if (reused != null) {
+            reused.x = x
+            reused.y = y
+            reused.vx = vx
+            reused.vy = vy
+            reused.life = 0f
+            reused.maxLife = maxLife
+            reused.size = size
+            reused.color = color
+            sparkles.add(reused)
+        } else {
+            sparkles.add(Sparkle(x, y, vx, vy, 0f, maxLife, size, color))
+        }
+    }
 
     private var strokePointsList: List<List<Int>> = emptyList()
     private var primaryColor = Color.parseColor("#FFFB7185")
@@ -104,17 +130,14 @@ class StageArtView(context: Context) : View(context) {
             if (fest != null && width > 0 && sparkles.size < 42 && elapsedSec < totalDurationSec - 0.9f) {
                 val palette = if (fest == FestiveKind.PETAL_SHOWER) petalPalette else rainPalette
                 val xSpawn = ((elapsedSec * 1337f + sparkles.size * 97f) % width.toFloat())
-                sparkles.add(
-                    Sparkle(
-                        x = xSpawn,
-                        y = -12f * d,
-                        vx = sin(elapsedSec * 4.5f + sparkles.size) * 28f * d,
-                        vy = (if (fest == FestiveKind.PETAL_SHOWER) 95f else 155f) * d,
-                        life = 0f,
-                        maxLife = 2.6f,
-                        size = (if (fest == FestiveKind.PETAL_SHOWER) 6.5f else 4.2f) * d,
-                        color = palette[sparkles.size % palette.size]
-                    )
+                spawnSparkle(
+                    x = xSpawn,
+                    y = -12f * d,
+                    vx = sin(elapsedSec * 4.5f + sparkles.size) * 28f * d,
+                    vy = (if (fest == FestiveKind.PETAL_SHOWER) 95f else 155f) * d,
+                    maxLife = 2.6f,
+                    size = (if (fest == FestiveKind.PETAL_SHOWER) 6.5f else 4.2f) * d,
+                    color = palette[sparkles.size % palette.size]
                 )
             }
 
@@ -133,6 +156,7 @@ class StageArtView(context: Context) : View(context) {
                 s.life += dt
                 if (s.life >= s.maxLife) {
                     sparkles.removeAt(i)
+                    if (sparklePool.size < 48) sparklePool.add(s)
                 } else {
                     s.x += s.vx * dt
                     s.y += s.vy * dt
@@ -374,17 +398,14 @@ class StageArtView(context: Context) : View(context) {
                         canvas.drawCircle(tipPos[0], tipPos[1], 4.8f * d, nibCorePaint)
                         if (sparkles.size < 36) {
                             val ang = (elapsedSec * 19f)
-                            sparkles.add(
-                                Sparkle(
-                                    x = tipPos[0],
-                                    y = tipPos[1],
-                                    vx = cos(ang) * 28f * d,
-                                    vy = sin(ang) * 28f * d - 16f * d,
-                                    life = 0f,
-                                    maxLife = 0.48f,
-                                    size = 3.0f * d,
-                                    color = primaryColor
-                                )
+                            spawnSparkle(
+                                x = tipPos[0],
+                                y = tipPos[1],
+                                vx = cos(ang) * 28f * d,
+                                vy = sin(ang) * 28f * d - 16f * d,
+                                maxLife = 0.48f,
+                                size = 3.0f * d,
+                                color = primaryColor
                             )
                         }
                     }

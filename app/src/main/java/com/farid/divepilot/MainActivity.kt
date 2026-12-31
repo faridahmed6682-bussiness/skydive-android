@@ -24,6 +24,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import com.farid.divepilot.ui.DivePilotActions
@@ -640,6 +641,7 @@ class MainActivity : ComponentActivity() {
         updatePipParamsIfNeeded()
     }
 
+    @RequiresApi(Build.VERSION_CODES.O)
     private fun buildPipParams(paused: Boolean, voiceOn: Boolean = liveActive): PictureInPictureParams {
         val voiceIntent = PendingIntent.getBroadcast(
             this,

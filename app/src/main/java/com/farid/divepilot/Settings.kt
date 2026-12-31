@@ -934,21 +934,28 @@ class Settings(context: Context) {
     private fun readEncrypted(pref: String): String {
         val blob = prefs.getString(pref, null) ?: return ""
         return try {
-            val (ivB64, ctB64) = blob.split(":", limit = 2)
+            val parts = blob.split(":", limit = 2)
+            if (parts.size != 2) return ""
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(
                 Cipher.DECRYPT_MODE, secretKey(),
-                GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP))
+                GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP))
             )
-            String(cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP)), Charsets.UTF_8)
-        } catch (e: Exception) { "" }
+            String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
+        } catch (_: Exception) { "" }
     }
 
     fun hasApiKey(): Boolean = apiKey().isNotBlank()
 
     private fun secretKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry("divepilot_key", null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val existing = try {
+            (ks.getEntry("divepilot_key", null) as? KeyStore.SecretKeyEntry)?.secretKey
+        } catch (_: java.security.UnrecoverableKeyException) {
+            try { ks.deleteEntry("divepilot_key") } catch (_: Exception) {}
+            null
+        }
+        if (existing != null) return existing
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
             KeyGenParameterSpec.Builder(

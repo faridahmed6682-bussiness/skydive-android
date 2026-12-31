@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -166,11 +167,13 @@ object McpBridgeClient {
             }
         }
         appendLog("🔌 Disconnected: ${McpBridgePolicy.redactForLog(reason, activeToken)}")
-        _state.value = _state.value.copy(
-            status = McpBridgeStatus.OFFLINE,
-            detail = reason,
-            reconnectAttempt = 0
-        )
+        _state.update {
+            it.copy(
+                status = McpBridgeStatus.OFFLINE,
+                detail = reason,
+                reconnectAttempt = 0
+            )
+        }
         activeAppCtx?.let {
             McpBridgeService.updateNotification(it, "অফলাইন", reason)
             DivePilotWidgets.refreshAll(it)
@@ -184,11 +187,13 @@ object McpBridgeClient {
     }
 
     private fun wakeServer(healthUrl: String) {
-        _state.value = _state.value.copy(
-            status = McpBridgeStatus.CONNECTING,
-            detail = "Render সার্ভার জাগানো হচ্ছে (/health)…",
-            endpoint = activeEndpoint
-        )
+        _state.update {
+            it.copy(
+                status = McpBridgeStatus.CONNECTING,
+                detail = "Render সার্ভার জাগানো হচ্ছে (/health)…",
+                endpoint = activeEndpoint
+            )
+        }
         try {
             val req = Request.Builder()
                 .url(healthUrl)
@@ -215,12 +220,14 @@ object McpBridgeClient {
         } catch (_: Exception) {}
         activeSocket = null
 
-        _state.value = _state.value.copy(
-            status = McpBridgeStatus.CONNECTING,
-            detail = "WebSocket handshake হচ্ছে…",
-            endpoint = wsUrl,
-            reconnectAttempt = reconnectAttempt.get()
-        )
+        _state.update {
+            it.copy(
+                status = McpBridgeStatus.CONNECTING,
+                detail = "WebSocket handshake হচ্ছে…",
+                endpoint = wsUrl,
+                reconnectAttempt = reconnectAttempt.get()
+            )
+        }
         activeAppCtx?.let { McpBridgeService.updateNotification(it, "কানেক্ট হচ্ছে…", wsUrl) }
 
         val request = Request.Builder()
@@ -240,13 +247,15 @@ object McpBridgeClient {
                 lastInboundAtMs.set(now)
                 lastPongAtMs.set(now)
                 appendLog("✅ MCP Bridge online")
-                _state.value = _state.value.copy(
-                    status = McpBridgeStatus.ONLINE,
-                    detail = "সংযুক্ত — Muse কমান্ডের জন্য প্রস্তুত",
-                    endpoint = wsUrl,
-                    lastPongAtMs = now,
-                    reconnectAttempt = 0
-                )
+                _state.update {
+                    it.copy(
+                        status = McpBridgeStatus.ONLINE,
+                        detail = "সংযুক্ত — Muse কমান্ডের জন্য প্রস্তুত",
+                        endpoint = wsUrl,
+                        lastPongAtMs = now,
+                        reconnectAttempt = 0
+                    )
+                }
                 activeAppCtx?.let {
                     McpBridgeService.updateNotification(it, "অনলাইন", "Muse-এর সাথে সংযুক্ত")
                     DivePilotWidgets.refreshAll(it)
@@ -333,7 +342,7 @@ object McpBridgeClient {
                 McpBridgePolicy.InboundKind.BRIDGE_PONG -> {
                     val now = System.currentTimeMillis()
                     lastPongAtMs.set(now)
-                    _state.value = _state.value.copy(lastPongAtMs = now)
+                    _state.update { it.copy(lastPongAtMs = now) }
                     return
                 }
                 McpBridgePolicy.InboundKind.BRIDGE_PING -> {
@@ -423,11 +432,13 @@ object McpBridgeClient {
         val attempt = reconnectAttempt.getAndIncrement()
         val delayMs = McpBridgePolicy.nextBackoffMs(attempt)
         appendLog("🔄 $safeReason — ${delayMs / 1000}s পর আবার চেষ্টা")
-        _state.value = _state.value.copy(
-            status = McpBridgeStatus.ERROR,
-            detail = "$safeReason (${delayMs / 1000}s পর retry)",
-            reconnectAttempt = attempt + 1
-        )
+        _state.update {
+            it.copy(
+                status = McpBridgeStatus.ERROR,
+                detail = "$safeReason (${delayMs / 1000}s পর retry)",
+                reconnectAttempt = attempt + 1
+            )
+        }
         activeAppCtx?.let {
             McpBridgeService.updateNotification(it, "পুনঃসংযোগ হচ্ছে…", "${delayMs / 1000}s পর retry")
         }
@@ -444,19 +455,22 @@ object McpBridgeClient {
     private fun updateError(message: String, endpoint: String) {
         val safe = McpBridgePolicy.redactForLog(message, activeToken)
         appendLog("❌ $safe")
-        _state.value = _state.value.copy(
-            status = McpBridgeStatus.ERROR,
-            detail = safe,
-            endpoint = endpoint
-        )
+        _state.update {
+            it.copy(
+                status = McpBridgeStatus.ERROR,
+                detail = safe,
+                endpoint = endpoint
+            )
+        }
         activeAppCtx?.let { McpBridgeService.updateNotification(it, "ত্রুটি", safe) }
     }
 
     private fun appendLog(line: String) {
         val safe = McpBridgePolicy.redactForLog(line, activeToken)
-        val current = _state.value.logs
-        val updated = (listOf(safe) + current).take(MAX_LOG_LINES)
-        _state.value = _state.value.copy(logs = updated)
+        _state.update { cur ->
+            val updated = (listOf(safe) + cur.logs).take(MAX_LOG_LINES)
+            cur.copy(logs = updated)
+        }
     }
 
     private fun endpointReasonBn(reason: String): String = when (reason) {

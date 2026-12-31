@@ -26,4 +26,19 @@
     <string name="shortcut_stop_long">সব কাজ থামাও</string>
     <string name="ime_label">DivePilot Keyboard</string>
     <string name="ime_subtype_label">Bangla / English + AI Chat</string>
+    <string name="widget_btn_voice_label">🎙 Voice</string>
+    <string name="widget_btn_pet_label">🐾 Pet</string>
+    <string name="widget_btn_bridge_label">⚡ Bridge</string>
+    <string name="cat_widget_default_title">Skydive Cat</string>
+    <string name="cat_widget_default_bubble">খেলা করবে? 🐾</string>
+    <string name="cat_widget_avatar_emoji">😻</string>
+    <string name="cat_widget_heart_emoji">❤️</string>
+    <string name="cat_widget_energy_emoji">⚡</string>
+    <string name="cat_widget_dance_emoji">💃</string>
+    <string name="cat_widget_feed_emoji">🐟</string>
+    <string name="cat_widget_voice_emoji">🎙</string>
+    <string name="skill_btn_love_label">✨ লাভ</string>
+    <string name="skill_btn_dance_label">💃 নাচ</string>
+    <string name="skill_btn_music_label">🎵 গান</string>
+    <string name="skill_btn_stop_label">STOP</string>
 </resources>

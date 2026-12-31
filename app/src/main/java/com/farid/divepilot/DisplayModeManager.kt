@@ -9,6 +9,7 @@ import android.view.Display
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * Three Freedive-style execution display modes.
@@ -125,13 +126,15 @@ object DisplayModeManager {
             .putString(KEY_MODE, mode.name)
             .apply()
 
-        _state.value = _state.value.copy(
-            selectedMode = mode,
-            effectiveMode = resolution.effectiveMode,
-            secondaryDisplayCount = secondaryCount,
-            dexDetected = dexActive,
-            noticeBn = resolution.noticeBn
-        )
+        _state.update {
+            it.copy(
+                selectedMode = mode,
+                effectiveMode = resolution.effectiveMode,
+                secondaryDisplayCount = secondaryCount,
+                dexDetected = dexActive,
+                noticeBn = resolution.noticeBn
+            )
+        }
         return resolution
     }
 
@@ -146,34 +149,37 @@ object DisplayModeManager {
                 noticeBn = _state.value.noticeBn
             )
         }
-        _state.value = _state.value.copy(
-            selectedMode = mode,
-            effectiveMode = resolution.effectiveMode,
-            secondaryDisplayCount = secondaryCount,
-            dexDetected = dexActive,
-            noticeBn = resolution.noticeBn
-        )
+        _state.update {
+            it.copy(
+                selectedMode = mode,
+                effectiveMode = resolution.effectiveMode,
+                secondaryDisplayCount = secondaryCount,
+                dexDetected = dexActive,
+                noticeBn = resolution.noticeBn
+            )
+        }
     }
 
     fun clearNotice() {
-        _state.value = _state.value.copy(noticeBn = null)
+        _state.update { it.copy(noticeBn = null) }
     }
 
     fun setPaused(paused: Boolean) {
-        _state.value = _state.value.copy(paused = paused)
+        _state.update { it.copy(paused = paused) }
     }
 
     fun togglePaused(): Boolean {
-        val next = !_state.value.paused
-        _state.value = _state.value.copy(paused = next)
+        var next = false
+        _state.update {
+            next = !it.paused
+            it.copy(paused = next)
+        }
         return next
     }
 
     /** Bump renderEpoch after exiting PiP so Compose cleanly re-renders without a black frame. */
     fun notifyReturnedFromPip() {
-        _state.value = _state.value.copy(
-            renderEpoch = _state.value.renderEpoch + 1
-        )
+        _state.update { it.copy(renderEpoch = it.renderEpoch + 1) }
     }
 
     fun openDeveloperOptions(context: Context): Boolean {

@@ -212,7 +212,8 @@ object GeminiTranscribeClient {
                 var lastLoudMs = startMs
                 while (System.currentTimeMillis() - startMs < maxDurationMs) {
                     val read = recorder.read(chunk, 0, chunk.size)
-                    if (read <= 0) continue
+                    if (read < 0) break
+                    if (read == 0) continue
                     pcmBuffer.write(chunk, 0, read)
                     val avgAmp = averageAmplitude(chunk, read)
                     val now = System.currentTimeMillis()
@@ -220,9 +221,9 @@ object GeminiTranscribeClient {
                         heardSpeech = true
                         lastLoudMs = now
                     }
-                    if (!wsFailed.get() && ws != null) {
+                    if (!wsFailed.get()) {
                         val b64 = Base64.encodeToString(chunk, 0, read, Base64.NO_WRAP)
-                        ws.send(TranscribeProtocol.realtimeAudioJson(b64))
+                        ws?.send(TranscribeProtocol.realtimeAudioJson(b64))
                     }
                     if (heardSpeech && now - lastLoudMs > 1400L) break
                     if (!heardSpeech && now - startMs > 4000L) break

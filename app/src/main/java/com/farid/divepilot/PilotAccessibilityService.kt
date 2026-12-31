@@ -13,6 +13,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -516,7 +517,7 @@ class PilotAccessibilityService : AccessibilityService() {
             if (cand.isVisibleToUser && cand.isEnabled && (hasClickAction(cand) || cand.isEditable)) {
                 val cb = android.graphics.Rect()
                 cand.getBoundsInScreen(cb)
-                cb.intersect(0, 0, screenW, screenH)
+                if (!cb.intersect(0, 0, screenW, screenH)) continue
                 val area = cb.width().toLong().coerceAtLeast(1L) * cb.height().toLong().coerceAtLeast(1L)
                 if (area <= bestArea) {
                     best = cand
@@ -996,6 +997,7 @@ class PilotAccessibilityService : AccessibilityService() {
         if (now - lastA11yShotMs < 350L) return null
         lastA11yShotMs = now
         val latch = CountDownLatch(1)
+        val timedOut = AtomicBoolean(false)
         val outRef = AtomicReference<Bitmap?>(null)
         return try {
             takeScreenshot(
@@ -1009,7 +1011,14 @@ class PilotAccessibilityService : AccessibilityService() {
                             if (wrapped != null) {
                                 val soft = wrapped.copy(Bitmap.Config.ARGB_8888, false)
                                 wrapped.recycle()
-                                outRef.set(soft)
+                                if (timedOut.get()) {
+                                    soft?.recycle()
+                                } else {
+                                    outRef.set(soft)
+                                    if (timedOut.get()) {
+                                        outRef.getAndSet(null)?.recycle()
+                                    }
+                                }
                             }
                         } catch (_: Exception) {
                         } finally {
@@ -1024,11 +1033,15 @@ class PilotAccessibilityService : AccessibilityService() {
                 }
             )
             if (latch.await(timeoutMs.coerceIn(150L, 1200L), TimeUnit.MILLISECONDS)) {
-                outRef.get()
+                outRef.getAndSet(null)
             } else {
+                timedOut.set(true)
+                outRef.getAndSet(null)?.recycle()
                 null
             }
         } catch (_: Exception) {
+            timedOut.set(true)
+            outRef.getAndSet(null)?.recycle()
             null
         }
     }

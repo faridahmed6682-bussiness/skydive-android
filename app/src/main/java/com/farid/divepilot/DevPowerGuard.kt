@@ -1,5 +1,6 @@
 package com.farid.divepilot
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.PowerManager
 import android.provider.Settings
@@ -49,6 +50,7 @@ object DevPowerGuard {
         null
     }
 
+    @SuppressLint("ApplySharedPref")
     private fun persistOriginals(
         context: Context,
         originals: Map<String, String?>?

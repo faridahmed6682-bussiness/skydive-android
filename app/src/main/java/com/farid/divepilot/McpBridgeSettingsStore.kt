@@ -77,7 +77,13 @@ class McpBridgeSettingsStore(context: Context) {
 
     private fun secretKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry(KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val existing = try {
+            (ks.getEntry(KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+        } catch (_: java.security.UnrecoverableKeyException) {
+            try { ks.deleteEntry(KEYSTORE_ALIAS) } catch (_: Exception) {}
+            null
+        }
+        if (existing != null) return existing
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
             KeyGenParameterSpec.Builder(

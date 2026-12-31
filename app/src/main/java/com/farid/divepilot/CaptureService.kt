@@ -75,12 +75,17 @@ class CaptureService : Service() {
             .setContentText("STOP চাপলে বা app থেকে বন্ধ করলে থামবে")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "🛑 STOP",
-                android.app.PendingIntent.getBroadcast(
-                    this, 99,
-                    Intent(MainActivity.ACTION_STOP_ALL).setPackage(packageName),
-                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-                ))
+            .addAction(
+                Notification.Action.Builder(
+                    android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                    "🛑 STOP",
+                    android.app.PendingIntent.getBroadcast(
+                        this, 99,
+                        Intent(MainActivity.ACTION_STOP_ALL).setPackage(packageName),
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                    )
+                ).build()
+            )
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -163,6 +168,8 @@ class CaptureService : Service() {
             val seqBefore = frameSeq
             val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
             if (image != null) {
+                var bmp: Bitmap? = null
+                var cropped: Bitmap? = null
                 try {
                     val imgW = image.width.coerceAtLeast(1)
                     val imgH = image.height.coerceAtLeast(1)
@@ -170,19 +177,26 @@ class CaptureService : Service() {
                     val rowStride = plane.rowStride
                     val pixelStride = plane.pixelStride.coerceAtLeast(1)
                     val rowPadding = (rowStride - pixelStride * imgW).coerceAtLeast(0)
-                    val bmp = Bitmap.createBitmap(
+                    val created = Bitmap.createBitmap(
                         imgW + rowPadding / pixelStride, imgH, Bitmap.Config.ARGB_8888
                     )
-                    bmp.copyPixelsFromBuffer(plane.buffer)
-                    val cropped = if (rowPadding == 0) bmp
-                        else Bitmap.createBitmap(bmp, 0, 0, imgW, imgH)
-                    if (cropped !== bmp) bmp.recycle()
-                    val snapshot = cropped.copy(Bitmap.Config.ARGB_8888, false)
+                    bmp = created
+                    created.copyPixelsFromBuffer(plane.buffer)
+                    val finalBmp = if (rowPadding == 0) created
+                        else Bitmap.createBitmap(created, 0, 0, imgW, imgH)
+                    cropped = finalBmp
+                    if (finalBmp !== created) {
+                        created.recycle()
+                        bmp = null
+                    }
+                    val snapshot = finalBmp.copy(Bitmap.Config.ARGB_8888, false)
                     var readerClosed = false
                     synchronized(bitmapLock) {
                         if (imageReader == null) {
                             snapshot?.recycle()
-                            cropped.recycle()
+                            finalBmp.recycle()
+                            cropped = null
+                            bmp = null
                             readerClosed = true
                         } else if (snapshot != null) {
                             lastBitmap?.recycle()
@@ -191,8 +205,12 @@ class CaptureService : Service() {
                         }
                     }
                     if (readerClosed) return null
-                    return cropped
+                    return finalBmp
                 } catch (_: Exception) {
+                    val c = cropped
+                    val b = bmp
+                    try { if (c != null && c !== b && !c.isRecycled) c.recycle() } catch (_: Exception) {}
+                    try { if (b != null && !b.isRecycled) b.recycle() } catch (_: Exception) {}
                     return null
                 } finally {
                     image.close()
@@ -284,8 +302,11 @@ class CaptureService : Service() {
         fun start(context: Context, resultCode: Int, data: Intent) {
             val intent = Intent(context, CaptureService::class.java)
                 .putExtra(EXTRA_CODE, resultCode).putExtra(EXTRA_DATA, data)
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
-            else context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+                else context.startService(intent)
+            } catch (_: Exception) {
+            }
         }
 
         fun stop(context: Context) {

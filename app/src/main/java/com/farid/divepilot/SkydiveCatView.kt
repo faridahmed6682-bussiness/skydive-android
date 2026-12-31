@@ -761,4 +761,9 @@ class SkydiveCatView(context: Context) : View(context) {
             else -> {}
         }
     }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
 }

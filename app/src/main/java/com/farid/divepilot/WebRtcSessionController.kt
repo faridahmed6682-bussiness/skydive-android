@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
@@ -89,24 +90,30 @@ object WebRtcSessionController {
     ): Boolean {
         val appCtx = context.applicationContext
         if (!enableVoice && !enableScreenStream) {
-            _state.value = _state.value.copy(
-                phase = WebRtcPhase.ERROR,
-                lastStatus = "Enable Voice or Screen stream first"
-            )
+            _state.update {
+                it.copy(
+                    phase = WebRtcPhase.ERROR,
+                    lastStatus = "Enable Voice or Screen stream first"
+                )
+            }
             return false
         }
         if (!isOwnServerReady(appCtx)) {
-            _state.value = _state.value.copy(
-                phase = WebRtcPhase.ERROR,
-                lastStatus = "Blocked: WebRTC restricted to DivePilot server/free models"
-            )
+            _state.update {
+                it.copy(
+                    phase = WebRtcPhase.ERROR,
+                    lastStatus = "Blocked: WebRTC restricted to DivePilot server/free models"
+                )
+            }
             return false
         }
         if (enableVoice && !hasMicPermission(appCtx)) {
-            _state.value = _state.value.copy(
-                phase = WebRtcPhase.ERROR,
-                lastStatus = "Microphone permission needed — requested only when Live Voice starts"
-            )
+            _state.update {
+                it.copy(
+                    phase = WebRtcPhase.ERROR,
+                    lastStatus = "Microphone permission needed — requested only when Live Voice starts"
+                )
+            }
             return false
         }
 
@@ -147,11 +154,13 @@ object WebRtcSessionController {
         paused.set(pause)
         if (pause) {
             releaseAudioRecord()
-            _state.value = _state.value.copy(
-                phase = WebRtcPhase.PAUSED,
-                micOpen = false,
-                lastStatus = "Paused — mic released"
-            )
+            _state.update {
+                it.copy(
+                    phase = WebRtcPhase.PAUSED,
+                    micOpen = false,
+                    lastStatus = "Paused — mic released"
+                )
+            }
         } else {
             val ctx = activeAppCtx
             val reopened = if (wantVoice && ctx != null && hasMicPermission(ctx)) {
@@ -159,12 +168,14 @@ object WebRtcSessionController {
             } else {
                 false
             }
-            _state.value = _state.value.copy(
-                phase = WebRtcPhase.ACTIVE,
-                voiceActive = wantVoice && reopened,
-                micOpen = reopened,
-                lastStatus = if (wantVoice && !reopened) "Resumed (mic unavailable)" else "Resumed"
-            )
+            _state.update {
+                it.copy(
+                    phase = WebRtcPhase.ACTIVE,
+                    voiceActive = wantVoice && reopened,
+                    micOpen = reopened,
+                    lastStatus = if (wantVoice && !reopened) "Resumed (mic unavailable)" else "Resumed"
+                )
+            }
         }
     }
 
@@ -207,7 +218,12 @@ object WebRtcSessionController {
                 record.release()
                 return false
             }
-            record.startRecording()
+            try {
+                record.startRecording()
+            } catch (e: Exception) {
+                try { record.release() } catch (_: Exception) {}
+                throw e
+            }
             audioRecord = record
             // Drain PCM buffer on IO thread so AudioRecord never overflows on low-RAM devices.
             val readBuf = ByteArray(minBuf)
@@ -256,12 +272,14 @@ object WebRtcSessionController {
 
             val blockReason = WebRtcPolicy.shouldBlockStreamFrame(pkg, hasPassword, hasOtp, labels)
             if (blockReason != null) {
-                _state.value = _state.value.copy(
-                    phase = WebRtcPhase.BLOCKED,
-                    blockedReason = blockReason,
-                    framesBlocked = _state.value.framesBlocked + 1,
-                    lastStatus = "Privacy block: $blockReason"
-                )
+                _state.update {
+                    it.copy(
+                        phase = WebRtcPhase.BLOCKED,
+                        blockedReason = blockReason,
+                        framesBlocked = it.framesBlocked + 1,
+                        lastStatus = "Privacy block: $blockReason"
+                    )
+                }
                 delay(WebRtcPolicy.STREAM_MIN_INTERVAL_MS)
                 continue
             }
@@ -289,13 +307,15 @@ object WebRtcSessionController {
                         val bytes = bos.toByteArray()
                         onFrameReady?.invoke(bytes, outBmp.width, outBmp.height)
                         val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                        _state.value = _state.value.copy(
-                            phase = WebRtcPhase.ACTIVE,
-                            blockedReason = null,
-                            framesSent = _state.value.framesSent + 1,
-                            latencyMs = latency,
-                            lastStatus = "Streaming ${outBmp.width}x${outBmp.height} (${latency}ms)"
-                        )
+                        _state.update {
+                            it.copy(
+                                phase = WebRtcPhase.ACTIVE,
+                                blockedReason = null,
+                                framesSent = it.framesSent + 1,
+                                latencyMs = latency,
+                                lastStatus = "Streaming ${outBmp.width}x${outBmp.height} (${latency}ms)"
+                            )
+                        }
                     }
                 } finally {
                     try { scaled?.recycle() } catch (_: Exception) {}

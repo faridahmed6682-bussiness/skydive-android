@@ -45,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -262,9 +263,9 @@ fun WebRtcLiveScreen(
  */
 @Composable
 fun MuseHandoffScreen(
-    initialPrompt: String = "",
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialPrompt: String = ""
 ) {
     BackHandler { onBack() }
     val context = LocalContext.current
@@ -273,7 +274,7 @@ fun MuseHandoffScreen(
     var prompt by remember { mutableStateOf(initialPrompt) }
     var statusMsg by remember { mutableStateOf("") }
     var alwaysRouteMuse by remember { mutableStateOf(MuseHandoff.isAlwaysRouteThroughMuse(context)) }
-    var cacheCount by remember { mutableStateOf(McpActionCache.count(context)) }
+    var cacheCount by remember { mutableIntStateOf(McpActionCache.count(context)) }
 
     Column(
         modifier = modifier

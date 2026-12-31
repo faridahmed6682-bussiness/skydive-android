@@ -1717,7 +1717,7 @@ Rules:
                     if (choices == null || choices.length() == 0) {
                         throw ModelException("Model কোনো উত্তর দেয়নি (empty choices)")
                     }
-                    val message = choices.getJSONObject(0).optJSONObject("message")
+                    val message = choices.optJSONObject(0)?.optJSONObject("message")
                         ?: throw ModelException("Model-এর উত্তর ফরম্যাট ঠিক নেই")
                     content = when (val c = message.opt("content")) {
                         is String -> c
@@ -1844,7 +1844,7 @@ Rules:
                     val root = JSONObject(rawText)
                     val choices = root.optJSONArray("choices") ?: return@use
                     if (choices.length() == 0) return@use
-                    val msg = choices.getJSONObject(0).optJSONObject("message") ?: return@use
+                    val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return@use
                     val content = when (val c = msg.opt("content")) {
                         is String -> c
                         is JSONArray -> buildString {
@@ -1871,7 +1871,7 @@ Rules:
     private fun extractContent(root: JSONObject): String {
         val choices = root.optJSONArray("choices") ?: return ""
         if (choices.length() == 0) return ""
-        val msg = choices.getJSONObject(0).optJSONObject("message") ?: return ""
+        val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return ""
         return when (val c = msg.opt("content")) {
             is String -> c
             is JSONArray -> buildString {

@@ -2172,6 +2172,7 @@ class OverlayController(private val context: Context) {
             color = Color.WHITE; textSize = 13.5f * d; isFakeBoldText = true
         }
         private val arrowPath = Path()
+        private val penPath = Path()
 
         fun show(spec: LiveAnnotationSpec) {
             current = spec
@@ -2277,20 +2278,20 @@ class OverlayController(private val context: Context) {
                     // click-through like every other annotation kind.
                     val pts = spec.points
                     if (pts.size >= 4 && pts.size % 2 == 0) {
-                        val path = Path()
+                        penPath.reset()
                         fun px(i: Int) = pts[i] * sw / 1000f - ox
                         fun py(i: Int) = pts[i + 1] * sh / 1000f - oy
-                        path.moveTo(px(0), py(0))
+                        penPath.moveTo(px(0), py(0))
                         var i = 2
                         while (i + 3 < pts.size) {
                             val midX = (px(i) + px(i + 2)) / 2f
                             val midY = (py(i) + py(i + 2)) / 2f
-                            path.quadTo(px(i), py(i), midX, midY)
+                            penPath.quadTo(px(i), py(i), midX, midY)
                             i += 2
                         }
-                        path.lineTo(px(pts.size - 2), py(pts.size - 2))
-                        canvas.drawPath(path, ringGlow)
-                        canvas.drawPath(path, ringStroke)
+                        penPath.lineTo(px(pts.size - 2), py(pts.size - 2))
+                        canvas.drawPath(penPath, ringGlow)
+                        canvas.drawPath(penPath, ringStroke)
                         canvas.drawCircle(px(pts.size - 2), py(pts.size - 2), 5f * d, arrowHead)
                         var topI = 0
                         var k = 2

@@ -1859,7 +1859,7 @@ object SkydiveActionCache {
         val versionChanged = prev != null && prev.appVersion > 0L && appVersion > 0L && prev.appVersion != appVersion
         val nextTrust = when {
             versionChanged -> 1 // App updated — require fresh re-verification
-            sameTarget -> (prev!!.trust + 1).coerceAtMost(10)
+            sameTarget && prev != null -> (prev.trust + 1).coerceAtMost(10)
             else -> 1
         }
         val cleanHash = iconHash.trim().lowercase().takeIf { isValidIconHash(it) }.orEmpty()
@@ -2015,13 +2015,11 @@ object SkydiveActionCache {
         val stableKey = stableCacheKey(pkg, stableSig, goal)
         val stableTmplKey = stableIntentCacheKey(pkg, stableSig, goal)
 
-        val keyPair = when {
-            entries.containsKey(exactKey) -> exactKey to entries[exactKey]!!
-            tmplKey != null && entries.containsKey(tmplKey) -> tmplKey to entries[tmplKey]!!
-            stableKey != null && entries.containsKey(stableKey) -> stableKey to entries[stableKey]!!
-            stableTmplKey != null && entries.containsKey(stableTmplKey) -> stableTmplKey to entries[stableTmplKey]!!
-            else -> return null
-        }
+        val keyPair = entries[exactKey]?.let { exactKey to it }
+            ?: tmplKey?.let { k -> entries[k]?.let { k to it } }
+            ?: stableKey?.let { k -> entries[k]?.let { k to it } }
+            ?: stableTmplKey?.let { k -> entries[k]?.let { k to it } }
+            ?: return null
         val (key, entry) = keyPair
         if (isTransientNavTarget(entry.label, entry.resId) ||
             !isSafeToCache(goal, entry.label, entry.resId, sensitive = false, iconHash = entry.iconHash)
@@ -2560,7 +2558,7 @@ object AutoTier0Store {
             (cleanRes.isNotBlank() && prev.resId.equals(cleanRes, ignoreCase = true)) ||
                 (cleanRes.isBlank() && prev.resId.isBlank() && prev.label.equals(cleanLabel, ignoreCase = true))
             )
-        val nextCount = if (matchesPrev) (prev!!.successes + 1).coerceAtMost(20) else 1
+        val nextCount = if (matchesPrev && prev != null) (prev.successes + 1).coerceAtMost(20) else 1
         val rule = Rule(
             key = k,
             pkg = pkg.trim().lowercase(),

@@ -271,8 +271,7 @@ object IndexedCandidates {
         if (text.contains('-') || text.contains('.')) return null
         val numbers = Regex("""\d+""").findAll(text)
             .map { it.value.toIntOrNull() }.toList()
-        if (numbers.size != 1 || numbers[0] == null) return null
-        val only = numbers[0]!!
+        val only = numbers.singleOrNull() ?: return null
         if (only !in 1..999) return null
         Regex("""(?i)"?(?:index|target|element)"?\s*[:=]\s*"?#?(\d{1,3})""")
             .find(text)?.let {

@@ -121,12 +121,15 @@ class AgentService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(
-                android.R.drawable.ic_media_pause, "🛑 STOP",
-                PendingIntent.getBroadcast(
-                    this, 99,
-                    Intent(MainActivity.ACTION_STOP_ALL).setPackage(packageName),
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
+                Notification.Action.Builder(
+                    android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                    "🛑 STOP",
+                    PendingIntent.getBroadcast(
+                        this, 99,
+                        Intent(MainActivity.ACTION_STOP_ALL).setPackage(packageName),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                ).build()
             )
             .build()
     }

@@ -20,7 +20,7 @@
             android:background="@drawable/widget_btn_bg"
             android:contentDescription="@string/cat_widget_title"
             android:gravity="center"
-            android:text="😻"
+            android:text="@string/cat_widget_avatar_emoji"
             android:textSize="24sp" />
 
         <LinearLayout
@@ -36,7 +36,7 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="Skydive Cat"
+                android:text="@string/cat_widget_default_title"
                 android:textColor="#FFFFFF"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -47,7 +47,7 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="খেলা করবে? 🐾"
+                android:text="@string/cat_widget_default_bubble"
                 android:textColor="#A5F3FC"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -63,8 +63,8 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="❤️"
-            android:textSize="10sp" />
+            android:text="@string/cat_widget_heart_emoji"
+            android:textSize="11sp" />
 
         <ProgressBar
             android:id="@+id/cat_widget_happy_bar"
@@ -81,8 +81,8 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
-            android:text="⚡"
-            android:textSize="10sp" />
+            android:text="@string/cat_widget_energy_emoji"
+            android:textSize="11sp" />
 
         <ProgressBar
             android:id="@+id/cat_widget_energy_bar"
@@ -112,7 +112,7 @@
             android:contentDescription="@string/shortcut_heart_long"
             android:gravity="center"
             android:minHeight="48dp"
-            android:text="❤️"
+            android:text="@string/cat_widget_heart_emoji"
             android:textSize="18sp" />
 
         <TextView
@@ -125,7 +125,7 @@
             android:contentDescription="@string/shortcut_dance_long"
             android:gravity="center"
             android:minHeight="48dp"
-            android:text="💃"
+            android:text="@string/cat_widget_dance_emoji"
             android:textSize="18sp" />
 
         <TextView
@@ -138,7 +138,7 @@
             android:contentDescription="@string/widget_feed_desc"
             android:gravity="center"
             android:minHeight="48dp"
-            android:text="🐟"
+            android:text="@string/cat_widget_feed_emoji"
             android:textSize="18sp" />
 
         <TextView
@@ -151,7 +151,7 @@
             android:contentDescription="@string/widget_voice_desc"
             android:gravity="center"
             android:minHeight="48dp"
-            android:text="🎙"
+            android:text="@string/cat_widget_voice_emoji"
             android:textSize="18sp" />
     </LinearLayout>
 </LinearLayout>
