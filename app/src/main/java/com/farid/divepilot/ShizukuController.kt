@@ -265,42 +265,80 @@ object ShizukuController {
         }
     }
 
-    fun tap(context: Context, xPx: Int, yPx: Int): Boolean = try {
-        ensureService(context)?.tap(xPx, yPx) == true
-    } catch (_: Exception) {
-        service = null
-        false
+    enum class ShizukuExecOutcome {
+        DISPATCHED_OK,
+        NOT_DISPATCHED,
+        INDETERMINATE
+    }
+
+    fun tapOutcome(context: Context, xPx: Int, yPx: Int): ShizukuExecOutcome {
+        if (ShellPolicy.tapArgv(xPx, yPx) == null) return ShizukuExecOutcome.NOT_DISPATCHED
+        val svc = ensureService(context) ?: return ShizukuExecOutcome.NOT_DISPATCHED
+        return try {
+            if (svc.tap(xPx, yPx)) ShizukuExecOutcome.DISPATCHED_OK
+            else ShizukuExecOutcome.INDETERMINATE
+        } catch (_: Exception) {
+            service = null
+            ShizukuExecOutcome.INDETERMINATE
+        }
+    }
+
+    fun tap(context: Context, xPx: Int, yPx: Int): Boolean =
+        tapOutcome(context, xPx, yPx) == ShizukuExecOutcome.DISPATCHED_OK
+
+    fun swipeOutcome(
+        context: Context,
+        x1: Int, y1: Int, x2: Int, y2: Int,
+        durationMs: Int = 350
+    ): ShizukuExecOutcome {
+        if (ShellPolicy.swipeArgv(x1, y1, x2, y2, durationMs) == null) return ShizukuExecOutcome.NOT_DISPATCHED
+        val svc = ensureService(context) ?: return ShizukuExecOutcome.NOT_DISPATCHED
+        return try {
+            if (svc.swipe(x1, y1, x2, y2, durationMs)) ShizukuExecOutcome.DISPATCHED_OK
+            else ShizukuExecOutcome.INDETERMINATE
+        } catch (_: Exception) {
+            service = null
+            ShizukuExecOutcome.INDETERMINATE
+        }
     }
 
     fun swipe(
         context: Context,
         x1: Int, y1: Int, x2: Int, y2: Int,
         durationMs: Int = 350
-    ): Boolean = try {
-        ensureService(context)?.swipe(x1, y1, x2, y2, durationMs) == true
-    } catch (_: Exception) {
-        service = null
-        false
+    ): Boolean = swipeOutcome(context, x1, y1, x2, y2, durationMs) == ShizukuExecOutcome.DISPATCHED_OK
+
+    fun keyEventOutcome(context: Context, keyCode: Int): ShizukuExecOutcome {
+        if (keyCode !in ShellPolicy.allowedKeyCodes) return ShizukuExecOutcome.NOT_DISPATCHED
+        val svc = ensureService(context) ?: return ShizukuExecOutcome.NOT_DISPATCHED
+        return try {
+            if (svc.keyEvent(keyCode)) ShizukuExecOutcome.DISPATCHED_OK
+            else ShizukuExecOutcome.INDETERMINATE
+        } catch (_: Exception) {
+            service = null
+            ShizukuExecOutcome.INDETERMINATE
+        }
     }
 
-    fun keyEvent(context: Context, keyCode: Int): Boolean = try {
-        if (keyCode !in ShellPolicy.allowedKeyCodes) false
-        else ensureService(context)?.keyEvent(keyCode) == true
-    } catch (_: Exception) {
-        service = null
-        false
+    fun keyEvent(context: Context, keyCode: Int): Boolean =
+        keyEventOutcome(context, keyCode) == ShizukuExecOutcome.DISPATCHED_OK
+
+    /** ASCII-only; returns NOT_DISPATCHED for Bengali/non-ASCII so caller uses IME. */
+    fun typeAsciiOutcome(context: Context, text: String): ShizukuExecOutcome {
+        val encoded = ShellPolicy.encodeInputText(text) ?: return ShizukuExecOutcome.NOT_DISPATCHED
+        val svc = ensureService(context) ?: return ShizukuExecOutcome.NOT_DISPATCHED
+        return try {
+            if (svc.text(encoded)) ShizukuExecOutcome.DISPATCHED_OK
+            else ShizukuExecOutcome.INDETERMINATE
+        } catch (_: Exception) {
+            service = null
+            ShizukuExecOutcome.INDETERMINATE
+        }
     }
 
     /** ASCII-only; returns false for Bengali/non-ASCII so caller uses IME. */
-    fun typeAscii(context: Context, text: String): Boolean {
-        val encoded = ShellPolicy.encodeInputText(text) ?: return false
-        return try {
-            ensureService(context)?.text(encoded) == true
-        } catch (_: Exception) {
-            service = null
-            false
-        }
-    }
+    fun typeAscii(context: Context, text: String): Boolean =
+        typeAsciiOutcome(context, text) == ShizukuExecOutcome.DISPATCHED_OK
 
     /** Allowlisted argv execution (read-only tools). Null when unavailable/blocked. */
     fun exec(context: Context, argv: List<String>, timeoutMs: Long = 8000L): String? {

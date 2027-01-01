@@ -125,19 +125,7 @@ class MainActivity : ComponentActivity() {
         DisplayModeManager.registerDisplayListener(
             context = appCtx,
             isTaskRunning = {
-                engine.isRunning() || liveActive || WebRtcSessionController.state.value.phase.name == "ACTIVE"
-            },
-            onInvalidated = { noticeBn ->
-                handleDisplayFallback(appCtx, noticeBn)
-            }
-        )
-        engine.onSecondaryDisplayFallback = { noticeBn ->
-            handleDisplayFallback(appCtx, noticeBn)
-        }
-        DisplayModeManager.registerDisplayListener(
-            context = appCtx,
-            isTaskRunning = {
-                engine.isRunning() || liveActive || WebRtcSessionController.state.value.phase.name == "ACTIVE"
+                engine.isRunning() || liveActive
             },
             onInvalidated = { noticeBn ->
                 handleDisplayFallback(appCtx, noticeBn)
@@ -662,8 +650,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun togglePauseAll() {
-        val paused = DisplayModeManager.togglePaused()
-        WebRtcSessionController.setPaused(paused)
+        DisplayModeManager.togglePaused()
         updatePipParamsIfNeeded()
     }
 
@@ -750,7 +737,7 @@ class MainActivity : ComponentActivity() {
                 DisplayModeManager.fallbackToPip(noticeBn)
                 return@runOnUiThread
             }
-            if (engine.isRunning() || liveActive || WebRtcSessionController.state.value.phase.name == "ACTIVE") {
+            if (engine.isRunning() || liveActive) {
                 stopAllBackground(appCtx)
             } else {
                 PilotAccessibilityService.setTargetDisplay(android.view.Display.DEFAULT_DISPLAY)
@@ -847,7 +834,6 @@ class MainActivity : ComponentActivity() {
         val sessionActive = engine.isRunning() || liveActive || live?.isActive() == true || trainingActive
         if (isFinishing && !sessionActive) {
             DisplayModeManager.detachCallbacks(unregister = true)
-            WebRtcSessionController.stop()
             live?.stop(); LiveVoiceService.stop(appCtx)
             engine.stop(clearCheckpoint = false)
             AgentService.stop(appCtx)
@@ -2484,7 +2470,6 @@ class MainActivity : ComponentActivity() {
 
         private fun stopAllBackground(appCtx: android.content.Context) {
             DisplayModeManager.setPaused(false)
-            WebRtcSessionController.stop()
             retainedEngine?.stop()
             retainedLive?.stop()
             PilotAccessibilityService.setTargetDisplay(android.view.Display.DEFAULT_DISPLAY)

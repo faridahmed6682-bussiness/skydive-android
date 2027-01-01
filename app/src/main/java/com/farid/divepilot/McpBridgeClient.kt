@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -89,6 +91,8 @@ object McpBridgeClient {
     @Volatile private var heartbeatJob: Job? = null
     @Volatile private var reconnectJob: Job? = null
     @Volatile private var connectJob: Job? = null
+    @Volatile private var activeToolJob: Job? = null
+    private val toolExecMutex = Mutex()
 
     fun connect(context: Context, skipWake: Boolean = false) {
         val appCtx = context.applicationContext
@@ -157,6 +161,11 @@ object McpBridgeClient {
         reconnectJob?.cancel()
         connectJob?.cancel()
         heartbeatJob?.cancel()
+        activeToolJob?.cancel()
+        activeToolJob = null
+        // Real kill-switch: immediately deny any waiting approval and revoke 10-min session passes.
+        McpApprovalCoordinator.cancelAllPending()
+        McpApprovalCoordinator.clearSessionApprovals()
         val ws = activeSocket
         activeSocket = null
         if (ws != null) {
@@ -268,8 +277,26 @@ object McpBridgeClient {
                 val now = System.currentTimeMillis()
                 // Every inbound text frame resets the idle watchdog.
                 lastInboundAtMs.set(now)
-                scope.launch {
-                    handleInboundSafely(webSocket, text)
+                val kind = McpBridgePolicy.classifyInboundMessage(text)
+                if (kind == McpBridgePolicy.InboundKind.BRIDGE_PING || kind == McpBridgePolicy.InboundKind.BRIDGE_PONG) {
+                    scope.launch {
+                        handleInboundSafely(webSocket, text, gen)
+                    }
+                } else {
+                    scope.launch {
+                        toolExecMutex.withLock {
+                            if (gen != connGeneration.get() || !shouldBeConnected.get()) return@withLock
+                            val job = scope.launch {
+                                handleInboundSafely(webSocket, text, gen)
+                            }
+                            activeToolJob = job
+                            try {
+                                job.join()
+                            } finally {
+                                if (activeToolJob === job) activeToolJob = null
+                            }
+                        }
+                    }
                 }
             }
 
@@ -329,7 +356,8 @@ object McpBridgeClient {
         }
     }
 
-    private fun handleInboundSafely(ws: WebSocket, rawText: String) {
+    private fun handleInboundSafely(ws: WebSocket, rawText: String, gen: Int = connGeneration.get()) {
+        if (gen != connGeneration.get()) return
         var msgId: Any? = null
         try {
             val kind = McpBridgePolicy.classifyInboundMessage(rawText)
@@ -374,6 +402,10 @@ object McpBridgeClient {
                         return
                     }
                     val result = executor.execute(toolName, args)
+                    if (gen != connGeneration.get() || !shouldBeConnected.get()) {
+                        appendLog("↳ $toolName cancelled (bridge disconnected)")
+                        return
+                    }
                     val response = JSONObject()
                         .put("jsonrpc", "2.0")
                         .put("id", msgId)

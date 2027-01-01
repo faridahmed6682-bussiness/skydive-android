@@ -39,12 +39,28 @@ object McpBridgePolicy {
         val message: String
     )
 
-    // Packages where screenshots are ALWAYS blocked (strict bKash/Nagad + major BD MFS/banks).
+    // Packages where screenshots are ALWAYS blocked (bKash/Nagad/Rocket/Upay + major BD MFS/banks).
     private val screenshotBlockedPackageMarkers = listOf(
         "com.bkash.",
         "bkash",
         "com.konasl.nagad",
-        "nagad"
+        "nagad",
+        "dutchbangla",
+        "rocket",
+        "upay",
+        "cellfin",
+        "nexuspay",
+        "okwallet",
+        "surecash",
+        "islamicbank",
+        "bracbank",
+        "citybank",
+        "citytouch",
+        "easternbank",
+        "eblskybanking",
+        "scb.",
+        "banking",
+        "bank."
     )
 
     // Broader banking/payment markers requiring 90s user approval before tap/type.
@@ -257,14 +273,104 @@ object McpBridgePolicy {
         if (hasOtpSignal) {
             return "blocked_otp_screen"
         }
-        // Extra safety check against visible bKash/Nagad labels even if package name is empty/webview.
+        // Extra safety check against visible bKash/Nagad/Rocket/Upay/bank PIN pad labels
+        // even if package name is empty or inside a WebView.
         if (visibleLabels.isNotEmpty()) {
             val low = visibleLabels.joinToString(" ").lowercase()
-            val hasMfs = ("bkash" in low || "বিকাশ" in low || "nagad" in low || "নগদ" in low) &&
-                ("pin" in low || "পিন" in low || "otp" in low || "ওটিপি" in low || "send money" in low || "cash out" in low)
-            if (hasMfs) return "blocked_sensitive_payment_screen"
+            val hasPinPadPhrase = "enter pin" in low || "enter your pin" in low ||
+                "pin pad" in low || "pinpad" in low || "confirm pin" in low ||
+                "পিন দিন" in low || "পিন কোড" in low ||
+                Regex("(4|5|6)[- ]?digit\\s+pin").containsMatchIn(low)
+            val hasMfsWord = "bkash" in low || "বিকাশ" in low || "nagad" in low || "নগদ" in low ||
+                "rocket" in low || "রকেট" in low || "upay" in low || "উপায়" in low ||
+                "উপায়" in low || "cellfin" in low || "nexuspay" in low
+            val hasSensitiveWord = "pin" in low || "পিন" in low || "otp" in low || "ওটিপি" in low ||
+                "send money" in low || "cash out" in low || "টাকা পাঠান" in low || "ক্যাশ আউট" in low
+            if (hasPinPadPhrase || (hasMfsWord && hasSensitiveWord)) {
+                return "blocked_sensitive_payment_screen"
+            }
         }
         return null
+    }
+
+    /** High-risk or banking taps must NEVER auto-retry without fresh approval (prevents double payment). */
+    fun shouldAllowTapSelfRetry(
+        highRiskConfirm: Boolean,
+        isHighRiskLabel: Boolean,
+        isBankingScreen: Boolean,
+        explicitNoSelfRetry: Boolean
+    ): Boolean = !highRiskConfirm && !isHighRiskLabel && !isBankingScreen && !explicitNoSelfRetry
+
+    /** Require approval before Enter/Search on banking/payment apps or screens with high-risk confirm labels. */
+    fun requiresPressKeyApproval(
+        key: String,
+        pkg: String,
+        visibleLabels: Collection<String> = emptyList(),
+        sessionApproved: Boolean = false
+    ): Boolean {
+        val norm = key.trim().lowercase()
+        if (norm != "enter" && norm != "search") return false
+        val isBank = isBankingOrPaymentApp(pkg, visibleLabels)
+        val hasRiskyLabel = visibleLabels.any { isHighRiskAction(it) }
+        if (isBank && hasRiskyLabel) return true
+        if (isBank) return !sessionApproved
+        return hasRiskyLabel && !sessionApproved
+    }
+
+    private val highRiskSwipeWords = listOf(
+        "slide to pay", "swipe to pay", "slide to confirm", "swipe to confirm",
+        "slide to send", "swipe to send", "tap and hold", "স্লাইড", "নিশ্চিত করতে"
+    )
+
+    fun isHighRiskSwipeLabel(visibleLabels: Collection<String>): Boolean {
+        if (visibleLabels.isEmpty()) return false
+        val low = visibleLabels.joinToString(" ").lowercase()
+        return highRiskSwipeWords.any { it in low }
+    }
+
+    /** Require approval before swipe inside banking/payment apps or on slide-to-pay/confirm screens. */
+    fun requiresSwipeApproval(
+        pkg: String,
+        visibleLabels: Collection<String> = emptyList(),
+        sessionApproved: Boolean = false
+    ): Boolean {
+        val isBank = isBankingOrPaymentApp(pkg, visibleLabels)
+        val slideRisk = isHighRiskSwipeLabel(visibleLabels)
+        if (slideRisk) return true
+        if (isBank) return !sessionApproved
+        return false
+    }
+
+    /**
+     * Detect TOCTOU drift between approval/planning and actual tap dispatch.
+     * Any package switch, target label collision, or screen drift on high-risk/banking actions aborts the tap.
+     */
+    fun isToctouViolation(
+        beforePkg: String,
+        afterPkg: String,
+        expectedLabel: String,
+        liveLabelAtTarget: String,
+        highRiskOrBank: Boolean,
+        beforeScreenSig: String,
+        afterScreenSig: String
+    ): Boolean {
+        if (beforePkg.isNotBlank() && afterPkg.isNotBlank() && beforePkg != afterPkg) {
+            return true
+        }
+        if (expectedLabel.length >= 2 && liveLabelAtTarget.length >= 2 &&
+            ClickPrecisionGuard.isWrongTargetCollision(expectedLabel, liveLabelAtTarget)
+        ) {
+            return true
+        }
+        if (highRiskOrBank) {
+            if (expectedLabel.length >= 2 && liveLabelAtTarget.isBlank()) {
+                return true
+            }
+            if (beforeScreenSig.isNotBlank() && afterScreenSig.isNotBlank() && beforeScreenSig != afterScreenSig) {
+                return true
+            }
+        }
+        return false
     }
 
     /**

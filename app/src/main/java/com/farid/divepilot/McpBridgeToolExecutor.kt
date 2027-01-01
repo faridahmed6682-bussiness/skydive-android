@@ -105,6 +105,8 @@ object McpApprovalCoordinator {
     private val _sessionCount = MutableStateFlow(0)
     val sessionCount: StateFlow<Int> = _sessionCount.asStateFlow()
 
+    private val slotLock = Any()
+
     @Volatile
     private var activeCallback: ((ApprovalDecision) -> Unit)? = null
 
@@ -140,15 +142,29 @@ object McpApprovalCoordinator {
         _sessionCount.value = 0
     }
 
-    fun resolveDecision(requestId: String, decision: ApprovalDecision) {
-        val current = _pending.value
-        if (current != null && current.id != requestId) return
-        if (decision == ApprovalDecision.ALLOW_APP_10_MIN && current != null) {
-            grantSessionApproval(current.pkg)
+    /** Kill-switch helper: deny and release any in-flight approval request immediately. */
+    fun cancelAllPending() {
+        val cb = synchronized(slotLock) {
+            val current = activeCallback
+            activeCallback = null
+            _pending.value = null
+            current
         }
-        val cb = activeCallback
-        activeCallback = null
-        _pending.value = null
+        cb?.invoke(ApprovalDecision.DENY)
+    }
+
+    fun resolveDecision(requestId: String, decision: ApprovalDecision) {
+        val cb = synchronized(slotLock) {
+            val current = _pending.value
+            if (current != null && current.id != requestId) return
+            if (decision == ApprovalDecision.ALLOW_APP_10_MIN && current != null) {
+                grantSessionApproval(current.pkg)
+            }
+            val currentCb = activeCallback
+            activeCallback = null
+            _pending.value = null
+            currentCb
+        }
         cb?.invoke(decision)
     }
 
@@ -172,29 +188,40 @@ object McpApprovalCoordinator {
 
         val complete: (ApprovalDecision) -> Unit = { decision ->
             if (finished.compareAndSet(false, true)) {
-                if (decision == ApprovalDecision.ALLOW_APP_10_MIN) {
-                    grantSessionApproval(pkg)
+                synchronized(slotLock) {
+                    if (decision == ApprovalDecision.ALLOW_APP_10_MIN) {
+                        grantSessionApproval(pkg)
+                    }
+                    allowed.set(decision != ApprovalDecision.DENY)
+                    if (_pending.value?.id == id) {
+                        _pending.value = null
+                        activeCallback = null
+                    }
                 }
-                allowed.set(decision != ApprovalDecision.DENY)
-                if (_pending.value?.id == id) {
-                    _pending.value = null
-                }
-                activeCallback = null
                 overlay?.hideApproval()
                 latch.countDown()
             }
         }
 
         val startedAt = System.currentTimeMillis()
-        activeCallback = complete
-        _pending.value = McpApprovalRequest(
-            id = id,
-            toolName = toolName,
-            title = title,
-            detail = detail,
-            pkg = pkg,
-            expiresAtMs = startedAt + timeoutMs
-        )
+        val acquired = synchronized(slotLock) {
+            // Single-slot fail-closed guard: never overwrite an active approval callback.
+            if (activeCallback != null || _pending.value != null) {
+                false
+            } else {
+                activeCallback = complete
+                _pending.value = McpApprovalRequest(
+                    id = id,
+                    toolName = toolName,
+                    title = title,
+                    detail = detail,
+                    pkg = pkg,
+                    expiresAtMs = startedAt + timeoutMs
+                )
+                true
+            }
+        }
+        if (!acquired) return false
 
         if (overlay != null) {
             overlay.askApproval(
@@ -347,7 +374,22 @@ class McpBridgeToolExecutor(private val context: Context) {
                 "press_key" -> McpProToolHandlers.execPressKey(
                     args = args,
                     resetStuckBrake = { stuckBrake.reset() },
-                    attachObserve = { target, a11y, a, bp, bl -> attachAutoObserve(target, a11y, a, bp, bl) }
+                    attachObserve = { target, a11y, a, bp, bl -> attachAutoObserve(target, a11y, a, bp, bl) },
+                    approveKey = { key, pkg, labels ->
+                        val sessionApproved = McpApprovalCoordinator.isSessionApproved(pkg)
+                        if (!McpBridgePolicy.requiresPressKeyApproval(key, pkg, labels, sessionApproved)) {
+                            true
+                        } else {
+                            McpApprovalCoordinator.requestApprovalBlocking(
+                                context = appCtx,
+                                toolName = "press_key",
+                                title = "সংবেদনশীল কীবোর্ড অ্যাকশন ($key)",
+                                detail = "App: $pkg\nPress key: $key",
+                                pkg = pkg,
+                                timeoutMs = McpBridgePolicy.APPROVAL_TIMEOUT_MS
+                            )
+                        }
+                    }
                 )
                 "device_status" -> McpProToolHandlers.execDeviceStatus(appCtx)
                 "list_skills" -> McpProToolHandlers.execListSkills(appCtx, args)
@@ -803,6 +845,35 @@ class McpBridgeToolExecutor(private val context: Context) {
         var redactedBmp: Bitmap? = null
         val wantSom = args.optBoolean("som", args.optBoolean("set_of_mark", true))
         return try {
+            // Mandatory post-capture sensitive re-check (closes race where bank/PIN/OTP opens mid-capture).
+            val postPkg = PilotAccessibilityService.currentPackage
+            val postSignals = if (a11y != null) {
+                try { a11y.handoffSignals(100) } catch (_: Exception) { emptyList() }
+            } else {
+                emptyList()
+            }
+            val (postHasPassword, postHasOtp, postLabels) = if (a11y != null) {
+                detectSensitiveState(a11y, postSignals)
+            } else {
+                Triple(false, false, emptyList())
+            }
+            val postBlockReason = McpBridgePolicy.shouldBlockScreenshot(
+                pkg = postPkg,
+                hasPasswordField = postHasPassword,
+                hasOtpSignal = postHasOtp,
+                visibleLabels = postLabels
+            )
+            val pkgChangedDuringCapture = pkg.isNotBlank() && postPkg.isNotBlank() && postPkg != pkg
+            if (pkgChangedDuringCapture || (postBlockReason != null && (!needsMasking || !McpBridgePolicy.isMaskOnlyBlockReason(postBlockReason)))) {
+                return JSONObject()
+                    .put("status", "failed")
+                    .put("tool", "screenshot")
+                    .put("blocked", true)
+                    .put("reason", if (pkgChangedDuringCapture) "screen_changed_during_capture" else (postBlockReason ?: "blocked_post_capture"))
+                    .put("package", postPkg)
+                    .put("message", "Screenshot blocked after capture re-check for privacy/security")
+            }
+
             if (ModelClient.isNearBlack(rawBmp)) {
                 return JSONObject()
                     .put("status", "failed")
@@ -984,32 +1055,48 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("message", "User denied or approval timed out (90s) for sensitive action")
         }
 
+        // Re-read live frame after approval wait to close TOCTOU window (screen/target may have switched).
+        val postApprovalFrame = a11y.screenFrame(limit = FRESHNESS_ELEMENT_LIMIT, snapshotLimit = 80)
+        val postApprovalPkg = postApprovalFrame.pkg.ifBlank { PilotAccessibilityService.currentPackage }
+        val postApprovalEls = postApprovalFrame.elements
+        val postApprovalFp = stableScreenSig(postApprovalPkg, postApprovalEls)
+        val isBankAction = McpBridgePolicy.isBankingOrPaymentApp(beforePkg, labels)
+        val isHighRiskLabel = McpBridgePolicy.isHighRiskAction(label)
+
         // Magnetic precision snap against live elements + wrong-target collision guard (popup safety!)
         val normX = (px * 1000 / w.coerceAtLeast(1)).coerceIn(0, 1000)
         val normY = (py * 1000 / h.coerceAtLeast(1)).coerceIn(0, 1000)
         val expectedAction = AgentAction("tap", x = normX, y = normY, reason = label)
-        val snappedAction = ClickPrecisionGuard.snapToExactLiveElement(expectedAction, matchedEl, beforeEls).action
+        val snappedAction = ClickPrecisionGuard.snapToExactLiveElement(expectedAction, matchedEl, postApprovalEls).action
         val finalPx = if (snappedAction.x >= 0 && snappedAction.y >= 0) ClickPrecisionGuard.normToPx(snappedAction.x, w) else px
         val finalPy = if (snappedAction.x >= 0 && snappedAction.y >= 0) ClickPrecisionGuard.normToPx(snappedAction.y, h) else py
         val liveLabelAtTarget = a11y.nodeTextAt(finalPx, finalPy)
-        if (label.length >= 2 && liveLabelAtTarget.length >= 2 &&
-            ClickPrecisionGuard.isWrongTargetCollision(label, liveLabelAtTarget)
+        if (McpBridgePolicy.isToctouViolation(
+                beforePkg = beforePkg,
+                afterPkg = postApprovalPkg,
+                expectedLabel = label,
+                liveLabelAtTarget = liveLabelAtTarget,
+                highRiskOrBank = isBankAction || isHighRiskLabel,
+                beforeScreenSig = lastBeforeFp,
+                afterScreenSig = postApprovalFp
+            )
         ) {
             return attachAutoObserve(
                 JSONObject()
                     .put("status", "failed")
                     .put("tool", toolName)
                     .put("collision", true)
+                    .put("toctou", true)
                     .put("x", finalPx)
                     .put("y", finalPy)
                     .put("expectedLabel", SecretMasker.mask(label.take(40)))
                     .put("liveLabel", SecretMasker.mask(liveLabelAtTarget.take(40)))
-                    .put("message", "Safety stop: target changed to '${liveLabelAtTarget.take(30)}' — please refresh ui_tree"),
+                    .put("message", "Safety stop (TOCTOU): screen or target changed — fresh ui_tree & approval required"),
                 a11y,
                 args,
-                beforePkg,
+                postApprovalPkg,
                 beforeLabels,
-                cachedAfterFrame = beforeFrame
+                cachedAfterFrame = postApprovalFrame
             )
         }
 
@@ -1052,6 +1139,32 @@ class McpBridgeToolExecutor(private val context: Context) {
                 .put("tool", toolName)
                 .put("aborted", true)
                 .put("message", "User cancelled risky action during 1.5s safety countdown")
+        }
+
+        // Re-verify right before dispatch after 1.5s countdown (prevents TOCTOU popup injection).
+        if (highRiskConfirm) {
+            val preDispatchFrame = a11y.screenFrame(limit = FRESHNESS_ELEMENT_LIMIT, snapshotLimit = 80)
+            val preDispatchPkg = preDispatchFrame.pkg.ifBlank { PilotAccessibilityService.currentPackage }
+            val preDispatchFp = stableScreenSig(preDispatchPkg, preDispatchFrame.elements)
+            val preDispatchLabel = a11y.nodeTextAt(finalPx, finalPy)
+            if (McpBridgePolicy.isToctouViolation(
+                    beforePkg = postApprovalPkg,
+                    afterPkg = preDispatchPkg,
+                    expectedLabel = label.ifBlank { liveLabelAtTarget },
+                    liveLabelAtTarget = preDispatchLabel,
+                    highRiskOrBank = true,
+                    beforeScreenSig = postApprovalFp,
+                    afterScreenSig = preDispatchFp
+                )
+            ) {
+                SharedPointerHud.clickPulse(appCtx, finalPx, finalPy, clearLockAfterMs = 0L)
+                return JSONObject()
+                    .put("status", "failed")
+                    .put("tool", toolName)
+                    .put("collision", true)
+                    .put("toctou", true)
+                    .put("message", "Safety stop (TOCTOU): screen changed during safety countdown — fresh approval required")
+            }
         }
 
         // Capture a safe semantic locator if not already populated by caller.
@@ -1097,9 +1210,15 @@ class McpBridgeToolExecutor(private val context: Context) {
             dispatched, beforePkg, afterFrame.pkg, beforeSnap, afterFrame.snapshot, beforeSeq, afterFrame.seq, toolName
         )
 
-        // 1 fast on-device self-retry when tap had zero visible effect (avoids costly cloud round-trip!)
+        // 1 fast on-device self-retry when safe tap had zero visible effect (NEVER for high-risk/banking taps!)
         var selfRetried = false
-        if (!verify.screenChanged && dispatched && !args.optBoolean("_noSelfRetry", false)) {
+        val allowSelfRetry = McpBridgePolicy.shouldAllowTapSelfRetry(
+            highRiskConfirm = highRiskConfirm,
+            isHighRiskLabel = isHighRiskLabel || McpBridgePolicy.isHighRiskAction(liveLabelAtTarget),
+            isBankingScreen = isBankAction,
+            explicitNoSelfRetry = args.optBoolean("_noSelfRetry", false)
+        )
+        if (!verify.screenChanged && dispatched && allowSelfRetry) {
             val preRetrySeq = afterFrame.seq
             val ancestorOk = a11y.clickAncestorAt(finalPx, finalPy)
             val retryOk = if (ancestorOk) {
@@ -1422,7 +1541,37 @@ class McpBridgeToolExecutor(private val context: Context) {
 
         val beforeFrame = a11y.screenFrame(limit = FRESHNESS_ELEMENT_LIMIT, snapshotLimit = 80)
         val beforePkg = beforeFrame.pkg.ifBlank { PilotAccessibilityService.currentPackage }
-        val beforeLabels = lastIndexedNodes.map { it.safeLabel }
+        val beforeLabels = lastIndexedNodes.map { it.safeLabel }.ifEmpty { beforeFrame.elements.take(30).map { it.label } }
+        val beforeFp = stableScreenSig(beforePkg, beforeFrame.elements)
+        val swipeSessionApproved = McpApprovalCoordinator.isSessionApproved(beforePkg)
+        if (McpBridgePolicy.requiresSwipeApproval(beforePkg, beforeLabels, swipeSessionApproved)) {
+            val isBank = McpBridgePolicy.isBankingOrPaymentApp(beforePkg, beforeLabels)
+            val approved = McpApprovalCoordinator.requestApprovalBlocking(
+                context = appCtx,
+                toolName = "swipe",
+                title = if (isBank) "ব্যাংক/পেমেন্ট অ্যাপে দূরবর্তী swipe" else "সংবেদনশীল swipe অ্যাকশন",
+                detail = "App: $beforePkg\nSwipe ${direction.ifBlank { "(${coords[0].toInt()},${coords[1].toInt()})→(${coords[2].toInt()},${coords[3].toInt()})" }}",
+                pkg = beforePkg,
+                timeoutMs = McpBridgePolicy.APPROVAL_TIMEOUT_MS
+            )
+            if (!approved) {
+                return JSONObject()
+                    .put("status", "failed")
+                    .put("tool", "swipe")
+                    .put("denied", true)
+                    .put("message", "User denied or approval timed out (90s) for sensitive swipe")
+            }
+            val postFrame = a11y.screenFrame(limit = FRESHNESS_ELEMENT_LIMIT, snapshotLimit = 80)
+            val postPkg = postFrame.pkg.ifBlank { PilotAccessibilityService.currentPackage }
+            val postFp = stableScreenSig(postPkg, postFrame.elements)
+            if (McpBridgePolicy.isToctouViolation(beforePkg, postPkg, "", "", true, beforeFp, postFp)) {
+                return JSONObject()
+                    .put("status", "failed")
+                    .put("tool", "swipe")
+                    .put("toctou", true)
+                    .put("message", "Safety stop (TOCTOU): screen changed while awaiting swipe approval")
+            }
+        }
         SharedPointerHud.showMcpTargetAndGlide(appCtx, coords[0].toInt(), coords[1].toInt(), "Swipe", mode = PointerMode.GRAB)
         val dispatched = runGestureBlocking { done ->
             a11y.swipe(coords[0], coords[1], coords[2], coords[3], onDone = done)

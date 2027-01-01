@@ -4,11 +4,49 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
-import android.view.Display
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** Pure JVM-testable hard loop budget enforcing step & wall-clock caps (excluding paused time). */
+object AgentLoopBudgetPolicy {
+    const val MAX_STEPS = 45
+    const val MAX_RUNTIME_MS = 10 * 60_000L
+
+    fun checkExceededBn(
+        currentStep: Int,
+        resumeStep: Int,
+        activeElapsedMs: Long,
+        maxSteps: Int = MAX_STEPS,
+        maxRuntimeMs: Long = MAX_RUNTIME_MS
+    ): String? {
+        val executedSteps = (currentStep - resumeStep + 1).coerceAtLeast(0)
+        if (executedSteps > maxSteps) {
+            return "সর্বোচ্চ ধাপ সীমা ($maxSteps) পার হয়েছে — নিরাপত্তার জন্য কাজ থামানো হয়েছে।"
+        }
+        if (activeElapsedMs >= maxRuntimeMs) {
+            val mins = (maxRuntimeMs / 60_000L).coerceAtLeast(1L)
+            return "সর্বোচ্চ সময়সীমা ($mins মিনিট) পার হয়েছে — নিরাপত্তার জন্য কাজ থামানো হয়েছে।"
+        }
+        return null
+    }
+}
+
+/** Pure JVM-testable fail-closed completion verification policy. */
+object DoneVerificationPolicy {
+    fun isVerifiedDone(
+        fastDecisionClearlyDone: Boolean,
+        verifierConfirmed: Boolean,
+        counterComplete: Boolean = true
+    ): Boolean = counterComplete && (fastDecisionClearlyDone || verifierConfirmed)
+}
+
+/** Pure JVM-testable guard preventing accessibility double-execution after indeterminate Shizuku calls. */
+object ShizukuFallbackPolicy {
+    fun shouldFallbackToAccessibility(outcome: ShizukuController.ShizukuExecOutcome): Boolean =
+        outcome == ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED
+}
 
 /**
  * The Skydive-like loop: screenshot -> vision model -> annotate -> (approval) -> act -> repeat.
@@ -80,9 +118,40 @@ class AgentEngine(
         PilotAccessibilityService.setTargetDisplay(activeTargetDisplayId)
         stopRequested = false
         outcome = "running"
-        worker = Thread { runLoop(goal, resumeHistory, resumeStep) }
-            .apply { name = "divepilot-agent"; start() }
+        worker = Thread { runLoop(goal, resumeHistory, resumeStep) }.apply {
+            name = "divepilot-agent"
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, throwable ->
+                handleFatalWorkerError(throwable)
+            }
+            start()
+        }
         return true
+    }
+
+    private fun handleFatalWorkerError(t: Throwable) {
+        val msg = SecretMasker.mask((t.message ?: t.javaClass.simpleName).take(140))
+        val bnReport = "অপ্রত্যাশিত ত্রুটির কারণে কাজ নিরাপদে থামানো হয়েছে ($msg)"
+        outcome = "stopped"
+        stopRequested = true
+        try { prefetcher.cancel() } catch (_: Exception) {}
+        try { ModelClient.cancelActive() } catch (_: Exception) {}
+        try { DevPowerGuard.restore(context) { log(it) } } catch (_: Exception) {}
+        try {
+            overlay.hideMarker()
+            overlay.hidePointer()
+            overlay.hideApproval()
+            overlay.hideTakeover()
+            overlay.hideDebugElements()
+            overlay.hideBackgroundStopOverlay()
+            overlay.setBubbleVisible(true)
+        } catch (_: Exception) {}
+        running.set(false)
+        activeTargetDisplayId = Display.DEFAULT_DISPLAY
+        PilotAccessibilityService.setTargetDisplay(Display.DEFAULT_DISPLAY)
+        try { log("⚠️ $bnReport") } catch (_: Exception) {}
+        try { uiStatus("⚠️ $bnReport") } catch (_: Exception) {}
+        try { notifyStep(0, 0, bnReport, "ত্রুটি") } catch (_: Exception) {}
+        try { onFinished() } catch (_: Exception) {}
     }
 
     private fun stealth(): Boolean = settings.stealthExecution
@@ -553,18 +622,41 @@ class AgentEngine(
             var devPowerDumps = 0
             var devPowerLastDumpMs = 0L
             var devPowerLastDumpPkg = ""
+            var pausedTotalMs = 0L
             while (!stopRequested) {
                 var notifiedPaused = false
+                val pauseEnteredAtMs = System.currentTimeMillis()
                 while (DisplayModeManager.state.value.paused && !stopRequested) {
                     if (!notifiedPaused) {
                         notifiedPaused = true
                         uiStatus("⏸ বিরতি — Resume চাপুন", showStop = true)
-                        notifyStep(step, 0, goal, "বিরতি (Paused)")
+                        notifyStep(step, AgentLoopBudgetPolicy.MAX_STEPS, goal, "বিরতি (Paused)")
                     }
                     try { Thread.sleep(120L) } catch (_: InterruptedException) { break }
                 }
+                if (notifiedPaused) {
+                    pausedTotalMs += (System.currentTimeMillis() - pauseEnteredAtMs).coerceAtLeast(0L)
+                }
                 currentStep = step
                 if (stopRequested) return
+                val activeElapsedMs = (System.currentTimeMillis() - runStartMs - pausedTotalMs).coerceAtLeast(0L)
+                val budgetExceededBn = AgentLoopBudgetPolicy.checkExceededBn(
+                    currentStep = step,
+                    resumeStep = resumeStep,
+                    activeElapsedMs = activeElapsedMs
+                )
+                if (budgetExceededBn != null) {
+                    outcome = "stopped"
+                    pendingCachePromotions.clear()
+                    pendingCachePayloads.clear()
+                    uiStatus("⏱ $budgetExceededBn")
+                    notifyStep(step, AgentLoopBudgetPolicy.MAX_STEPS, budgetExceededBn, "সীমা শেষ")
+                    log("⏱ $budgetExceededBn")
+                    onLiveFrameEvent(budgetExceededBn, false)
+                    speak("সময় বা ধাপের সীমা শেষ হয়েছে, কাজ থামানো হয়েছে")
+                    main.postDelayed({ overlay.hideStatus() }, 3000)
+                    return
+                }
                 DevPowerGuard.renewStayAwake(context)
                 val a11y = PilotAccessibilityService.instance
                 if (a11y == null) {
@@ -1709,7 +1801,8 @@ class AgentEngine(
                             step++
                             continue
                         }
-                        // Fast zero-output-token pre-verifier (Gemini Decision 2/1, 20K RPD) before 20 RPD Planner.
+                        // Fail-closed completion gate: NEVER mark "done" or learn cache/macro without explicit verification.
+                        var doneVerified = false
                         val canVerify = !usedPlannerThisStep && plannerLanes.isNotEmpty() &&
                             (screenSig != lastVerifySig || verifyRejectCount < 2)
                         if (canVerify) {
@@ -1740,6 +1833,11 @@ class AgentEngine(
                                 continue
                             }
                             if (fastDecision != null && fastDecision.clearlyDone) {
+                                doneVerified = DoneVerificationPolicy.isVerifiedDone(
+                                    fastDecisionClearlyDone = true,
+                                    verifierConfirmed = false,
+                                    counterComplete = true
+                                )
                                 log("⚡ Decision Verifier (${fastDecision.model}): কাজ সম্পন্ন (${(fastDecision.probability * 100).toInt()}%) • ${fastDecision.elapsedMs}ms")
                             } else {
                                 val verifyCap = if (!blackFrame) activeCapture() else null
@@ -1789,7 +1887,34 @@ class AgentEngine(
                                     step++
                                     continue
                                 }
+                                doneVerified = DoneVerificationPolicy.isVerifiedDone(
+                                    fastDecisionClearlyDone = false,
+                                    verifierConfirmed = (verdict != null && verdict.verified),
+                                    counterComplete = true
+                                )
                             }
+                        }
+                        if (!doneVerified) {
+                            pendingCachePromotions.clear()
+                            pendingCachePayloads.clear()
+                            if (plannerLanes.isNotEmpty() && verifyRejectCount < 2 && !stopRequested) {
+                                lastVerifySig = screenSig
+                                verifyRejectCount++
+                                forcePlannerNext = true
+                                history.add("FAIL-CLOSED VERIFIER: completion could not be verified — re-checking before declaring done.")
+                                log("🔎 যাচাই নিশ্চিত হয়নি — cache/macro শেখা স্থগিত, আবার যাচাই করছি")
+                                step++
+                                continue
+                            }
+                            val unverifiedMsg = "কাজ সম্পন্ন হয়েছে কি না যাচাই করা যায়নি — নিরাপদে থামানো হলো (cache/macro সেভ হয়নি)"
+                            outcome = "stopped"
+                            uiStatus("⚠️ $unverifiedMsg")
+                            notifyStep(0, 0, unverifiedMsg, "অযাচাইকৃত")
+                            log("⚠️ $unverifiedMsg")
+                            onLiveFrameEvent("যাচাই হয়নি — থামলাম", false)
+                            speak("কাজটি নিশ্চিত করা যায়নি")
+                            main.postDelayed({ overlay.hideStatus() }, 3000)
+                            return
                         }
                         outcome = "done"
                         val learnedCount = pendingSpots.commitTo(trainingStore)
@@ -3345,6 +3470,14 @@ class AgentEngine(
                 }
                 step++
             }
+        } catch (t: Throwable) {
+            val safeErr = SecretMasker.mask((t.message ?: t.javaClass.simpleName).take(140))
+            val bnMsg = "অপ্রত্যাশিত ত্রুটির কারণে কাজ থামানো হয়েছে ($safeErr)"
+            outcome = "stopped"
+            stopRequested = true
+            try { log("⚠️ $bnMsg") } catch (_: Exception) {}
+            try { uiStatus("⚠️ $bnMsg") } catch (_: Exception) {}
+            try { notifyStep(0, 0, bnMsg, "ত্রুটি") } catch (_: Exception) {}
         } finally {
             // Always undo task power (wake lock + animation originals),
             // even on stop/error/fast-path exits. No-op when never
@@ -3758,14 +3891,27 @@ class AgentEngine(
                         ExecResult(true, viaNodeClick = true)
                     } else if (!touchFirst && a11y.clickAt(tx, ty)) {
                         ExecResult(true, viaNodeClick = true)
-                    } else if (shizukuAllowed() && if (action.action == "long_press") {
-                            ShizukuController.swipe(context, tx, ty, tx, ty, 650)
+                    } else if (shizukuAllowed()) {
+                        val szOutcome = if (action.action == "long_press") {
+                            ShizukuController.swipeOutcome(context, tx, ty, tx, ty, 650)
                         } else {
-                            ShizukuController.tap(context, tx, ty)
+                            ShizukuController.tapOutcome(context, tx, ty)
                         }
-                    ) {
-                        log("⚡ Shizuku দিয়ে ${action.action} হলো")
-                        ExecResult(true)
+                        when (szOutcome) {
+                            ShizukuController.ShizukuExecOutcome.DISPATCHED_OK -> {
+                                log("⚡ Shizuku দিয়ে ${action.action} হলো")
+                                ExecResult(true)
+                            }
+                            ShizukuController.ShizukuExecOutcome.INDETERMINATE -> {
+                                log("⚠️ Shizuku ${action.action} নিশ্চিত নয় (timeout/error) — double execution ঠেকাতে fallback বন্ধ")
+                                ExecResult(false)
+                            }
+                            ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED -> {
+                                ExecResult(awaitGesture { done ->
+                                    a11y.tap(tx.toFloat(), ty.toFloat(), action.action == "long_press", done)
+                                })
+                            }
+                        }
                     } else {
                         ExecResult(awaitGesture { done ->
                             a11y.tap(tx.toFloat(), ty.toFloat(), action.action == "long_press", done)
@@ -3786,25 +3932,28 @@ class AgentEngine(
                     awaitGesture { done -> a11y.tap(tx.toFloat(), ty.toFloat(), false, done) }
                     a11y.awaitUiEvent(focusSeq, 180L)
                 }
-                // Shizuku typing: `input text` exits 0 even when NOTHING
-                // is focused, so a null focused text (no focus / sensitive
-                // field) must never count as success. Require a real,
-                // empty, non-sensitive focused field, then verify the
-                // text actually landed; unverified falls through to the
-                // accessibility path, which clears before writing.
+                // Shizuku typing: never double-execute if Shizuku IPC timed out or returned indeterminate.
                 val focusedBefore = a11y.focusedInputText()
-                val shizukuTyped = !a11y.focusedIsPassword() &&
+                val shizukuTypeOutcome = if (!a11y.focusedIsPassword() &&
                     shizukuAllowed() &&
                     ShellPolicy.encodeInputText(action.text) != null &&
-                    focusedBefore != null && focusedBefore.isEmpty() &&
-                    ShizukuController.typeAscii(context, action.text) &&
+                    focusedBefore != null && focusedBefore.isEmpty()
+                ) {
+                    ShizukuController.typeAsciiOutcome(context, action.text)
+                } else {
+                    ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED
+                }
+                val shizukuTyped = shizukuTypeOutcome == ShizukuController.ShizukuExecOutcome.DISPATCHED_OK &&
                     InputAndKeyboardPolicy.verifyTypedTextMatches(
                         expected = action.text,
-                        observedBefore = focusedBefore,
+                        observedBefore = focusedBefore.orEmpty(),
                         observedAfter = a11y.focusedInputText()
                     )
                 if (a11y.focusedIsPassword()) {
                     log("🔒 Password field — নিজে লিখুন"); ExecResult(false)
+                } else if (shizukuTypeOutcome == ShizukuController.ShizukuExecOutcome.INDETERMINATE) {
+                    log("⚠️ Shizuku টাইপিং নিশ্চিত নয় (timeout/error) — double input ঠেকাতে fallback বন্ধ")
+                    ExecResult(false)
                 } else if (shizukuTyped) {
                     log("⚡ Shizuku দিয়ে লেখা হলো (ASCII, যাচাই হয়েছে)")
                     ExecResult(true)
@@ -3844,7 +3993,8 @@ class AgentEngine(
             }
             "swipe", "scroll_down", "scroll_up", "scroll_left", "scroll_right" -> {
                 val seg = ScrollGeometry.computeNormalizedSwipe(action, scrollContextElems)
-                if (shizukuAllowed() && ShizukuController.swipe(
+                val szSwipeOutcome = if (shizukuAllowed()) {
+                    ShizukuController.swipeOutcome(
                         context,
                         ClickPrecisionGuard.normToPx(seg[0], w),
                         ClickPrecisionGuard.normToPx(seg[1], h),
@@ -3852,27 +4002,61 @@ class AgentEngine(
                         ClickPrecisionGuard.normToPx(seg[3], h),
                         350
                     )
-                ) {
-                    ExecResult(true)
                 } else {
-                    ExecResult(awaitGesture { done ->
+                    ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED
+                }
+                when (szSwipeOutcome) {
+                    ShizukuController.ShizukuExecOutcome.DISPATCHED_OK -> ExecResult(true)
+                    ShizukuController.ShizukuExecOutcome.INDETERMINATE -> {
+                        log("⚠️ Shizuku swipe নিশ্চিত নয় (timeout/error) — double swipe ঠেকাতে fallback বন্ধ")
+                        ExecResult(false)
+                    }
+                    ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED -> ExecResult(awaitGesture { done ->
                         a11y.swipe(px(seg[0], w), px(seg[1], h), px(seg[2], w), px(seg[3], h), done)
                     })
                 }
             }
-            "enter" -> ExecResult(
-                (shizukuAllowed() && ShizukuController.keyEvent(context, 66)) ||
-                    a11y.enter() || DivePilotImeService.instance?.performEnterOrSearch() == true
-            )
-            "back" -> ExecResult(
-                (shizukuAllowed() && ShizukuController.keyEvent(context, 4)) || a11y.back()
-            )
-            "home" -> ExecResult(
-                (shizukuAllowed() && ShizukuController.keyEvent(context, 3)) || a11y.home()
-            )
-            "recents" -> ExecResult(
-                (shizukuAllowed() && ShizukuController.keyEvent(context, 187)) || a11y.recents()
-            )
+            "enter" -> {
+                val szOut = if (shizukuAllowed()) ShizukuController.keyEventOutcome(context, 66)
+                else ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED
+                when (szOut) {
+                    ShizukuController.ShizukuExecOutcome.DISPATCHED_OK -> ExecResult(true)
+                    ShizukuController.ShizukuExecOutcome.INDETERMINATE -> {
+                        log("⚠️ Shizuku Enter নিশ্চিত নয় (timeout/error) — double Enter ঠেকাতে fallback বন্ধ")
+                        ExecResult(false)
+                    }
+                    ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED -> ExecResult(
+                        a11y.enter() || DivePilotImeService.instance?.performEnterOrSearch() == true
+                    )
+                }
+            }
+            "back" -> {
+                val szOut = if (shizukuAllowed()) ShizukuController.keyEventOutcome(context, 4)
+                else ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED
+                when (szOut) {
+                    ShizukuController.ShizukuExecOutcome.DISPATCHED_OK -> ExecResult(true)
+                    ShizukuController.ShizukuExecOutcome.INDETERMINATE -> ExecResult(false)
+                    ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED -> ExecResult(a11y.back())
+                }
+            }
+            "home" -> {
+                val szOut = if (shizukuAllowed()) ShizukuController.keyEventOutcome(context, 3)
+                else ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED
+                when (szOut) {
+                    ShizukuController.ShizukuExecOutcome.DISPATCHED_OK -> ExecResult(true)
+                    ShizukuController.ShizukuExecOutcome.INDETERMINATE -> ExecResult(false)
+                    ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED -> ExecResult(a11y.home())
+                }
+            }
+            "recents" -> {
+                val szOut = if (shizukuAllowed()) ShizukuController.keyEventOutcome(context, 187)
+                else ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED
+                when (szOut) {
+                    ShizukuController.ShizukuExecOutcome.DISPATCHED_OK -> ExecResult(true)
+                    ShizukuController.ShizukuExecOutcome.INDETERMINATE -> ExecResult(false)
+                    ShizukuController.ShizukuExecOutcome.NOT_DISPATCHED -> ExecResult(a11y.recents())
+                }
+            }
             else -> ExecResult(false)
         }
     }

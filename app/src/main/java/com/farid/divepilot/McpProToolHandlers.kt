@@ -146,7 +146,10 @@ object McpProToolHandlers {
     fun execPressKey(
         args: JSONObject,
         resetStuckBrake: () -> Unit,
-        attachObserve: (JSONObject, PilotAccessibilityService?, JSONObject, String, List<String>) -> JSONObject
+        attachObserve: (JSONObject, PilotAccessibilityService?, JSONObject, String, List<String>) -> JSONObject,
+        approveKey: (key: String, pkg: String, labels: List<String>) -> Boolean = { key, _, _ ->
+            key != "enter" && key != "search"
+        }
     ): JSONObject {
         val rawKey = args.optString("key", "")
         val key = PressKeyPolicy.normalize(rawKey)
@@ -165,14 +168,34 @@ object McpProToolHandlers {
         val beforeLabels = a11y.screenElements(40).map { it.label }.filter { it.isNotBlank() }
         val beforeSeq = a11y.currentUiSeq()
 
+        if ((key == "enter" || key == "search") && !approveKey(key, beforePkg, beforeLabels)) {
+            return JSONObject()
+                .put("status", "failed")
+                .put("tool", "press_key")
+                .put("key", key)
+                .put("denied", true)
+                .put("message", "User denied or approval timed out (90s) for press_key '$key'")
+        }
+
         val ok = when (key) {
             "enter", "search" -> {
                 var performed = DivePilotImeService.instance?.performEnterOrSearch() == true
                 if (!performed) {
+                    performed = a11y.enter()
+                }
+                if (!performed) {
                     a11y.clickSendOrEnter {
                         DivePilotImeService.instance?.performEnterOrSearch() == true
                     }
-                    performed = true
+                    a11y.awaitQuietSettle(
+                        sinceSeq = beforeSeq,
+                        policy = AdaptiveSettlePolicy.forAction(
+                            action = "enter",
+                            fastTier = false,
+                            browser = false
+                        )
+                    )
+                    performed = a11y.currentUiSeq() > beforeSeq
                 }
                 performed
             }

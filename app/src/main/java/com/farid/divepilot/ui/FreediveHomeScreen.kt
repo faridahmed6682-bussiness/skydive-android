@@ -78,7 +78,6 @@ import com.farid.divepilot.DisplayModePolicy
 import com.farid.divepilot.McpBridgeClient
 import com.farid.divepilot.McpBridgeStatus
 import com.farid.divepilot.R
-import com.farid.divepilot.WebRtcSessionController
 import com.farid.divepilot.WorkDisplayMode
 import com.farid.divepilot.ui.theme.CockpitBg
 import com.farid.divepilot.ui.theme.CockpitBorder
@@ -114,7 +113,6 @@ fun FreediveHomeScreen(
     val context = LocalContext.current
     val displaySnap by DisplayModeManager.state.collectAsState()
     val mcpSnap by McpBridgeClient.state.collectAsState()
-    val rtcSnap by WebRtcSessionController.state.collectAsState()
 
     val greeting = remember {
         when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
@@ -124,7 +122,7 @@ fun FreediveHomeScreen(
         }
     }
 
-    val isBusy = state.running || state.liveActive || rtcSnap.phase.name == "ACTIVE"
+    val isBusy = state.running || state.liveActive
     val modelPillLabel = remember(state.model, state.hasServerPairing) {
         val m = state.model.trim()
         when {
@@ -393,8 +391,7 @@ fun FreediveHomeScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = {
-                                    val nowPaused = DisplayModeManager.togglePaused()
-                                    WebRtcSessionController.setPaused(nowPaused)
+                                    DisplayModeManager.togglePaused()
                                 },
                                 shape = RoundedCornerShape(22.dp),
                                 border = BorderStroke(1.dp, CockpitBorder),
@@ -447,7 +444,6 @@ fun FreediveHomeScreen(
                 Button(
                     onClick = {
                         DisplayModeManager.setPaused(false)
-                        WebRtcSessionController.stop()
                         actions.onStopAll()
                     },
                     colors = ButtonDefaults.buttonColors(

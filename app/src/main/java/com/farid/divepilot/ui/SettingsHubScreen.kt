@@ -50,7 +50,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.farid.divepilot.DisplayModeManager
 import com.farid.divepilot.McpBridgeClient
-import com.farid.divepilot.WebRtcSessionController
 import com.farid.divepilot.ui.theme.CockpitBg
 import com.farid.divepilot.ui.theme.CockpitBorder
 import com.farid.divepilot.ui.theme.CockpitSurface
@@ -65,7 +64,6 @@ enum class SettingsDestination {
     DISPLAY_PIP,
     MUSE_HANDOFF,
     MCP_BRIDGE,
-    WEBRTC_LIVE,
     PHONE_CONTROL,
     SKILLS_MEMORY,
     MODELS
@@ -88,7 +86,6 @@ fun SettingsHubScreen(
     val context = LocalContext.current
     val displaySnap by DisplayModeManager.state.collectAsState()
     val mcpSnap by McpBridgeClient.state.collectAsState()
-    val rtcSnap by WebRtcSessionController.state.collectAsState()
 
     Column(
         modifier = modifier
@@ -150,13 +147,6 @@ fun SettingsHubScreen(
             subtitle = "Status: ${mcpSnap.status.labelBn} • Render FastMCP",
             onClick = { onNavigate(SettingsDestination.MCP_BRIDGE) },
             testTag = "settings_mcp_row"
-        )
-        SettingsRowCard(
-            icon = Icons.Rounded.GraphicEq,
-            title = "WebRTC Live",
-            subtitle = "${rtcSnap.phase.label} • Bengali voice & privacy-gated stream",
-            onClick = { onNavigate(SettingsDestination.WEBRTC_LIVE) },
-            testTag = "settings_webrtc_row"
         )
         SettingsRowCard(
             icon = Icons.Rounded.PhoneAndroid,

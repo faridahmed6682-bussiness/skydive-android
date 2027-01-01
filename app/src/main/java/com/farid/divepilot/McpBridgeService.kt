@@ -25,13 +25,24 @@ class McpBridgeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
             McpBridgeClient.disconnect("নোটিফিকেশন থেকে বন্ধ করা হয়েছে")
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            try {
+                startForegroundCompat(buildNotification("বন্ধ হচ্ছে", "নোটিফিকেশন থেকে বন্ধ করা হয়েছে"))
+            } catch (_: Exception) {}
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {}
             stopSelf()
             return START_NOT_STICKY
         }
 
         val store = McpBridgeSettingsStore(this)
         if (!store.allowBackgroundBridge) {
+            try {
+                startForegroundCompat(buildNotification("বন্ধ হচ্ছে", "Background bridge বন্ধ আছে"))
+            } catch (_: Exception) {}
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {}
             stopSelf()
             return START_NOT_STICKY
         }

@@ -42,7 +42,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.farid.divepilot.DisplayModeManager
 import com.farid.divepilot.McpApprovalCoordinator
-import com.farid.divepilot.WebRtcSessionController
 import com.farid.divepilot.WorkDisplayMode
 import com.farid.divepilot.ui.theme.CockpitBg
 import com.farid.divepilot.ui.theme.CockpitSurfaceHigh
@@ -87,7 +86,6 @@ fun DivePilotApp(
                 onOpenCommand = onOpenCommand,
                 onStop = {
                     DisplayModeManager.setPaused(false)
-                    WebRtcSessionController.stop()
                     actions.onStopAll()
                 }
             )
@@ -160,11 +158,6 @@ fun DivePilotApp(
                         )
 
                         SettingsDestination.MCP_BRIDGE -> McpBridgeScreen(
-                            onBack = { destination = SettingsDestination.SETTINGS_HUB },
-                            modifier = constrained
-                        )
-
-                        SettingsDestination.WEBRTC_LIVE -> WebRtcLiveScreen(
                             onBack = { destination = SettingsDestination.SETTINGS_HUB },
                             modifier = constrained
                         )
