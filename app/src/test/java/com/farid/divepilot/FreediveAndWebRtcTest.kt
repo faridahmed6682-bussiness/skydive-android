@@ -61,7 +61,7 @@ class FreediveAndWebRtcTest {
         )
         assertEquals(WorkDisplayMode.PIP, res.effectiveMode)
         assertTrue(res.fellBackFromBackground)
-        assertEquals(DisplayModePolicy.DEX_FALLBACK_MESSAGE_BN, res.noticeBn)
+        assertEquals(DisplayModePolicy.SECONDARY_LAUNCH_FAILED_BN, res.noticeBn)
     }
 
     @Test

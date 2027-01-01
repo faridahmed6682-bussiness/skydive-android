@@ -1,15 +1,20 @@
 package com.farid.divepilot
 
+import android.app.ActivityOptions
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.Settings as AndroidSettings
+import android.view.Display
 import android.view.KeyEvent
 
 /** Parsed direct Android Intent commands (pure + unit-testable). */
@@ -224,8 +229,65 @@ object AppLauncher {
         false
     }
 
+    data class LaunchResult(
+        val label: String?,
+        val launchedOnDisplayId: Int = Display.DEFAULT_DISPLAY,
+        val secondaryFailed: Boolean = false
+    )
+
+    /**
+     * Build ActivityOptions bundle targeting [displayId] (API 26+) when valid and present.
+     * Returns null when targeting the default display or if the secondary display is missing/unsupported.
+     */
+    fun buildLaunchOptions(context: Context, displayId: Int): Bundle? {
+        if (!DisplayModePolicy.shouldAttachLaunchDisplayId(displayId, Build.VERSION.SDK_INT)) return null
+        val dm = context.getSystemService(DisplayManager::class.java) ?: return null
+        val target = try { dm.getDisplay(displayId) } catch (_: Exception) { null } ?: return null
+        if (DisplayModePolicy.looksLikeDexDisplayName(target.name.orEmpty())) return null
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Start an Activity on [displayId]. When [displayId] != DEFAULT_DISPLAY, refuses to silently
+     * fall back to the default display and returns false so callers can fall back to PiP.
+     */
+    fun startActivityOnDisplay(
+        context: Context,
+        intent: Intent,
+        displayId: Int = Display.DEFAULT_DISPLAY
+    ): Boolean {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (displayId != Display.DEFAULT_DISPLAY) {
+            val opts = buildLaunchOptions(context, displayId) ?: return false
+            return try {
+                context.startActivity(intent, opts)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+        return try {
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /** Executes a direct Android Intent shortcut when unambiguous. Returns human description or null. */
-    fun tryDirectIntent(context: Context, goal: String): String? {
+    fun tryDirectIntent(
+        context: Context,
+        goal: String,
+        launchDisplayId: Int = Display.DEFAULT_DISPLAY
+    ): String? {
         val cmd = IntentCommandParser.parse(goal) ?: return null
         return try {
             when (cmd) {
@@ -282,44 +344,40 @@ object AppLauncher {
                         putExtra(AlarmClock.EXTRA_LENGTH, cmd.seconds)
                         putExtra(AlarmClock.EXTRA_MESSAGE, cmd.label)
                         putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    context.startActivity(intent)
+                    if (!startActivityOnDisplay(context, intent, launchDisplayId)) return null
                     "Timer সেট: ${cmd.seconds}s"
                 }
                 is DirectCommand.YouTubeSearch -> {
                     val intent = Intent(Intent.ACTION_SEARCH).apply {
                         setPackage("com.google.android.youtube")
                         putExtra(SearchManager.QUERY, cmd.query)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    if (intent.resolveActivity(context.packageManager) != null) {
-                        context.startActivity(intent)
+                    val target = if (intent.resolveActivity(context.packageManager) != null) {
+                        intent
                     } else {
                         val url = "https://www.youtube.com/results?search_query=${Uri.encode(cmd.query)}"
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        Intent(Intent.ACTION_VIEW, Uri.parse(url))
                     }
+                    if (!startActivityOnDisplay(context, target, launchDisplayId)) return null
                     "YouTube search: ${cmd.query}"
                 }
                 is DirectCommand.MapsSearch -> {
                     val uri = Uri.parse("geo:0,0?q=${Uri.encode(cmd.query)}")
-                    context.startActivity(Intent(Intent.ACTION_VIEW, uri)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    if (!startActivityOnDisplay(context, Intent(Intent.ACTION_VIEW, uri), launchDisplayId)) return null
                     "Maps search: ${cmd.query}"
                 }
                 is DirectCommand.WebSearch -> {
                     val searchIntent = Intent(Intent.ACTION_WEB_SEARCH).apply {
                         putExtra(SearchManager.QUERY, cmd.query)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    if (searchIntent.resolveActivity(context.packageManager) != null) {
-                        context.startActivity(searchIntent)
+                    val target = if (searchIntent.resolveActivity(context.packageManager) != null) {
+                        searchIntent
                     } else {
                         val url = "https://www.google.com/search?q=${Uri.encode(cmd.query)}"
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        Intent(Intent.ACTION_VIEW, Uri.parse(url))
                     }
+                    if (!startActivityOnDisplay(context, target, launchDisplayId)) return null
                     "Web search: ${cmd.query}"
                 }
                 is DirectCommand.SettingsPage -> {
@@ -339,7 +397,7 @@ object AppLauncher {
                         "apps" -> AndroidSettings.ACTION_APPLICATION_SETTINGS
                         else -> AndroidSettings.ACTION_SETTINGS
                     }
-                    context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    if (!startActivityOnDisplay(context, Intent(action), launchDisplayId)) return null
                     "${cmd.section} settings খুলেছি"
                 }
                 is DirectCommand.SetAlarm -> {
@@ -348,15 +406,13 @@ object AppLauncher {
                         putExtra(AlarmClock.EXTRA_MINUTES, cmd.minute)
                         putExtra(AlarmClock.EXTRA_MESSAGE, cmd.label)
                         putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    context.startActivity(intent)
+                    if (!startActivityOnDisplay(context, intent, launchDisplayId)) return null
                     "Alarm %02d:%02d".format(cmd.hour, cmd.minute)
                 }
                 is DirectCommand.DialNumber -> {
                     val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${cmd.digits}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(intent)
+                    if (!startActivityOnDisplay(context, intent, launchDisplayId)) return null
                     "Dialer খোলা হয়েছে: ${cmd.digits}"
                 }
             }
@@ -366,21 +422,37 @@ object AppLauncher {
     }
 
     /** Returns launched app label, or null. Only when goal asks to open/go to an app. */
-    fun tryLaunch(context: Context, goal: String): String? {
+    fun tryLaunch(
+        context: Context,
+        goal: String,
+        launchDisplayId: Int = Display.DEFAULT_DISPLAY
+    ): String? = tryLaunchWithResult(context, goal, launchDisplayId).label
+
+    /**
+     * Launch an app mentioned in [goal] targeting [launchDisplayId].
+     * Sets [LaunchResult.secondaryFailed] = true if a non-default display was requested and launch failed,
+     * so callers fall back to PiP instead of silently opening on the main display.
+     */
+    fun tryLaunchWithResult(
+        context: Context,
+        goal: String,
+        launchDisplayId: Int = Display.DEFAULT_DISPLAY
+    ): LaunchResult {
         val g = goal.lowercase()
+        val wantSecondary = launchDisplayId != Display.DEFAULT_DISPLAY
         // Mentioning a known app is enough ("Facebook-এ পোস্ট দেখো") — launch by
         // package intent instead of hunting icons/tapping wrong coordinates.
         val mentioned = aliases.any { (names, _) -> names.any { it in g } }
-        if (!mentioned && openWords.none { it in g }) return null
+        if (!mentioned && openWords.none { it in g }) return LaunchResult(null)
         val pm = context.packageManager
         for ((names, pkg) in aliases) {
             if (names.none { it in g }) continue
             val intent = pm.getLaunchIntentForPackage(pkg) ?: continue
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            return try {
-                context.startActivity(intent)
-                names.first()
-            } catch (_: Exception) { null }
+            return if (startActivityOnDisplay(context, intent, launchDisplayId)) {
+                LaunchResult(names.first(), launchedOnDisplayId = launchDisplayId)
+            } else {
+                LaunchResult(null, secondaryFailed = wantSecondary)
+            }
         }
         // Generic: match any installed launchable app label inside the goal.
         return try {
@@ -393,12 +465,16 @@ object AppLauncher {
                 ) {
                     val intent = pm.getLaunchIntentForPackage(info.activityInfo.packageName)
                         ?: continue
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(intent)
-                    return label
+                    return if (startActivityOnDisplay(context, intent, launchDisplayId)) {
+                        LaunchResult(label, launchedOnDisplayId = launchDisplayId)
+                    } else {
+                        LaunchResult(null, secondaryFailed = wantSecondary)
+                    }
                 }
             }
-            null
-        } catch (_: Exception) { null }
+            LaunchResult(null)
+        } catch (_: Exception) {
+            LaunchResult(null, secondaryFailed = wantSecondary)
+        }
     }
 }

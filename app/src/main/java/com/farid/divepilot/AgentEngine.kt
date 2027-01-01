@@ -3,6 +3,8 @@ package com.farid.divepilot
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.view.Display
+import android.view.Display
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -21,10 +23,12 @@ class AgentEngine(
     @Volatile var speak: (String) -> Unit,
     @Volatile var onFinished: () -> Unit = {},
     @Volatile var onStepUpdate: (step: Int, maxSteps: Int, detail: String, phase: String) -> Unit = { _, _, _, _ -> },
-    @Volatile var onLiveFrameEvent: (reason: String, force: Boolean) -> Unit = { _, _ -> }
+    @Volatile var onLiveFrameEvent: (reason: String, force: Boolean) -> Unit = { _, _ -> },
+    @Volatile var onSecondaryDisplayFallback: (noticeBn: String) -> Unit = {}
 ) {
     private val checkpoints = CheckpointStore(context)
     @Volatile private var outcome = "running" // running|done|paused|stopped
+    @Volatile private var activeTargetDisplayId: Int = Display.DEFAULT_DISPLAY
     private val main = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     @Volatile private var stopRequested = true
@@ -36,6 +40,20 @@ class AgentEngine(
         val laneLabel: String = ""
     )
     private val prefetcher = SpeculativePrefetcher<PrefetchedPrep>()
+
+    private fun activePackage(): String =
+        if (activeTargetDisplayId != Display.DEFAULT_DISPLAY) {
+            PilotAccessibilityService.currentPackageFor(activeTargetDisplayId)
+        } else {
+            PilotAccessibilityService.currentPackage
+        }
+
+    /** MediaProjection only captures the default display; never use it during secondary-display execution. */
+    private fun activeCapture(): CaptureService? =
+        if (activeTargetDisplayId != Display.DEFAULT_DISPLAY) null else CaptureService.instance
+
+    private fun isSecondaryTarget(): Boolean =
+        activeTargetDisplayId != Display.DEFAULT_DISPLAY
 
     fun isRunning(): Boolean = running.get()
 
@@ -52,11 +70,14 @@ class AgentEngine(
     fun start(
         goal: String,
         resumeHistory: List<String> = emptyList(),
-        resumeStep: Int = 1
+        resumeStep: Int = 1,
+        targetDisplayId: Int = Display.DEFAULT_DISPLAY
     ): Boolean {
         if (!running.compareAndSet(false, true)) {
             log("আগের কাজ চলছে — আগে STOP করুন"); return false
         }
+        activeTargetDisplayId = if (targetDisplayId > 0) targetDisplayId else Display.DEFAULT_DISPLAY
+        PilotAccessibilityService.setTargetDisplay(activeTargetDisplayId)
         stopRequested = false
         outcome = "running"
         worker = Thread { runLoop(goal, resumeHistory, resumeStep) }
@@ -86,6 +107,7 @@ class AgentEngine(
         prefetcher.cancel()
         ModelClient.cancelActive()
         overlay.hideMarker(); overlay.hidePointer(); overlay.hideApproval(); overlay.hideTakeover(); overlay.hideDebugElements()
+        overlay.hideBackgroundStopOverlay()
         overlay.onBubbleEvent(BubbleEvent.STOP_REQUESTED)
         uiStatus("🛑 থামানো হয়েছে", showStop = false)
         notifyStep(0, 0, "থামানো হয়েছে", "idle")
@@ -139,6 +161,14 @@ class AgentEngine(
         }
         TokenTracker.resetTask()
         try {
+            if (BackgroundStopOverlayPolicy.shouldShowMainScreenStopOverlay(
+                    taskRunning = true,
+                    targetDisplayId = activeTargetDisplayId,
+                    stealthExecution = stealth()
+                )
+            ) {
+                overlay.showBackgroundStopOverlay()
+            }
             if (resumeHistory.isNotEmpty()) {
                 log("🔄 আগের কাজ resume হচ্ছে ধাপ $resumeStep থেকে: $goal")
                 history.add(
@@ -204,7 +234,7 @@ class AgentEngine(
                         goal = goal,
                         step = resumeStep,
                         subgoal = "",
-                        pkg = PilotAccessibilityService.currentPackage,
+                        pkg = activePackage(),
                         history = history
                     )
                     if (!resumedPre || stopRequested) {
@@ -281,9 +311,9 @@ class AgentEngine(
                     }
                 }
             }
-            val pkgBeforeLaunch = PilotAccessibilityService.currentPackage
+            val pkgBeforeLaunch = activePackage()
             if (resumeHistory.isEmpty()) {
-                AppLauncher.tryDirectIntent(context, resolvedGoal)?.let { desc ->
+                AppLauncher.tryDirectIntent(context, resolvedGoal, launchDisplayId = activeTargetDisplayId)?.let { desc ->
                     log("⚡ Direct Intent: $desc")
                     history.add("executed direct Android intent: $desc")
                     waitForPackageChange(pkgBeforeLaunch, 1500L)
@@ -304,9 +334,9 @@ class AgentEngine(
                     }
                 }
             }
-            val pkgBeforeAppLaunch = PilotAccessibilityService.currentPackage
+            val pkgBeforeAppLaunch = activePackage()
             var openedVisually: String? = null
-            if (settings.visualLauncherMode) {
+            if (settings.visualLauncherMode && !isSecondaryTarget()) {
                 val a11yNow = PilotAccessibilityService.instance
                 if (a11yNow != null) {
                     when (val vis = LauncherIndexStore(context).tryOpenVisually(
@@ -323,9 +353,9 @@ class AgentEngine(
                             log("🖱️ মাউস দিয়ে '${vis.appLabel}' খুললাম ($zTxt পেজ ${vis.page + 1}, 0 API)")
                             history.add("opened app ${vis.appLabel} visually from offline launcher map")
                             waitForPackageChange(pkgBeforeAppLaunch, 1800L)
-                            log("📱 এখন screen: ${PilotAccessibilityService.currentPackage}")
+                            log("📱 এখন screen: ${activePackage()}")
                             if (resumeHistory.isEmpty() && FastLocalPlanner.isOpenOnlyGoal(goal) &&
-                                PilotAccessibilityService.currentPackage != pkgBeforeAppLaunch
+                                activePackage() != pkgBeforeAppLaunch
                             ) {
                                 TokenTracker.recordZeroLlmHit(950L)
                                 outcome = "done"
@@ -345,13 +375,21 @@ class AgentEngine(
             }
             var launchedApp = openedVisually
             if (launchedApp == null) {
-                launchedApp = AppLauncher.tryLaunch(context, resolvedGoal)?.also { app ->
-                    log("📱 $app খুললাম")
+                val launchRes = AppLauncher.tryLaunchWithResult(context, resolvedGoal, launchDisplayId = activeTargetDisplayId)
+                if (launchRes.secondaryFailed) {
+                    outcome = "paused"
+                    log("⚠️ ${DisplayModePolicy.SECONDARY_LAUNCH_FAILED_BN}")
+                    uiStatus("⚠️ Secondary launch ব্যর্থ — PiP fallback")
+                    onSecondaryDisplayFallback(DisplayModePolicy.SECONDARY_LAUNCH_FAILED_BN)
+                    return
+                }
+                launchedApp = launchRes.label?.also { app ->
+                    log("📱 $app খুললাম" + if (isSecondaryTarget()) " (display #$activeTargetDisplayId)" else "")
                     history.add("opened app $app directly by package intent")
                     waitForPackageChange(pkgBeforeAppLaunch, 1800L)
-                    log("📱 এখন screen: ${PilotAccessibilityService.currentPackage}")
+                    log("📱 এখন screen: ${activePackage()}")
                     if (resumeHistory.isEmpty() && FastLocalPlanner.isOpenOnlyGoal(goal) &&
-                        PilotAccessibilityService.currentPackage != pkgBeforeAppLaunch
+                        activePackage() != pkgBeforeAppLaunch
                     ) {
                         TokenTracker.recordZeroLlmHit(900L)
                         outcome = "done"
@@ -365,7 +403,7 @@ class AgentEngine(
             }
             if (launchedApp != null) {
                 // Fire safe Tier-0 deeplink immediately after app launch when available (skips 2-4 clicks).
-                val launchedPkg = PilotAccessibilityService.currentPackage
+                val launchedPkg = activePackage()
                 if (resumeHistory.isEmpty() && launchedPkg != pkgBeforeAppLaunch) {
                     skillPackStore.tryMatchDeeplink(launchedPkg, resolvedGoal)?.let { (dlRule, dlUri) ->
                         try {
@@ -378,20 +416,21 @@ class AgentEngine(
                             }
                             if (dlIntent.resolveActivity(context.packageManager) != null) {
                                 val preDlSeq = PilotAccessibilityService.instance?.currentUiSeq() ?: 0L
-                                context.startActivity(dlIntent)
-                                skillPackStore.recordSkillOutcome(dlRule.id, true)
-                                PilotAccessibilityService.instance?.awaitUiEvent(preDlSeq, 320L)
-                                history.add("opened Tier-0 deeplink shortcut cleanly")
-                                log("⚡ ডিপলিঙ্ক শর্টকাট (0 LLM): ${dlUri.take(60)}")
-                                TokenTracker.recordZeroLlmHit(1100L)
-                                if (!hasFollowUpAction(goal) &&
-                                    (FastLocalPlanner.isOpenOnlyGoal(goal) || SkillPackStore.isQueryFulfilledDeeplink(dlUri))
-                                ) {
-                                    outcome = "done"
-                                    uiStatus("✅ দ্রুত খোলা হয়েছে")
-                                    speak("হয়ে গেছে")
-                                    main.postDelayed({ overlay.hideStatus() }, 1800)
-                                    return
+                                if (AppLauncher.startActivityOnDisplay(context, dlIntent, activeTargetDisplayId)) {
+                                    skillPackStore.recordSkillOutcome(dlRule.id, true)
+                                    PilotAccessibilityService.instance?.awaitUiEvent(preDlSeq, 320L)
+                                    history.add("opened Tier-0 deeplink shortcut cleanly")
+                                    log("⚡ ডিপলিঙ্ক শর্টকাট (0 LLM): ${dlUri.take(60)}")
+                                    TokenTracker.recordZeroLlmHit(1100L)
+                                    if (!hasFollowUpAction(goal) &&
+                                        (FastLocalPlanner.isOpenOnlyGoal(goal) || SkillPackStore.isQueryFulfilledDeeplink(dlUri))
+                                    ) {
+                                        outcome = "done"
+                                        uiStatus("✅ দ্রুত খোলা হয়েছে")
+                                        speak("হয়ে গেছে")
+                                        main.postDelayed({ overlay.hideStatus() }, 1800)
+                                        return
+                                    }
                                 }
                             }
                         } catch (_: Exception) {
@@ -442,7 +481,7 @@ class AgentEngine(
                     try {
                         if (!stopRequested) {
                             val planned = ModelClient.planTask(
-                                plannerLanes, goal, PilotAccessibilityService.currentPackage,
+                                plannerLanes, goal, activePackage(),
                                 isStopped = { stopRequested }
                             )
                             if (planned.size >= 2 && !stopRequested) {
@@ -515,6 +554,15 @@ class AgentEngine(
             var devPowerLastDumpMs = 0L
             var devPowerLastDumpPkg = ""
             while (!stopRequested) {
+                var notifiedPaused = false
+                while (DisplayModeManager.state.value.paused && !stopRequested) {
+                    if (!notifiedPaused) {
+                        notifiedPaused = true
+                        uiStatus("⏸ বিরতি — Resume চাপুন", showStop = true)
+                        notifyStep(step, 0, goal, "বিরতি (Paused)")
+                    }
+                    try { Thread.sleep(120L) } catch (_: InterruptedException) { break }
+                }
                 currentStep = step
                 if (stopRequested) return
                 DevPowerGuard.renewStayAwake(context)
@@ -546,7 +594,7 @@ class AgentEngine(
                         history.add("USER VOICE STEERING (HIGHEST PRIORITY): $st")
                         log("🧭 Steering প্রয়োগ হচ্ছে: $st")
                     }
-                    forceScreenshot = CaptureService.instance != null
+                    forceScreenshot = activeCapture() != null || (isSecondaryTarget() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R)
                     forcePlannerNext = true
                     notifyStep(step, 0, goal, "নির্দেশ বদলানো হচ্ছে…")
                 } else if (!asyncPlanAdopted && step > resumeStep) {
@@ -564,7 +612,7 @@ class AgentEngine(
                 }
 
                 val tStepStart = System.currentTimeMillis()
-                val beforePkg = PilotAccessibilityService.currentPackage
+                val beforePkg = activePackage()
                 val liveSeqNow = a11y.currentUiSeq()
                 val bundleNow = lastRefreshBundle
                 val reusedFrame = handedOffScreen?.takeIf { frame ->
@@ -587,7 +635,7 @@ class AgentEngine(
                 // before falling back to screenshot/vision. Only a
                 // strictly richer dump replaces the elements; password
                 // text is stripped in the parser.
-                if (settings.shizukuControlEnabled &&
+                if (!isSecondaryTarget() && settings.shizukuControlEnabled &&
                     DevPower.shouldDumpTree(
                         elementCount = screenElems.size,
                         nowMs = System.currentTimeMillis(),
@@ -688,7 +736,7 @@ class AgentEngine(
                     firstStep = step == resumeStep,
                     contentApp = contentApp
                 )
-                val capture = CaptureService.instance
+                val capture = activeCapture()
                 val canA11yShot = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
                 // Click-tier selector, live: Tier1 (rich indexed tree) runs
                 // one text call with no screenshot; Tier2 (sparse/canvas/
@@ -976,7 +1024,7 @@ class AgentEngine(
                             val needHideProbe = !stealth() || settings.showBubble
                             if (needHideProbe) overlay.prepareForCapture()
                             val probeBmp = try {
-                                capture?.captureBitmap() ?: a11y.captureScreenshotBitmap(450L)
+                                capture?.captureBitmap() ?: a11y.captureScreenshotBitmap(450L, displayId = activeTargetDisplayId)
                             } finally {
                                 if (needHideProbe) overlay.restoreAfterCapture()
                             }
@@ -1062,7 +1110,7 @@ class AgentEngine(
                             capture.captureBitmap()
                         } else {
                             // Freedive-style dialog-free fallback via AccessibilityService.takeScreenshot()
-                            a11y.captureScreenshotBitmap()
+                            a11y.captureScreenshotBitmap(displayId = activeTargetDisplayId)
                         }
                         if (bitmap == null && capture != null) {
                             Thread.sleep(200)
@@ -1457,7 +1505,7 @@ class AgentEngine(
                     )
                 ) {
                     val useZoomCrop = lastNoChange && action.x in 0..1000 && action.y in 0..1000
-                    val cap = CaptureService.instance
+                    val cap = activeCapture()
                     var zoomCropInfo: ZoomCropRect? = null
                     var zoomImgW = 0
                     var zoomImgH = 0
@@ -1544,7 +1592,7 @@ class AgentEngine(
                                     }
                                     deferredGroundingBitmap = null
                                     suppressGroundingNextStep = true
-                                    forceScreenshot = CaptureService.instance != null
+                                    forceScreenshot = activeCapture() != null || (isSecondaryTarget() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R)
                                     consecutiveNoChange++
                                     step++
                                     continue
@@ -1568,7 +1616,7 @@ class AgentEngine(
                 }
                 if (action.action == "need_screenshot") {
                     if (b64 == null) {
-                        if (CaptureService.instance != null) {
+                        if (activeCapture() != null || (isSecondaryTarget() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R)) {
                             noCaptureNeedShotCount = 0
                             forceScreenshot = true
                             log("🖼️ Visual info লাগবে — SoM screenshot নিয়ে আবার দেখছি$timingTag")
@@ -1694,7 +1742,7 @@ class AgentEngine(
                             if (fastDecision != null && fastDecision.clearlyDone) {
                                 log("⚡ Decision Verifier (${fastDecision.model}): কাজ সম্পন্ন (${(fastDecision.probability * 100).toInt()}%) • ${fastDecision.elapsedMs}ms")
                             } else {
-                                val verifyCap = if (!blackFrame) CaptureService.instance else null
+                                val verifyCap = if (!blackFrame) activeCapture() else null
                                 val verifyMaxDetail = !settings.tokenSaverEnabled || ModelClient.shouldUseHighDetail(liveAfter)
                                 val verifyShot = if (verifyCap != null) {
                                     val needHide = !stealth() || settings.showBubble
@@ -1911,7 +1959,7 @@ class AgentEngine(
                             action = execAction,
                             snapshotElement = snapEl,
                             token = ScreenSnapshotToken(beforePkg, liveSeqNow, screenSig, tStepStart),
-                            livePkg = PilotAccessibilityService.currentPackage,
+                            livePkg = activePackage(),
                             liveElements = liveElemsNow
                         )) {
                             is Revalidation.Fresh -> {
@@ -2095,7 +2143,7 @@ class AgentEngine(
                     )
                     if (waitLeft > 0L) Thread.sleep(waitLeft)
                     val seqNow = a11y.currentUiSeq()
-                    val pkgNow = PilotAccessibilityService.currentPackage
+                    val pkgNow = activePackage()
                     val pkgDrifted = beforePkg.isNotBlank() && pkgNow.isNotBlank() && pkgNow != beforePkg
                     val labelCollision = if (seqNow != glideStartSeq && !pkgDrifted && execAction.action in setOf("tap", "long_press") && expectedClickLabel.isNotBlank()) {
                         val liveNowLabel = a11y.nodeTextAt(targetPx, targetPy)
@@ -2269,8 +2317,8 @@ class AgentEngine(
                 val settleMs = (System.currentTimeMillis() - tSettleStart).coerceAtLeast(0L)
                 // Single-pass reuse: avoid re-scanning the Accessibility tree when uiSeq didn't move after settle.
                 val liveSeqAfterSettle = a11y.currentUiSeq()
-                val settledFrame = settleOutcome.frame?.takeIf { it.seq == liveSeqAfterSettle && it.pkg == PilotAccessibilityService.currentPackage }
-                val afterPkg = settledFrame?.pkg ?: PilotAccessibilityService.currentPackage
+                val settledFrame = settleOutcome.frame?.takeIf { it.seq == liveSeqAfterSettle && it.pkg == activePackage() }
+                val afterPkg = settledFrame?.pkg ?: activePackage()
                 val afterSeq = settledFrame?.seq ?: liveSeqAfterSettle
                 val (afterKbOpen, afterKbTop) = a11y.keyboardBoundsNorm()
                 val afterElems = settledFrame?.elements ?: a11y.screenElements()
@@ -2900,7 +2948,7 @@ class AgentEngine(
                                 if (waitLeft > 0L) Thread.sleep(waitLeft)
                             }
                             val sSeqNow = a11y.currentUiSeq()
-                            val sPkgNow = PilotAccessibilityService.currentPackage
+                            val sPkgNow = activePackage()
                             val sPkgDrifted = sPkgNow.isNotBlank() && sPkgNow != sPrevPkg
                             val sCollision = if (sSeqNow != sGlideSeq && !sPkgDrifted && nextEl.label.isNotBlank()) {
                                 PageBatchSweeper.isWrongSweepTargetCollision(nextEl, a11y.nodeTextAt(sxPx, syPx), sweepRunSeed.role)
@@ -2929,8 +2977,8 @@ class AgentEngine(
                             Thread.sleep(65L - sSettleMs)
                         }
                         val sLiveSeq = a11y.currentUiSeq()
-                        val sFrame = sSettle.frame?.takeIf { it.seq == sLiveSeq && it.pkg == PilotAccessibilityService.currentPackage }
-                        val sAfterPkg = sFrame?.pkg ?: PilotAccessibilityService.currentPackage
+                        val sFrame = sSettle.frame?.takeIf { it.seq == sLiveSeq && it.pkg == activePackage() }
+                        val sAfterPkg = sFrame?.pkg ?: activePackage()
                         val sAfterElems = sFrame?.elements ?: a11y.screenElements()
                         val sAfterSig = TrainingContext.signature(sAfterElems)
                         val sReflect = ActionReflector.reflect(nextAction, sPrevPkg, sAfterPkg, sPrevElems, sAfterElems, sRes.ok)
@@ -3117,7 +3165,7 @@ class AgentEngine(
                             val waitLeft = PointerMotion.remainingWaitMs(bGlideMs, System.currentTimeMillis() - bGlideStartAt, fastPath = true)
                             if (waitLeft > 0L) Thread.sleep(waitLeft)
                             val bSeqNow = a11y.currentUiSeq()
-                            val bPkgNow = PilotAccessibilityService.currentPackage
+                            val bPkgNow = activePackage()
                             val bPkgDrifted = prevPkgForBatch.isNotBlank() && bPkgNow.isNotBlank() && bPkgNow != prevPkgForBatch
                             val bCollision = if (bSeqNow != bGlideStartSeq && !bPkgDrifted && regroundedNext.action in setOf("tap", "long_press") && nextTargetText.isNotBlank()) {
                                 ClickPrecisionGuard.isWrongTargetCollision(nextTargetText, a11y.nodeTextAt(bTargetPx, bTargetPy))
@@ -3149,8 +3197,8 @@ class AgentEngine(
                         val bSettleMs = (System.currentTimeMillis() - bSettleStart).coerceAtLeast(0L)
                         val bChanged = bSettle.changed
                         val bLiveSeq = a11y.currentUiSeq()
-                        val bFrame = bSettle.frame?.takeIf { it.seq == bLiveSeq && it.pkg == PilotAccessibilityService.currentPackage }
-                        val bAfterPkg = bFrame?.pkg ?: PilotAccessibilityService.currentPackage
+                        val bFrame = bSettle.frame?.takeIf { it.seq == bLiveSeq && it.pkg == activePackage() }
+                        val bAfterPkg = bFrame?.pkg ?: activePackage()
                         val bAfterElems = bFrame?.elements ?: a11y.screenElements()
                         val bAfterScreenSig = TrainingContext.signature(bAfterElems)
                         val bReflect = ActionReflector.reflect(
@@ -3320,6 +3368,9 @@ class AgentEngine(
             }
             overlay.setBubbleVisible(true)
             running.set(false)
+            activeTargetDisplayId = Display.DEFAULT_DISPLAY
+            PilotAccessibilityService.setTargetDisplay(Display.DEFAULT_DISPLAY)
+            overlay.hideBackgroundStopOverlay()
             overlay.hideMarker()
             overlay.hidePointer()
             overlay.hideTakeover()
@@ -3439,9 +3490,8 @@ class AgentEngine(
             } else {
                 Thread.sleep(50)
             }
-            if (PilotAccessibilityService.currentPackage != beforePkg &&
-                PilotAccessibilityService.currentPackage.isNotBlank()
-            ) return true
+            val pkgNow = activePackage()
+            if (pkgNow != beforePkg && pkgNow.isNotBlank()) return true
         }
         return false
     }
@@ -3559,7 +3609,7 @@ class AgentEngine(
         screenSig: String,
         compact: Boolean
     ): String {
-        val pkg = PilotAccessibilityService.currentPackage
+        val pkg = activePackage()
         val cap = if (compact) 8 else 24
         val spots = try {
             trainingStore.spotsFor(pkg, screenSig, goalQuery).take(cap)
@@ -3620,7 +3670,7 @@ class AgentEngine(
         if (!stealth()) overlay.onBubbleEvent(BubbleEvent.CONFIRM_NEEDED)
         val latch = CountDownLatch(1)
         var result = false
-        val pkg = PilotAccessibilityService.currentPackage
+        val pkg = activePackage()
         speak("অনুমতি লাগবে")
         val detail = buildString {
             if (targetText.isNotBlank()) append("বাটন/জায়গা: \"$targetText\"\n")
@@ -3675,7 +3725,8 @@ class AgentEngine(
         // card / takeover / password block already applies — Shizuku can
         // never bypass those gates.
         fun shizukuAllowed(): Boolean =
-            settings.shizukuControlEnabled &&
+            !isSecondaryTarget() &&
+                settings.shizukuControlEnabled &&
                 ShizukuGate.decide(
                     action = action,
                     goal = goal,
@@ -3692,11 +3743,11 @@ class AgentEngine(
                     val ty = ClickPrecisionGuard.normToPx(action.y, h)
                     val touchFirst = action.action == "long_press" ||
                         TapStrategy.preferTouchGesture(
-                            PilotAccessibilityService.currentPackage,
+                            activePackage(),
                             a11y.isInsideWebViewAt(tx, ty)
                         ) ||
                         AppExperienceMemory.shouldPreferTouchGesture(
-                            PilotAccessibilityService.currentPackage,
+                            activePackage(),
                             expectedElem?.resId.orEmpty(),
                             expectedElem?.label.orEmpty()
                         )

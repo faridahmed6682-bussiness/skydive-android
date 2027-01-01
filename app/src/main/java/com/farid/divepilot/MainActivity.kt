@@ -119,6 +119,30 @@ class MainActivity : ComponentActivity() {
         engine.onLiveFrameEvent = { reason, force ->
             sendLiveVisionSnapshot(reason, forceUserRequest = force)
         }
+        engine.onSecondaryDisplayFallback = { noticeBn ->
+            handleDisplayFallback(appCtx, noticeBn)
+        }
+        DisplayModeManager.registerDisplayListener(
+            context = appCtx,
+            isTaskRunning = {
+                engine.isRunning() || liveActive || WebRtcSessionController.state.value.phase.name == "ACTIVE"
+            },
+            onInvalidated = { noticeBn ->
+                handleDisplayFallback(appCtx, noticeBn)
+            }
+        )
+        engine.onSecondaryDisplayFallback = { noticeBn ->
+            handleDisplayFallback(appCtx, noticeBn)
+        }
+        DisplayModeManager.registerDisplayListener(
+            context = appCtx,
+            isTaskRunning = {
+                engine.isRunning() || liveActive || WebRtcSessionController.state.value.phase.name == "ACTIVE"
+            },
+            onInvalidated = { noticeBn ->
+                handleDisplayFallback(appCtx, noticeBn)
+            }
+        )
 
         AgentService.onStopAll = { stopAllBackground(appCtx) }
         SharedPointerHud.attach(overlay)
@@ -684,23 +708,62 @@ class MainActivity : ComponentActivity() {
             "Send quick chat command",
             cmdIntent
         )
+        val pauseAction = RemoteAction(
+            Icon.createWithResource(
+                this,
+                if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+            ),
+            PipActionPolicy.pauseLabel(paused),
+            PipActionPolicy.pauseDescription(paused),
+            pauseIntent
+        )
         val stopAction = RemoteAction(
             Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
             "STOP",
             "Stop DivePilot immediately",
             stopIntent
         )
+        val maxActions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            maxNumPictureInPictureActions
+        } else 4
+        val orderedActions = PipActionPolicy.buildActionOrder(maxActions).map { kind ->
+            when (kind) {
+                PipActionKind.VOICE -> voiceAction
+                PipActionKind.CHAT -> cmdAction
+                PipActionKind.PAUSE -> pauseAction
+                PipActionKind.STOP -> stopAction
+            }
+        }
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(16, 9))
-            .setActions(listOf(voiceAction, cmdAction, stopAction))
+            .setActions(orderedActions)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setSeamlessResizeEnabled(true)
         }
-        // Keep pause intent referenced for compatibility when toggled via in-PiP button
-        if (paused) {
-            // In-PiP Compose card also displays Resume clearly; RemoteActions stay focused on Voice, Chat, STOP.
-        }
         return builder.build()
+    }
+
+    private fun handleDisplayFallback(appCtx: android.content.Context, noticeBn: String) {
+        runOnUiThread {
+            if (isDestroyed || isFinishing) {
+                stopAllBackground(appCtx)
+                DisplayModeManager.fallbackToPip(noticeBn)
+                return@runOnUiThread
+            }
+            if (engine.isRunning() || liveActive || WebRtcSessionController.state.value.phase.name == "ACTIVE") {
+                stopAllBackground(appCtx)
+            } else {
+                PilotAccessibilityService.setTargetDisplay(android.view.Display.DEFAULT_DISPLAY)
+                overlay.hideBackgroundStopOverlay()
+            }
+            DisplayModeManager.fallbackToPip(noticeBn)
+            appendLog("⚠️ $noticeBn")
+            toast(noticeBn)
+            if (isActivityResumed && !isInPipState.value) {
+                enterPipMode()
+            }
+            refreshAllState()
+        }
     }
 
     private fun enterPipMode() {
@@ -739,10 +802,7 @@ class MainActivity : ComponentActivity() {
                 ACTION_PIP_VOICE -> handlePipVoiceToggle()
                 ACTION_PIP_COMMAND -> openTopPipCommandFromPip()
                 ACTION_PIP_STOP -> {
-                    DisplayModeManager.setPaused(false)
-                    WebRtcSessionController.stop()
-                    engine.stop()
-                    live?.stop()
+                    stopAllBackground(applicationContext)
                     refreshAllState()
                 }
             }
@@ -760,6 +820,10 @@ class MainActivity : ComponentActivity() {
         engine.speak = {}
         engine.onStepUpdate = { _, _, _, _ -> }
         engine.onFinished = { maybeStopAgentServiceBackground(appCtx) }
+        engine.onSecondaryDisplayFallback = { noticeBn ->
+            DisplayModeManager.fallbackToPip(noticeBn)
+            stopAllBackground(appCtx)
+        }
 
         live?.log = {}
         live?.onState = { active, _ ->
@@ -782,10 +846,12 @@ class MainActivity : ComponentActivity() {
 
         val sessionActive = engine.isRunning() || liveActive || live?.isActive() == true || trainingActive
         if (isFinishing && !sessionActive) {
+            DisplayModeManager.detachCallbacks(unregister = true)
             WebRtcSessionController.stop()
             live?.stop(); LiveVoiceService.stop(appCtx)
             engine.stop(clearCheckpoint = false)
             AgentService.stop(appCtx)
+            overlay.hideBackgroundStopOverlay()
             overlay.hideBubble()
             companion.hideAll()
             overlay.onBubbleTap = null
@@ -800,6 +866,7 @@ class MainActivity : ComponentActivity() {
             overlay.onStop = null
             retainedLive = null; retainedEngine = null; retainedOverlay = null
         } else {
+            DisplayModeManager.detachCallbacks(unregister = false)
             AgentService.onStopAll = { stopAllBackground(appCtx) }
             overlay.onStop = { stopAllBackground(appCtx) }
             bindOverlayCallbacks(appCtx = appCtx, overlay = overlay)
@@ -1925,7 +1992,12 @@ class MainActivity : ComponentActivity() {
         }
         // Day-1 zero-LLM direct shortcut: works even before Accessibility/API keys are set.
         if (resume == null && !hasFollowUpAction(g)) {
-            AppLauncher.tryDirectIntent(this, g)?.let { desc ->
+            val shortcutDisplayId = if (DisplayModeManager.state.value.effectiveMode == WorkDisplayMode.BACKGROUND) {
+                DisplayModeManager.activeSecondaryDisplayId()
+            } else {
+                android.view.Display.DEFAULT_DISPLAY
+            }
+            AppLauncher.tryDirectIntent(this, g, launchDisplayId = shortcutDisplayId)?.let { desc ->
                 TokenTracker.recordZeroLlmHit(1200L)
                 appendLog("⚡ Direct Intent: $desc")
                 refreshAllState()
@@ -1975,15 +2047,44 @@ class MainActivity : ComponentActivity() {
             return "Overlay অনুমতি নেই, ব্যবহারকারীকে দিতে বলো"
         }
         if (engine.isRunning()) return "আগের কাজ চলছে — আগে থামাতে হবে"
+        DisplayModeManager.refreshHardware(this)
+        val snap = DisplayModeManager.state.value
+        val targetDisplayId = if (snap.effectiveMode == WorkDisplayMode.BACKGROUND) {
+            val secId = snap.activeSecondaryDisplayId
+            if (secId == android.view.Display.DEFAULT_DISPLAY || snap.dexDetected ||
+                !DisplayModePolicy.supportsIsolatedSecondaryExecution(Build.VERSION.SDK_INT)
+            ) {
+                val notice = when {
+                    snap.dexDetected -> DisplayModePolicy.DEX_FALLBACK_MESSAGE_BN
+                    !DisplayModePolicy.supportsIsolatedSecondaryExecution(Build.VERSION.SDK_INT) ->
+                        DisplayModePolicy.API_UNSUPPORTED_FALLBACK_BN
+                    else -> DisplayModePolicy.SECONDARY_LAUNCH_FAILED_BN
+                }
+                DisplayModeManager.fallbackToPip(notice)
+                appendLog("⚠️ $notice")
+                toast(notice)
+                enterPipMode()
+                refreshAllState()
+                return notice
+            }
+            secId
+        } else {
+            android.view.Display.DEFAULT_DISPLAY
+        }
         if (settings.showBubble && !settings.stealthExecution) overlay.showBubble()
         AgentService.start(this, "কাজ চলছে")
-        val started = if (resume != null) engine.start(g, resume.history, resume.nextStep)
-        else engine.start(g)
+        val started = if (resume != null) {
+            engine.start(g, resume.history, resume.nextStep, targetDisplayId = targetDisplayId)
+        } else {
+            engine.start(g, targetDisplayId = targetDisplayId)
+        }
         if (!started) {
             maybeStopAgentService()
             return "আগের কাজ চলছে — আগে থামাতে হবে"
         }
-        if (DisplayModeManager.state.value.effectiveMode == WorkDisplayMode.PIP) {
+        if (targetDisplayId != android.view.Display.DEFAULT_DISPLAY) {
+            overlay.showBackgroundStopOverlay()
+        } else if (DisplayModeManager.state.value.effectiveMode == WorkDisplayMode.PIP) {
             enterPipMode()
         } else {
             moveTaskToBack(true)
@@ -2382,8 +2483,12 @@ class MainActivity : ComponentActivity() {
         }
 
         private fun stopAllBackground(appCtx: android.content.Context) {
+            DisplayModeManager.setPaused(false)
+            WebRtcSessionController.stop()
             retainedEngine?.stop()
             retainedLive?.stop()
+            PilotAccessibilityService.setTargetDisplay(android.view.Display.DEFAULT_DISPLAY)
+            retainedOverlay?.hideBackgroundStopOverlay()
             if (trainingActive) {
                 trainingActive = false
                 trainingGen.incrementAndGet()

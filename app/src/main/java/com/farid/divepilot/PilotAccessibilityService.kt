@@ -10,6 +10,8 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.hardware.display.DisplayManager
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -57,18 +59,30 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val eventDisplayId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            event?.displayId ?: Display.DEFAULT_DISPLAY
+        } else {
+            Display.DEFAULT_DISPLAY
+        }
         event?.packageName?.toString()?.let { pkg ->
             if (pkg.isNotBlank() && pkg != packageName && pkg != "com.android.systemui") {
-                if (pkg != currentPackage) currentActivity = ""
-                currentPackage = pkg
-                val pwdFocused = try { event.isPassword || focusedIsPassword() } catch (_: Exception) { false }
-                SharedCompanionBus.updatePrivacy(pkg, focusedIsPassword = pwdFocused)
+                displayPackages[eventDisplayId] = pkg
+                if (eventDisplayId == Display.DEFAULT_DISPLAY) {
+                    if (pkg != currentPackage) currentActivity = ""
+                    currentPackage = pkg
+                }
+                if (eventDisplayId == targetDisplayId || eventDisplayId == Display.DEFAULT_DISPLAY) {
+                    val pwdFocused = try { event.isPassword || focusedIsPassword() } catch (_: Exception) { false }
+                    SharedCompanionBus.updatePrivacy(pkg, focusedIsPassword = pwdFocused)
+                }
             }
         }
         val type = event?.eventType ?: 0
         if (type == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
-            val pwd = try { event?.isPassword == true || focusedIsPassword() } catch (_: Exception) { false }
-            SharedCompanionBus.updatePrivacy(currentPackage, focusedIsPassword = pwd)
+            if (eventDisplayId == targetDisplayId || eventDisplayId == Display.DEFAULT_DISPLAY) {
+                val pwd = try { event?.isPassword == true || focusedIsPassword() } catch (_: Exception) { false }
+                SharedCompanionBus.updatePrivacy(currentPackageFor(eventDisplayId), focusedIsPassword = pwd)
+            }
         }
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val evPkg = event?.packageName?.toString().orEmpty()
@@ -77,7 +91,9 @@ class PilotAccessibilityService : AccessibilityService() {
                 cls.isNotBlank() && !cls.startsWith("android.widget.") &&
                 !cls.startsWith("android.view.") && !cls.startsWith("androidx.appcompat.app.AlertDialog")
             ) {
-                currentActivity = cls.substringAfterLast('.').take(48)
+                if (eventDisplayId == Display.DEFAULT_DISPLAY) {
+                    currentActivity = cls.substringAfterLast('.').take(48)
+                }
             }
         }
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
@@ -103,7 +119,44 @@ class PilotAccessibilityService : AccessibilityService() {
         val (screenW, screenH) = realScreenSize()
         val x = (bounds.centerX() * 1000 / screenW).coerceIn(0, 1000)
         val y = (bounds.centerY() * 1000 / screenH).coerceIn(0, 1000)
-        listener(currentPackage, label, x, y)
+        listener(currentPackageFor(eventDisplayId), label, x, y)
+    }
+
+    /** Package name observed on the currently targeted display (never leaks default display on secondary). */
+    fun activePackage(): String = currentPackageFor(targetDisplayId)
+
+    private fun targetWindows(): List<AccessibilityWindowInfo> {
+        val targetId = targetDisplayId
+        if (targetId != Display.DEFAULT_DISPLAY) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                return try {
+                    windowsOnAllDisplays.get(targetId) ?: emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+            return emptyList()
+        }
+        return try {
+            windows ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun focusedInputOnTarget(): AccessibilityNodeInfo? {
+        if (targetDisplayId == Display.DEFAULT_DISPLAY) {
+            return findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }
+        fun walkFocused(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (node.isFocused && isEditableOrSettable(node)) return node
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walkFocused(child)?.let { return it }
+            }
+            return null
+        }
+        return candidateRoots().firstNotNullOfOrNull { walkFocused(it) }
     }
 
     /** Current Accessibility event sequence number for event-driven settle waits. */
@@ -181,9 +234,20 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     fun tap(x: Float, y: Float, longPress: Boolean = false, onDone: (Boolean) -> Unit) {
+        val targetId = targetDisplayId
+        if (targetId != Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onDone(false)
+            return
+        }
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0, if (longPress) 650 else 48)
-        val queued = dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(),
+        val builder = GestureDescription.Builder().apply {
+            if (targetId != Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setDisplayId(targetId)
+            }
+            addStroke(stroke)
+        }
+        val queued = dispatchGesture(builder.build(),
             object : GestureResultCallback() {
                 override fun onCompleted(g: GestureDescription?) = onDone(true)
                 override fun onCancelled(g: GestureDescription?) = onDone(false)
@@ -192,9 +256,20 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, onDone: (Boolean) -> Unit) {
+        val targetId = targetDisplayId
+        if (targetId != Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onDone(false)
+            return
+        }
         val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
         val stroke = GestureDescription.StrokeDescription(path, 0, 380)
-        val queued = dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(),
+        val builder = GestureDescription.Builder().apply {
+            if (targetId != Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setDisplayId(targetId)
+            }
+            addStroke(stroke)
+        }
+        val queued = dispatchGesture(builder.build(),
             object : GestureResultCallback() {
                 override fun onCompleted(g: GestureDescription?) = onDone(true)
                 override fun onCancelled(g: GestureDescription?) = onDone(false)
@@ -205,8 +280,10 @@ class PilotAccessibilityService : AccessibilityService() {
     private fun candidateRoots(screenH: Int = realScreenSize().second): List<AccessibilityNodeInfo> {
         val roots = ArrayList<AccessibilityNodeInfo>()
         val h = screenH
+        val targetId = targetDisplayId
         try {
-            windows?.sortedByDescending { it.layer }?.forEach { win ->
+            var topSecondaryPkg = ""
+            targetWindows().sortedByDescending { it.layer }.forEach { win ->
                 val root = win.root ?: return@forEach
                 val pkg = root.packageName?.toString().orEmpty()
                 val bounds = android.graphics.Rect()
@@ -219,12 +296,22 @@ class PilotAccessibilityService : AccessibilityService() {
                     windowHeightPx = bounds.height(),
                     screenHeightPx = h
                 )
-                if (include && roots.none { it == root }) roots.add(root)
+                if (include) {
+                    if (topSecondaryPkg.isEmpty() && pkg.isNotBlank() && pkg != "com.android.systemui") {
+                        topSecondaryPkg = pkg
+                    }
+                    if (roots.none { it == root }) roots.add(root)
+                }
+            }
+            if (targetId != Display.DEFAULT_DISPLAY && topSecondaryPkg.isNotEmpty()) {
+                displayPackages[targetId] = topSecondaryPkg
             }
         } catch (_: Exception) {}
-        rootInActiveWindow?.let { active ->
-            if (active.packageName?.toString() != packageName && roots.none { it == active }) {
-                roots.add(active)
+        if (targetId == Display.DEFAULT_DISPLAY) {
+            rootInActiveWindow?.let { active ->
+                if (active.packageName?.toString() != packageName && roots.none { it == active }) {
+                    roots.add(active)
+                }
             }
         }
         return roots
@@ -352,7 +439,7 @@ class PilotAccessibilityService : AccessibilityService() {
         val (_, screenH) = realScreenSize()
         if (screenH <= 0) return false to 1000
         try {
-            windows?.forEach { win ->
+            targetWindows().forEach { win ->
                 if (win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && win.root != null) {
                     val b = android.graphics.Rect()
                     win.getBoundsInScreen(b)
@@ -381,7 +468,7 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     fun enter(): Boolean {
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focused = focusedInputOnTarget()
         if (focused != null && android.os.Build.VERSION.SDK_INT >= 30) {
             if (focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) return true
         }
@@ -395,7 +482,7 @@ class PilotAccessibilityService : AccessibilityService() {
             val (w, h) = realScreenSize()
             val tx = btn.cx * w / 1000
             val ty = btn.cy * h / 1000
-            val touchFirst = TapStrategy.preferTouchGesture(currentPackage, isInsideWebViewAt(tx, ty))
+            val touchFirst = TapStrategy.preferTouchGesture(activePackage(), isInsideWebViewAt(tx, ty))
             if (!touchFirst && clickAt(tx, ty)) return
             val runTap = {
                 tap(tx.toFloat(), ty.toFloat(), longPress = false) { ok ->
@@ -413,7 +500,7 @@ class PilotAccessibilityService : AccessibilityService() {
 
     /** Move text cursor left/right on the focused editable node (never touches password fields). */
     fun moveCursor(delta: Int): Boolean {
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val focused = focusedInputOnTarget() ?: return false
         if (!focused.isEditable || isSensitiveField(focused)) return false
         val len = focused.text?.length ?: return false
         val cur = focused.textSelectionEnd.takeIf { it >= 0 } ?: len
@@ -427,7 +514,7 @@ class PilotAccessibilityService : AccessibilityService() {
 
     /** Delete one character (or selected range) on the focused editable node; never touches password fields. */
     fun deleteLastChar(): Boolean {
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val focused = focusedInputOnTarget() ?: return false
         if (!focused.isEditable || isSensitiveField(focused)) return false
         val raw = focused.text?.toString() ?: return false
         if (raw.isEmpty()) return false
@@ -461,7 +548,7 @@ class PilotAccessibilityService : AccessibilityService() {
 
     /** True when the focused field looks like a password/OTP/PIN field. */
     fun focusedIsPassword(): Boolean {
-        val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val node = focusedInputOnTarget() ?: return false
         return isSensitiveField(node)
     }
 
@@ -549,7 +636,7 @@ class PilotAccessibilityService : AccessibilityService() {
     }
 
     fun focusedInputText(): String? {
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
+        val focused = focusedInputOnTarget() ?: return null
         if (focused.isPassword || isSensitiveField(focused)) return null
         return readNonSensitiveInputText(focused)
     }
@@ -560,7 +647,7 @@ class PilotAccessibilityService : AccessibilityService() {
                 if (isEditableOrSettable(node)) return node
             }
         }
-        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { focused ->
+        focusedInputOnTarget()?.let { focused ->
             if (isEditableOrSettable(focused)) return focused
         }
         return candidateRoots().firstNotNullOfOrNull { findEditable(it) }
@@ -593,9 +680,10 @@ class PilotAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Step 2: Prefer DivePilot IME if active (clears its buffer + selection, then commits Unicode text)
+        // Step 2: Prefer DivePilot IME if active on the DEFAULT display only (never type into main screen IME during Background mode)
+        val allowIme = preferIme && targetDisplayId == Display.DEFAULT_DISPLAY
         val ime = DivePilotImeService.instance
-        if (preferIme && ime != null) {
+        if (allowIme && ime != null) {
             val imeSeq = currentUiSeq()
             if (ime.clearAndCommitAgentText(text)) {
                 awaitUiEvent(imeSeq, 90L)
@@ -629,7 +717,7 @@ class PilotAccessibilityService : AccessibilityService() {
     /** Set text on the focused editable node; falls back to clipboard ACTION_PASTE,
      *  then click-then-set on any visible editable node across active and popup windows. */
     fun typeText(text: String): Boolean {
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focused = focusedInputOnTarget()
         if (focused != null && isEditableOrSettable(focused)) {
             if (isSensitiveField(focused)) return false
             if (setTextOrPaste(focused, text)) return true
@@ -686,6 +774,18 @@ class PilotAccessibilityService : AccessibilityService() {
      * Password node text is never included.
      */
     fun realScreenSize(): Pair<Int, Int> {
+        val targetId = targetDisplayId
+        if (targetId != Display.DEFAULT_DISPLAY) {
+            val dm = getSystemService(DisplayManager::class.java)
+            val d = dm?.getDisplay(targetId)
+            if (d != null) {
+                val metrics = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION") d.getRealMetrics(metrics)
+                if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                    return metrics.widthPixels to metrics.heightPixels
+                }
+            }
+        }
         val wm = getSystemService(android.view.WindowManager::class.java)
         if (wm != null) {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -832,9 +932,9 @@ class PilotAccessibilityService : AccessibilityService() {
 
     fun screenFrame(limit: Int = 180, snapshotLimit: Int = 120): ScreenFrame {
         val seq = currentUiSeq()
-        val pkg = currentPackage
+        val pkg = activePackage()
         val elems = screenElements(limit)
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focused = focusedInputOnTarget()
         val focusedSig = if (focused != null && !focused.isPassword && !isSensitiveField(focused)) {
             "${focused.viewIdResourceName.orEmpty().substringAfterLast('/')}:${focused.text?.toString().orEmpty().take(120)}"
         } else ""
@@ -991,7 +1091,7 @@ class PilotAccessibilityService : AccessibilityService() {
      * inspired by Freedive. Returns null cleanly on pre-R devices, FLAG_SECURE screens, or OS
      * screenshot rate-limits so AgentEngine falls back to text-only mode without stalling.
      */
-    fun captureScreenshotBitmap(timeoutMs: Long = 650L): Bitmap? {
+    fun captureScreenshotBitmap(timeoutMs: Long = 650L, displayId: Int = targetDisplayId): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val now = System.currentTimeMillis()
         if (now - lastA11yShotMs < 350L) return null
@@ -1001,7 +1101,7 @@ class PilotAccessibilityService : AccessibilityService() {
         val outRef = AtomicReference<Bitmap?>(null)
         return try {
             takeScreenshot(
-                Display.DEFAULT_DISPLAY,
+                displayId,
                 screenshotExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
@@ -1048,8 +1148,10 @@ class PilotAccessibilityService : AccessibilityService() {
 
     companion object {
         @Volatile var instance: PilotAccessibilityService? = null
+        @Volatile var targetDisplayId: Int = Display.DEFAULT_DISPLAY
         @Volatile var currentPackage: String = ""
         @Volatile var currentActivity: String = ""
+        private val displayPackages = ConcurrentHashMap<Int, String>()
         @Volatile var trainingListener: ((String, String, Int, Int) -> Unit)? = null
         private val uiChangeSeq = AtomicLong(0L)
         private val uiChangeLock = Object()
@@ -1057,6 +1159,14 @@ class PilotAccessibilityService : AccessibilityService() {
             Thread(r, "divepilot-a11y-shot").apply { isDaemon = true }
         }
         @Volatile private var lastA11yShotMs = 0L
+
+        fun setTargetDisplay(displayId: Int) {
+            targetDisplayId = if (displayId > 0) displayId else Display.DEFAULT_DISPLAY
+        }
+
+        fun currentPackageFor(displayId: Int = targetDisplayId): String =
+            if (displayId == Display.DEFAULT_DISPLAY) currentPackage
+            else displayPackages[displayId].orEmpty()
 
         /** Build a compact semantic snapshot directly from already-collected elements (0 extra tree scans). */
         fun buildSnapshot(

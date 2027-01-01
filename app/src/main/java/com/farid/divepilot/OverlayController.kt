@@ -263,6 +263,7 @@ class OverlayController(private val context: Context) {
     private var cursorBar: LinearLayout? = null
     private var cursorBarParams: WindowManager.LayoutParams? = null
     private var floatingReplyStrip: android.widget.HorizontalScrollView? = null
+    private var backgroundStopView: TextView? = null
     private val topPipOverlay = TopPipOverlay(context)
     private val appSettings = Settings(context.applicationContext)
 
@@ -730,6 +731,84 @@ class OverlayController(private val context: Context) {
             statusPill = null
             statusText = null
             statusStopBtn = null
+        }
+    }
+
+    /**
+     * Always-visible bright red STOP overlay pinned to the DEFAULT (main) display while
+     * Background mode executes on a secondary display — stays visible even in stealth mode
+     * and during secondary-display screenshots.
+     */
+    fun showBackgroundStopOverlay() {
+        main.post {
+            if (!canDraw() || backgroundStopView != null) return@post
+            val stopBtn = TextView(context).apply {
+                text = "■ STOP"
+                setTextColor(Color.WHITE)
+                textSize = 18f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                gravity = Gravity.CENTER
+                minWidth = dp(148)
+                minHeight = dp(56)
+                setPadding(dp(24), dp(12), dp(24), dp(12))
+                elevation = dp(12).toFloat()
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(28).toFloat()
+                    setColor(Color.parseColor("#DC2626"))
+                    setStroke(dp(2), Color.parseColor("#FECACA"))
+                }
+                contentDescription = "সব কাজ থামান"
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    onStop?.invoke()
+                }
+            }
+            val p = params(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                focusable = false
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = dp(48)
+            }
+            var startY = 0
+            var touchStartY = 0f
+            var moved = false
+            stopBtn.setOnTouchListener { v, ev ->
+                when (ev.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startY = p.y
+                        touchStartY = ev.rawY
+                        moved = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = (touchStartY - ev.rawY).toInt()
+                        if (abs(dy) > dp(6)) moved = true
+                        if (moved) {
+                            p.y = (startY + dy).coerceAtLeast(dp(16))
+                            try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!moved) v.performClick()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            try {
+                wm.addView(stopBtn, p)
+                backgroundStopView = stopBtn
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun hideBackgroundStopOverlay() {
+        main.post {
+            backgroundStopView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+            backgroundStopView = null
         }
     }
 
