@@ -3,7 +3,6 @@
 -keep class com.farid.divepilot.CaptureService { *; }
 -keep class com.farid.divepilot.LiveVoiceService { *; }
 -keep class com.farid.divepilot.AgentService { *; }
--keep class com.farid.divepilot.McpBridgeService { *; }
 -keep class com.farid.divepilot.DivePilotImeService { *; }
 -keep class com.farid.divepilot.DivePilotTileService { *; }
 -keep class com.farid.divepilot.CompanionTrampolineActivity { *; }
@@ -31,6 +30,10 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Real WebRTC (io.getstream:stream-webrtc-android) JNI/reflection keep rules.
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**
 
 # Strip verbose/debug logs only in release APKs (preserves warnings & errors).
 -assumenosideeffects class android.util.Log {

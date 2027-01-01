@@ -4,25 +4,26 @@ package com.farid.divepilot
  * Pure JVM-testable security and privacy rules for DivePilot WebRTC Live Voice & Screen Streaming.
  *
  * Guarantees:
- * - WebRTC signaling/streaming is restricted strictly to DivePilot's own server or free model hosts.
- * - Password, OTP, bKash, and Nagad screens are NEVER streamed or sent as frames.
- * - Sensitive text (password/OTP/PIN/bKash/Nagad) is NEVER read aloud via voice.
- * - Microphone/camera sessions stay released unless explicitly active.
+ * - Zero hardcoded Render/MCP bridge signaling hosts.
+ * - Signaling connects ONLY to user-configured own HTTPS/WSS endpoint, localhost, or LAN.
+ * - Free public STUN servers only (no paid TURN servers or cards required).
+ * - Password, OTP, bKash, Nagad, Rocket, Upay, bank & PIN screens are NEVER streamed.
+ * - Sensitive text (password/OTP/PIN/banking) is NEVER read aloud via voice.
  */
 object WebRtcPolicy {
     const val STREAM_MAX_WIDTH = 720
-    const val STREAM_JPEG_QUALITY = 62
-    const val STREAM_MIN_INTERVAL_MS = 1_200L
+    const val STREAM_MIN_INTERVAL_MS = 350L
 
-    private val allowedServerHosts = setOf(
-        "website-builder-agent-1vp3.onrender.com",
-        "website-builder-worker-de86.onrender.com"
+    /** Free public STUN servers only — zero paid TURN or card-backed relay. */
+    val PUBLIC_STUN_SERVERS: List<String> = listOf(
+        "stun:stun.l.google.com:19302",
+        "stun:stun1.l.google.com:19302"
     )
 
     /**
-     * Allow WebRTC signaling ONLY to DivePilot's own configured server / bridge host
-     * or free-model endpoints (never arbitrary third-party hosts).
-     * Public endpoints must use wss:// or https://; ws:// / http:// only localhost/LAN.
+     * Allow WebRTC signaling ONLY to an explicitly user-configured HTTPS/WSS host
+     * or localhost/LAN (for local dev/self-hosted free signaling).
+     * Hardcoded Render MCP bridge hosts are NEVER trusted by default.
      */
     fun isAllowedSignalingEndpoint(rawUrl: String, configuredOwnHosts: Set<String> = emptySet()): Boolean {
         val raw = rawUrl.trim()
@@ -39,17 +40,27 @@ object WebRtcPolicy {
         val isLan = HostAllowlist.isLanIp(parsed.host) || HostAllowlist.isLanHostname(parsed.host)
         if (parsed.scheme != "https" && !isLocal && !isLan) return false
 
-        val ownNormalized = configuredOwnHosts.map { it.trim().lowercase().trimEnd('.') }.toSet()
-        return parsed.host in allowedServerHosts ||
-            parsed.host in ownNormalized ||
-            parsed.host.endsWith(".onrender.com") && parsed.host in ownNormalized ||
-            isLocal ||
-            isLan
+        val ownNormalized = configuredOwnHosts
+            .map { it.trim().lowercase().trimEnd('.') }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        return isLocal || isLan || parsed.host in ownNormalized
+    }
+
+    /** Convert an HTTP(S) signaling URL to its WS(S) counterpart; keep WS(S) unchanged. */
+    fun toWebSocketUrl(rawUrl: String): String {
+        val raw = rawUrl.trim()
+        return when {
+            raw.startsWith("https://", ignoreCase = true) -> "wss://" + raw.substring(8)
+            raw.startsWith("http://", ignoreCase = true) -> "ws://" + raw.substring(7)
+            else -> raw
+        }
     }
 
     /**
-     * Reuse strict MCP screenshot blocking rules so WebRTC screen streaming NEVER emits
-     * frames from password, OTP, bKash, or Nagad screens.
+     * Reuse strict banking/PIN/OTP/password blocking rules so WebRTC screen streaming
+     * NEVER emits frames from sensitive screens.
      */
     fun shouldBlockStreamFrame(
         pkg: String,
@@ -64,7 +75,7 @@ object WebRtcPolicy {
     )
 
     /**
-     * Ensure live voice NEVER reads aloud passwords, OTPs, PINs, or bKash/Nagad screen content.
+     * Ensure live voice NEVER reads aloud passwords, OTPs, PINs, or banking screen content.
      */
     fun sanitizeVoiceOutput(
         text: String,

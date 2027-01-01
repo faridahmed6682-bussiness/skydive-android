@@ -57,17 +57,11 @@ import com.farid.divepilot.ui.theme.PilotCyan
 import com.farid.divepilot.ui.theme.PilotEmerald
 import com.farid.divepilot.ui.theme.PilotMuted
 
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.runtime.collectAsState
-import com.farid.divepilot.McpBridgeClient
-import com.farid.divepilot.McpBridgeStatus
-
 @Composable
 fun SetupTab(
     state: DivePilotUiState,
     actions: DivePilotActions,
-    modifier: Modifier = Modifier,
-    onOpenMcpBridge: () -> Unit = {}
+    modifier: Modifier = Modifier
 ) {
     Column(
         modifier = modifier
@@ -475,11 +469,11 @@ fun SetupTab(
                     testTag = "setup_smooth_cursor_toggle"
                 )
                 SetupToggleRow(
-                    title = "MCP ভিজ্যুয়াল ওভারলে ও Micro-HUD",
-                    subtitle = "MCP / Cache ক্লিকেও Target-Lock, রিপল ও স্পিড পিল দেখাবে",
-                    checked = state.mcpVisualOverlayEnabled,
-                    onCheckedChange = actions.onMcpVisualOverlayChange,
-                    testTag = "setup_mcp_overlay_toggle"
+                    title = "ভিজ্যুয়াল পয়েন্টার ওভারলে ও Micro-HUD",
+                    subtitle = "ক্লিকের সময় Target-Lock, রিপল ও স্পিড পিল দেখাবে",
+                    checked = state.visualPointerOverlayEnabled,
+                    onCheckedChange = actions.onVisualPointerOverlayChange,
+                    testTag = "setup_pointer_overlay_toggle"
                 )
                 SetupToggleRow(
                     title = "মাইক্রো-হ্যাপটিক ক্লিক ফিডব্যাক",
@@ -652,18 +646,6 @@ fun SetupTab(
                 }
             }
         }
-
-        // MCP Bridge (Muse) entry card
-        val mcpSnap by McpBridgeClient.state.collectAsState()
-        SetupItemCard(
-            icon = Icons.Rounded.Link,
-            title = "MCP Bridge (Muse)",
-            subtitle = "অবস্থা: ${mcpSnap.status.labelBn} • ${mcpSnap.detail}",
-            ready = mcpSnap.status == McpBridgeStatus.ONLINE,
-            actionLabel = "খুলুন",
-            onAction = onOpenMcpBridge,
-            testTag = "setup_mcp_bridge_btn"
-        )
 
         // Samsung background tip
         Card(

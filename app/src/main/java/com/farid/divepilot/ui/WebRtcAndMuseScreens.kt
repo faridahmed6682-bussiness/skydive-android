@@ -21,7 +21,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -34,20 +38,26 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.farid.divepilot.McpActionCache
-import com.farid.divepilot.MuseHandoff
+import com.farid.divepilot.McpApprovalRequest
+import com.farid.divepilot.Settings
+import com.farid.divepilot.WebRtcPhase
+import com.farid.divepilot.WebRtcPolicy
+import com.farid.divepilot.WebRtcSessionController
 import com.farid.divepilot.ui.theme.CockpitBg
 import com.farid.divepilot.ui.theme.CockpitBorder
 import com.farid.divepilot.ui.theme.CockpitSurface
@@ -57,25 +67,37 @@ import com.farid.divepilot.ui.theme.PilotEmerald
 import com.farid.divepilot.ui.theme.PilotInk
 import com.farid.divepilot.ui.theme.PilotMuted
 import com.farid.divepilot.ui.theme.PilotOnAccent
+import com.farid.divepilot.ui.theme.PilotStopRed
 
 /**
- * Muse Prompt Handoff screen: opens the real Muse app or HTTPS page, copies prompt,
- * wakes MCP Bridge, and pastes/sends via Accessibility when enabled.
+ * Real WebRTC Live Voice & Screen streaming control screen backed by
+ * io.getstream:stream-webrtc-android (PeerConnection + JavaAudioDeviceModule + VideoTrack).
+ *
+ * Uses free public STUN servers only and connects strictly to a user-provided
+ * HTTPS/WSS (or localhost/LAN) signaling endpoint. No hardcoded keys or Render MCP bridge.
  */
 @Composable
-fun MuseHandoffScreen(
+fun WebRtcLiveScreen(
+    state: DivePilotUiState,
+    actions: DivePilotActions,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier,
-    initialPrompt: String = ""
+    modifier: Modifier = Modifier
 ) {
     BackHandler { onBack() }
     val context = LocalContext.current
-    var targetPkg by remember { mutableStateOf(MuseHandoff.getTargetPackage(context)) }
-    var targetUrl by remember { mutableStateOf(MuseHandoff.getTargetUrl(context)) }
-    var prompt by remember { mutableStateOf(initialPrompt) }
-    var statusMsg by remember { mutableStateOf("") }
-    var alwaysRouteMuse by remember { mutableStateOf(MuseHandoff.isAlwaysRouteThroughMuse(context)) }
-    var cacheCount by remember { mutableIntStateOf(McpActionCache.count(context)) }
+    val settings = remember { Settings(context) }
+    val rtcSnap by WebRtcSessionController.state.collectAsState()
+
+    var signalingUrl by remember { mutableStateOf(settings.webrtcSignalingUrl) }
+    var voiceEnabled by remember { mutableStateOf(settings.webrtcVoiceEnabled) }
+    var screenEnabled by remember { mutableStateOf(settings.webrtcScreenEnabled) }
+
+    val statusColor = when (rtcSnap.phase) {
+        WebRtcPhase.CONNECTED -> PilotEmerald
+        WebRtcPhase.CONNECTING -> PilotCyan
+        WebRtcPhase.BLOCKED, WebRtcPhase.ERROR -> PilotStopRed
+        WebRtcPhase.IDLE, WebRtcPhase.PAUSED -> PilotMuted
+    }
 
     Column(
         modifier = modifier
@@ -85,8 +107,68 @@ fun MuseHandoffScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SubScreenHeader("Send to Muse", onBack)
+        SubScreenHeader("WebRTC Live", onBack)
 
+        // Status Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CockpitSurface),
+            border = BorderStroke(1.dp, if (rtcSnap.connected) PilotEmerald else CockpitBorder),
+            shape = RoundedCornerShape(22.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                    Text(
+                        text = rtcSnap.phase.label,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = PilotInk,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.testTag("webrtc_status_label")
+                    )
+                }
+                Text(
+                    text = rtcSnap.statusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Frames sent: ${rtcSnap.framesSent}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (rtcSnap.framesSent > 0) PilotEmerald else PilotInk,
+                        modifier = Modifier.testTag("webrtc_frames_sent")
+                    )
+                    Text(
+                        text = "Blocked: ${rtcSnap.framesBlocked}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (rtcSnap.framesBlocked > 0) PilotStopRed else PilotMuted
+                    )
+                }
+                Text(
+                    text = "Mic track: ${if (rtcSnap.micActive) "Active (real AudioTrack)" else "Off"} • STUN: Public free only",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
+            }
+        }
+
+        // Controls Card
         Card(
             colors = CardDefaults.cardColors(containerColor = CockpitSurface),
             border = BorderStroke(1.dp, CockpitBorder),
@@ -98,135 +180,216 @@ fun MuseHandoffScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                OutlinedTextField(
+                    value = signalingUrl,
+                    onValueChange = {
+                        signalingUrl = it
+                        settings.webrtcSignalingUrl = it
+                    },
+                    label = { Text("Signaling URL (WSS / HTTPS / LAN)") },
+                    placeholder = { Text("wss://your-signaling-host/ws") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = PilotCyan,
+                        unfocusedBorderColor = CockpitBorder,
+                        focusedContainerColor = CockpitSurfaceHigh,
+                        unfocusedContainerColor = CockpitSurfaceHigh
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("webrtc_signaling_input")
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Always run tasks via Muse", style = MaterialTheme.typography.titleSmall, color = PilotInk)
-                        Text("Applies to voice & shortcuts. Home buttons always let you pick Own API or Muse.", style = MaterialTheme.typography.bodySmall, color = PilotMuted)
+                        Text("Mic Audio Track", style = MaterialTheme.typography.titleSmall, color = PilotInk)
+                        Text(
+                            text = if (state.micReady) "Real PeerConnection AudioTrack" else "Allow Microphone first",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
                     }
                     Switch(
-                        checked = alwaysRouteMuse,
-                        onCheckedChange = { enabled ->
-                            alwaysRouteMuse = enabled
-                            MuseHandoff.setAlwaysRouteThroughMuse(context, enabled)
+                        checked = voiceEnabled,
+                        onCheckedChange = {
+                            voiceEnabled = it
+                            settings.webrtcVoiceEnabled = it
+                            if (it && !state.micReady) actions.onRequestMic()
                         },
-                        modifier = Modifier.testTag("muse_always_route_toggle")
+                        modifier = Modifier.testTag("webrtc_voice_toggle")
                     )
-                }
-                Text(
-                    "Uses your real Muse account (no API keys or cookie scraping). DivePilot checks Action Cache for safe repeat tasks, otherwise opens Muse, pastes your prompt, and wakes MCP Bridge.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PilotMuted
-                )
-                OutlinedTextField(
-                    value = prompt,
-                    onValueChange = { prompt = it },
-                    label = { Text("Prompt for Muse") },
-                    placeholder = { Text("Open YouTube and search highlights") },
-                    minLines = 3,
-                    shape = RoundedCornerShape(18.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PilotCyan,
-                        unfocusedBorderColor = CockpitBorder,
-                        focusedContainerColor = CockpitSurfaceHigh,
-                        unfocusedContainerColor = CockpitSurfaceHigh
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("muse_prompt_input")
-                )
-                OutlinedTextField(
-                    value = targetPkg,
-                    onValueChange = { targetPkg = it },
-                    label = { Text("Muse app package (optional)") },
-                    placeholder = { Text("com.example.muse") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(18.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PilotCyan,
-                        unfocusedBorderColor = CockpitBorder,
-                        focusedContainerColor = CockpitSurfaceHigh,
-                        unfocusedContainerColor = CockpitSurfaceHigh
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("muse_package_input")
-                )
-                OutlinedTextField(
-                    value = targetUrl,
-                    onValueChange = { targetUrl = it },
-                    label = { Text("Muse HTTPS URL fallback") },
-                    placeholder = { Text("https://muse.ai") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(18.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PilotCyan,
-                        unfocusedBorderColor = CockpitBorder,
-                        focusedContainerColor = CockpitSurfaceHigh,
-                        unfocusedContainerColor = CockpitSurfaceHigh
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("muse_url_input")
-                )
-
-                Button(
-                    onClick = {
-                        MuseHandoff.saveTarget(context, targetPkg, targetUrl)
-                        MuseHandoff.sendPromptToMuse(context, prompt) { res ->
-                            statusMsg = res.message
-                            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PilotCyan,
-                        contentColor = PilotOnAccent
-                    ),
-                    shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("muse_send_btn")
-                ) {
-                    Icon(Icons.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Open Muse & Send", fontWeight = FontWeight.SemiBold)
-                }
-
-                if (statusMsg.isNotBlank()) {
-                    Text(statusMsg, style = MaterialTheme.typography.bodySmall, color = PilotEmerald)
                 }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Action Cache: $cacheCount plan(s)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = PilotMuted
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            McpActionCache.clear(context)
-                            cacheCount = 0
-                            Toast.makeText(context, "Action Cache cleared", Toast.LENGTH_SHORT).show()
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Screen Video Track", style = MaterialTheme.typography.titleSmall, color = PilotInk)
+                        Text(
+                            text = if (state.captureReady) "MediaProjection active • sensitive screens blocked" else "Start Screen capture first",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PilotMuted
+                        )
+                    }
+                    Switch(
+                        checked = screenEnabled,
+                        onCheckedChange = {
+                            screenEnabled = it
+                            settings.webrtcScreenEnabled = it
+                            if (it && !state.captureReady) actions.onStartCapture()
                         },
-                        shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, CockpitBorder),
+                        modifier = Modifier.testTag("webrtc_screen_toggle")
+                    )
+                }
+
+                if (!WebRtcSessionController.isActive()) {
+                    Button(
+                        onClick = {
+                            settings.webrtcSignalingUrl = signalingUrl.trim()
+                            val ok = WebRtcSessionController.start(
+                                context = context,
+                                rawSignalingUrl = signalingUrl,
+                                enableVoice = voiceEnabled,
+                                enableScreenStream = screenEnabled
+                            )
+                            if (!ok) {
+                                Toast.makeText(
+                                    context,
+                                    WebRtcSessionController.state.value.statusMessage,
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PilotCyan,
+                            contentColor = PilotOnAccent
+                        ),
+                        shape = RoundedCornerShape(22.dp),
                         modifier = Modifier
-                            .height(48.dp)
-                            .testTag("muse_clear_cache_btn")
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("webrtc_start_btn")
                     ) {
-                        Text("Clear cache", color = PilotInk)
+                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Connect WebRTC", fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                if (rtcSnap.paused) WebRtcSessionController.resume()
+                                else WebRtcSessionController.pause()
+                            },
+                            shape = RoundedCornerShape(22.dp),
+                            border = BorderStroke(1.dp, CockpitBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("webrtc_pause_btn")
+                        ) {
+                            Icon(
+                                if (rtcSnap.paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                contentDescription = null,
+                                tint = PilotInk,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (rtcSnap.paused) "Resume" else "Pause", color = PilotInk)
+                        }
+                        Button(
+                            onClick = { WebRtcSessionController.stop() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PilotStopRed,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("webrtc_stop_btn")
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("STOP", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
+
+                Text(
+                    text = "Privacy: Password, OTP, bKash, Nagad, Rocket, Upay, bank & PIN screens are never sent. Frames sent counts only frames delivered while CONNECTED. Free STUN: ${WebRtcPolicy.PUBLIC_STUN_SERVERS.joinToString()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PilotMuted
+                )
             }
         }
     }
+}
+
+/**
+ * Local in-app approval dialog for sensitive banking/payment actions (zero MCP networking).
+ */
+@Composable
+fun McpApprovalDialog(
+    request: McpApprovalRequest,
+    onApprove: () -> Unit,
+    onDeny: () -> Unit,
+    onAllowSession: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDeny,
+        containerColor = CockpitSurfaceHigh,
+        title = {
+            Text(
+                text = request.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = PilotInk
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(request.detail, style = MaterialTheme.typography.bodySmall, color = PilotMuted)
+                Text(
+                    text = "App: ${request.pkg.ifBlank { "unknown" }} • জবাব না দিলে বাতিল হবে",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PilotCyan
+                )
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onAllowSession,
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("10m Allow", color = PilotInk)
+                }
+                Button(
+                    onClick = onApprove,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PilotCyan,
+                        contentColor = PilotOnAccent
+                    ),
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("Allow Once")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDeny,
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text("Deny", color = PilotStopRed)
+            }
+        }
+    )
 }
 
 @Composable

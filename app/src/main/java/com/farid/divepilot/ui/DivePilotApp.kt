@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.farid.divepilot.DisplayModeManager
 import com.farid.divepilot.McpApprovalCoordinator
+import com.farid.divepilot.WebRtcSessionController
 import com.farid.divepilot.WorkDisplayMode
 import com.farid.divepilot.ui.theme.CockpitBg
 import com.farid.divepilot.ui.theme.CockpitSurfaceHigh
@@ -67,8 +68,7 @@ fun DivePilotApp(
     onEnterPip: () -> Unit = {},
     onTogglePause: () -> Unit = {},
     onToggleVoice: () -> Unit = {},
-    onOpenCommand: () -> Unit = {},
-    onSendToMuseQuick: (String) -> Unit = {}
+    onOpenCommand: () -> Unit = {}
 ) {
     DivePilotTheme {
         val context = LocalContext.current
@@ -86,6 +86,7 @@ fun DivePilotApp(
                 onOpenCommand = onOpenCommand,
                 onStop = {
                     DisplayModeManager.setPaused(false)
+                    WebRtcSessionController.stop()
                     actions.onStopAll()
                 }
             )
@@ -115,11 +116,9 @@ fun DivePilotApp(
                             actions = actions,
                             onOpenSettings = { destination = SettingsDestination.SETTINGS_HUB },
                             onOpenModels = { destination = SettingsDestination.MODELS },
-                            onOpenMuse = { destination = SettingsDestination.MUSE_HANDOFF },
-                            onOpenMcpBridge = { destination = SettingsDestination.MCP_BRIDGE },
+                            onOpenWebRtc = { destination = SettingsDestination.WEBRTC_LIVE },
                             onEnterPip = onEnterPip,
                             onOpenDisplayPicker = { showDisplayPicker = true },
-                            onSendToMuseQuick = onSendToMuseQuick,
                             modifier = constrained
                         )
 
@@ -143,21 +142,15 @@ fun DivePilotApp(
                             actions = actions,
                             onOpenSettings = { destination = SettingsDestination.SETTINGS_HUB },
                             onOpenModels = { destination = SettingsDestination.MODELS },
-                            onOpenMuse = { destination = SettingsDestination.MUSE_HANDOFF },
-                            onOpenMcpBridge = { destination = SettingsDestination.MCP_BRIDGE },
+                            onOpenWebRtc = { destination = SettingsDestination.WEBRTC_LIVE },
                             onEnterPip = onEnterPip,
                             onOpenDisplayPicker = { showDisplayPicker = true },
-                            onSendToMuseQuick = onSendToMuseQuick,
                             modifier = constrained
                         )
 
-                        SettingsDestination.MUSE_HANDOFF -> MuseHandoffScreen(
-                            initialPrompt = state.goalText,
-                            onBack = { destination = SettingsDestination.SETTINGS_HUB },
-                            modifier = constrained
-                        )
-
-                        SettingsDestination.MCP_BRIDGE -> McpBridgeScreen(
+                        SettingsDestination.WEBRTC_LIVE -> WebRtcLiveScreen(
+                            state = state,
+                            actions = actions,
                             onBack = { destination = SettingsDestination.SETTINGS_HUB },
                             modifier = constrained
                         )
@@ -174,7 +167,6 @@ fun DivePilotApp(
                                 SetupTab(
                                     state = state,
                                     actions = actions,
-                                    onOpenMcpBridge = { destination = SettingsDestination.MCP_BRIDGE },
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -293,8 +285,8 @@ private fun OnboardingDialog(onFinish: () -> Unit) {
                 )
                 OnboardingStep(
                     icon = Icons.Rounded.Mic,
-                    title = "2. Voice, PiP & Muse MCP",
-                    detail = "Use On screen or PiP while working, or send prompts directly to Muse with MCP Bridge."
+                    title = "2. Voice, PiP & WebRTC",
+                    detail = "Use On screen or PiP while working, with your own API keys and real WebRTC live sessions."
                 )
                 OnboardingStep(
                     icon = Icons.Rounded.Security,

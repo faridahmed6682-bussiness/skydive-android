@@ -49,7 +49,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.farid.divepilot.DisplayModeManager
-import com.farid.divepilot.McpBridgeClient
+import com.farid.divepilot.WebRtcSessionController
 import com.farid.divepilot.ui.theme.CockpitBg
 import com.farid.divepilot.ui.theme.CockpitBorder
 import com.farid.divepilot.ui.theme.CockpitSurface
@@ -62,8 +62,7 @@ enum class SettingsDestination {
     HOME,
     SETTINGS_HUB,
     DISPLAY_PIP,
-    MUSE_HANDOFF,
-    MCP_BRIDGE,
+    WEBRTC_LIVE,
     PHONE_CONTROL,
     SKILLS_MEMORY,
     MODELS
@@ -85,7 +84,7 @@ fun SettingsHubScreen(
     BackHandler { onBack() }
     val context = LocalContext.current
     val displaySnap by DisplayModeManager.state.collectAsState()
-    val mcpSnap by McpBridgeClient.state.collectAsState()
+    val rtcSnap by WebRtcSessionController.state.collectAsState()
 
     Column(
         modifier = modifier
@@ -135,18 +134,12 @@ fun SettingsHubScreen(
             testTag = "settings_display_pip_row"
         )
         SettingsRowCard(
-            icon = Icons.Rounded.Send,
-            title = "Send to Muse",
-            subtitle = "Open Muse & paste prompt, then run via MCP",
-            onClick = { onNavigate(SettingsDestination.MUSE_HANDOFF) },
-            testTag = "settings_muse_row"
-        )
-        SettingsRowCard(
-            icon = Icons.Rounded.Link,
-            title = "MCP Bridge",
-            subtitle = "Status: ${mcpSnap.status.labelBn} • Render FastMCP",
-            onClick = { onNavigate(SettingsDestination.MCP_BRIDGE) },
-            testTag = "settings_mcp_row"
+            icon = Icons.Rounded.GraphicEq,
+            title = "WebRTC Live",
+            subtitle = "${rtcSnap.phase.label} • ${rtcSnap.framesSent} frames sent",
+            subtitlePositive = rtcSnap.connected,
+            onClick = { onNavigate(SettingsDestination.WEBRTC_LIVE) },
+            testTag = "settings_webrtc_row"
         )
         SettingsRowCard(
             icon = Icons.Rounded.PhoneAndroid,

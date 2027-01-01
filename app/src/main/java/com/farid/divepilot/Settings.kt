@@ -622,9 +622,18 @@ class Settings(context: Context) {
     var hapticClickEnabled: Boolean
         get() = prefs.getBoolean("hapticClickEnabled", true)
         set(v) = prefs.edit().putBoolean("hapticClickEnabled", v).apply()
-    var mcpVisualOverlayEnabled: Boolean
-        get() = prefs.getBoolean("mcpVisualOverlayEnabled", true)
-        set(v) = prefs.edit().putBoolean("mcpVisualOverlayEnabled", v).apply()
+    var visualPointerOverlayEnabled: Boolean
+        get() = prefs.getBoolean("visualPointerOverlayEnabled", prefs.getBoolean("mcpVisualOverlayEnabled", true))
+        set(v) = prefs.edit().putBoolean("visualPointerOverlayEnabled", v).apply()
+    var webrtcSignalingUrl: String
+        get() = prefs.getString("webrtcSignalingUrl", "") ?: ""
+        set(v) = prefs.edit().putString("webrtcSignalingUrl", v.trim()).apply()
+    var webrtcVoiceEnabled: Boolean
+        get() = prefs.getBoolean("webrtcVoiceEnabled", true)
+        set(v) = prefs.edit().putBoolean("webrtcVoiceEnabled", v).apply()
+    var webrtcScreenEnabled: Boolean
+        get() = prefs.getBoolean("webrtcScreenEnabled", false)
+        set(v) = prefs.edit().putBoolean("webrtcScreenEnabled", v).apply()
     var topPipOverlayEnabled: Boolean
         get() = prefs.getBoolean("topPipOverlayEnabled", false)
         set(v) = prefs.edit().putBoolean("topPipOverlayEnabled", v).apply()

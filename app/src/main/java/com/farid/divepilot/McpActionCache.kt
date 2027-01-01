@@ -567,8 +567,7 @@ object McpActionCache {
     fun replayCached(
         context: Context,
         plan: CachedActionPlan,
-        slotValue: String = "",
-        executor: McpBridgeToolExecutor = McpBridgeToolExecutor(context)
+        slotValue: String = ""
     ): JSONObject {
         if (!replaying.compareAndSet(false, true)) {
             return JSONObject().put("status", "failed").put("error", "Replay already running")
@@ -578,46 +577,15 @@ object McpActionCache {
             for (s in plan.steps) {
                 val baseArgs = try { JSONObject(s.argsJson) } catch (_: Exception) { JSONObject() }
                 val stepArgs = McpTemplateMatcher.hydrateArgs(baseArgs, slotValue)
-                // If step has a semantic locator and is a tap without explicit text, attach semantic hints.
-                val effectiveTool = if (s.tool == "tap" && s.semantic != null && s.semantic.label.isNotBlank()) {
-                    stepArgs.put("text", s.semantic.label)
-                    "tap_by_text"
-                } else {
-                    s.tool
-                }
-                s.semantic?.let { sem ->
-                    stepArgs.put("_semanticResId", sem.resId)
-                    stepArgs.put("_semanticKind", sem.kind)
-                    stepArgs.put("_semanticZone", sem.zone)
-                    stepArgs.put("_semanticCx", sem.cx)
-                    stepArgs.put("_semanticCy", sem.cy)
-                    if (sem.iconDHash.isNotBlank()) stepArgs.put("_semanticIconDHash", sem.iconDHash)
-                }
-                stepArgs.put("_cacheReplay", true)
-                stepsArr.put(JSONObject().put("tool", effectiveTool).put("args", stepArgs))
+                stepsArr.put(JSONObject().put("tool", s.tool).put("args", stepArgs))
             }
-            val startMs = System.currentTimeMillis()
-            SharedPointerHud.showStatusPill(context, "⚡ Cache • ${plan.steps.size} steps", showStop = true)
-            val res = executor.execute(
-                "batch_actions",
-                JSONObject()
-                    .put("steps", stepsArr)
-                    .put("stop_on_error", true)
-                    .put("observe_after", true)
-            )
-            val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val ok = res.optString("status") == "success"
-            if (ok) {
-                markSuccess(context, plan.key)
-                SharedPointerHud.showStatusPill(
-                    context,
-                    PointerSpringPhysics.formatHudPill(elapsedMs, "Cache", "${plan.steps.size} steps"),
-                    showStop = false
-                )
-            } else {
-                markFailure(context, plan.key)
-            }
-            res.put("cacheHit", true).put("cacheKey", plan.key).put("elapsedMs", elapsedMs)
+            JSONObject()
+                .put("status", "disabled")
+                .put("error", "Remote MCP Bridge সরানো হয়েছে — অ্যাপের নিজস্ব API/Voice দিয়ে কাজ চালান")
+                .put("cacheHit", false)
+                .put("cacheKey", plan.key)
+                .put("preparedSteps", stepsArr.length())
+                .put("elapsedMs", 0L)
         } finally {
             replaying.set(false)
         }

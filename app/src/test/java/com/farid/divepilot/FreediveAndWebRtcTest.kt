@@ -98,48 +98,104 @@ class FreediveAndWebRtcTest {
         assertFalse(DisplayModePolicy.looksLikeDexDisplayName("Simulated Display 720p"))
     }
 
-    // ---- MuseHandoffPolicy tests ----
+    // ---- WebRtcPolicy tests (Render MCP bridge removed, free STUN only) ----
 
     @Test
-    fun musePromptValidation_rejectsEmptyAndClampsLongPrompt() {
-        assertFalse(MuseHandoffPolicy.validatePrompt("   ").ok)
-        val long = "a".repeat(MuseHandoffPolicy.MAX_PROMPT_LENGTH + 250)
-        val res = MuseHandoffPolicy.validatePrompt(long)
-        assertTrue(res.ok)
-        assertEquals(MuseHandoffPolicy.MAX_PROMPT_LENGTH, res.prompt.length)
-    }
-
-    @Test
-    fun museUrlSanitizer_allowsHttpsOnly() {
-        assertEquals("https://muse.ai", MuseHandoffPolicy.sanitizeMuseUrl(" https://muse.ai "))
-        assertEquals("", MuseHandoffPolicy.sanitizeMuseUrl("http://muse.ai"))
-        assertEquals("", MuseHandoffPolicy.sanitizeMuseUrl("javascript:alert(1)"))
-        assertEquals("", MuseHandoffPolicy.sanitizeMuseUrl(""))
-    }
-
-    // ---- WebRtcPolicy tests ----
-
-    @Test
-    fun webrtcAllowlist_allowsOwnServersAndRejectsThirdPartyOrPlainPublicHttp() {
-        assertTrue(
+    fun webrtcAllowlist_rejectsDefaultRenderHostAndAllowsConfiguredOrLocal() {
+        // Hardcoded Render MCP bridge host must NOT be trusted without explicit user config.
+        assertFalse(
             WebRtcPolicy.isAllowedSignalingEndpoint("https://website-builder-agent-1vp3.onrender.com")
         )
         assertTrue(
             WebRtcPolicy.isAllowedSignalingEndpoint(
-                "wss://my-divepilot-bridge.onrender.com/ws",
-                configuredOwnHosts = setOf("my-divepilot-bridge.onrender.com")
+                "wss://my-own-signaling.example.com/ws",
+                configuredOwnHosts = setOf("my-own-signaling.example.com")
             )
         )
         assertTrue(WebRtcPolicy.isAllowedSignalingEndpoint("ws://127.0.0.1:8080/ws"))
+        assertTrue(WebRtcPolicy.isAllowedSignalingEndpoint("ws://192.168.1.15:8080/ws"))
         assertFalse(WebRtcPolicy.isAllowedSignalingEndpoint("wss://evil.example.com/ws"))
-        assertFalse(WebRtcPolicy.isAllowedSignalingEndpoint("ws://website-builder-agent-1vp3.onrender.com/ws"))
-        assertFalse(WebRtcPolicy.isAllowedSignalingEndpoint("http://my-bridge.onrender.com"))
+        assertFalse(WebRtcPolicy.isAllowedSignalingEndpoint("ws://my-own-signaling.example.com/ws", setOf("my-own-signaling.example.com")))
+        assertFalse(WebRtcPolicy.isAllowedSignalingEndpoint("http://my-own-signaling.example.com", setOf("my-own-signaling.example.com")))
     }
 
     @Test
-    fun webrtcScreenFrame_blocksPasswordOtpBkashNagadAndAllowsNormalApp() {
+    fun webrtcStunServers_useFreePublicStunOnlyNoTurn() {
+        assertTrue(WebRtcPolicy.PUBLIC_STUN_SERVERS.isNotEmpty())
+        assertTrue(WebRtcPolicy.PUBLIC_STUN_SERVERS.all { it.startsWith("stun:") })
+        assertTrue(WebRtcPolicy.PUBLIC_STUN_SERVERS.none { it.startsWith("turn:") || it.startsWith("turns:") })
+    }
+
+    @Test
+    fun webrtcToWebSocketUrl_convertsHttpAndHttpsProperly() {
+        assertEquals("wss://example.com/ws", WebRtcPolicy.toWebSocketUrl("https://example.com/ws"))
+        assertEquals("ws://127.0.0.1:8080/ws", WebRtcPolicy.toWebSocketUrl("http://127.0.0.1:8080/ws"))
+        assertEquals("wss://example.com/sig", WebRtcPolicy.toWebSocketUrl("wss://example.com/sig"))
+    }
+
+    @Test
+    fun webrtcNv21Converter_encodesValidPixelsAndClampsOddDimensions() {
+        val pixels = IntArray(5 * 5) { 0xFFFFFFFF.toInt() }
+        val frame = WebRtcFrameConverter.argbToNv21(pixels, 5, 5)
+        assertNotNull(frame)
+        assertEquals(4, frame!!.width)
+        assertEquals(4, frame.height)
+        assertEquals(4 * 4 * 3 / 2, frame.data.size)
+
+        assertNull(WebRtcFrameConverter.argbToNv21(IntArray(1), 1, 1))
+        assertNull(WebRtcFrameConverter.argbToNv21(IntArray(2), 4, 4))
+    }
+
+    @Test
+    fun webrtcTelemetryPolicy_neverCountsFakeFrames() {
+        assertTrue(
+            WebRtcTelemetryPolicy.shouldCountFrameSent(
+                peerConnected = true,
+                paused = false,
+                blocked = false,
+                frameEmittedToSource = true
+            )
+        )
+        assertFalse(
+            WebRtcTelemetryPolicy.shouldCountFrameSent(
+                peerConnected = false,
+                paused = false,
+                blocked = false,
+                frameEmittedToSource = true
+            )
+        )
+        assertFalse(
+            WebRtcTelemetryPolicy.shouldCountFrameSent(
+                peerConnected = true,
+                paused = true,
+                blocked = false,
+                frameEmittedToSource = true
+            )
+        )
+        assertFalse(
+            WebRtcTelemetryPolicy.shouldCountFrameSent(
+                peerConnected = true,
+                paused = false,
+                blocked = true,
+                frameEmittedToSource = true
+            )
+        )
+        assertFalse(
+            WebRtcTelemetryPolicy.shouldCountFrameSent(
+                peerConnected = true,
+                paused = false,
+                blocked = false,
+                frameEmittedToSource = false
+            )
+        )
+    }
+
+    @Test
+    fun webrtcScreenFrame_blocksPasswordOtpBkashNagadRocketUpayAndAllowsNormalApp() {
         assertNotNull(WebRtcPolicy.shouldBlockStreamFrame("com.bKash.customerapp", false, false))
         assertNotNull(WebRtcPolicy.shouldBlockStreamFrame("com.konasl.nagad", false, false))
+        assertNotNull(WebRtcPolicy.shouldBlockStreamFrame("com.dbbl.rocket", false, false))
+        assertNotNull(WebRtcPolicy.shouldBlockStreamFrame("bd.com.upay.customer", false, false))
         assertNotNull(WebRtcPolicy.shouldBlockStreamFrame("com.example.app", hasPasswordField = true, hasOtpSignal = false))
         assertNotNull(WebRtcPolicy.shouldBlockStreamFrame("com.example.app", hasPasswordField = false, hasOtpSignal = true))
         assertNull(

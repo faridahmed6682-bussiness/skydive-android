@@ -178,9 +178,8 @@ object PointerSpringPhysics {
 }
 
 /**
- * Shared thread-safe bus so AgentEngine, McpBridgeToolExecutor, McpActionCache,
- * and MuseHandoff all drive the exact same OverlayController cursor, Target-Lock,
- * Micro-HUD pill, Abort Countdown, and Top-Docked PiP Bar.
+ * Shared thread-safe bus so AgentEngine and local actions drive the exact same
+ * OverlayController cursor, Target-Lock, Micro-HUD pill, Abort Countdown, and Top-Docked PiP Bar.
  */
 object SharedPointerHud {
     @Volatile private var ref: WeakReference<OverlayController>? = null
@@ -200,9 +199,9 @@ object SharedPointerHud {
         }
     }
 
-    private fun shouldShowMcpVisuals(context: Context): Boolean {
+    private fun shouldShowVisuals(context: Context): Boolean {
         val s = Settings(context.applicationContext)
-        return s.mcpVisualOverlayEnabled && !s.stealthExecution
+        return s.visualPointerOverlayEnabled && !s.stealthExecution
     }
 
     fun showMcpTargetAndGlide(
@@ -217,7 +216,7 @@ object SharedPointerHud {
         mode: PointerMode = PointerMode.ARROW,
         highRisk: Boolean = false
     ): Long {
-        if (!shouldShowMcpVisuals(context)) return 0L
+        if (!shouldShowVisuals(context)) return 0L
         val ov = get(context) ?: return 0L
         if (!ov.canDraw()) return 0L
         ov.setPointerMode(mode)
@@ -228,7 +227,7 @@ object SharedPointerHud {
     }
 
     fun clickPulse(context: Context, px: Int, py: Int, clearLockAfterMs: Long = 260L) {
-        if (!shouldShowMcpVisuals(context)) return
+        if (!shouldShowVisuals(context)) return
         val ov = get(context) ?: return
         if (!ov.canDraw()) return
         ov.pointerClick(px, py)
@@ -237,7 +236,7 @@ object SharedPointerHud {
 
     fun showStatusPill(context: Context, text: String, showStop: Boolean = true) {
         val s = Settings(context.applicationContext)
-        if (s.stealthExecution || !s.mcpVisualOverlayEnabled) return
+        if (s.stealthExecution || !s.visualPointerOverlayEnabled) return
         val ov = get(context) ?: return
         if (!ov.canDraw()) return
         ov.showStatus(text, showStop = showStop)
@@ -246,7 +245,7 @@ object SharedPointerHud {
 
     fun showAbortCountdownIfRisky(context: Context, label: String, durationMs: Long = 1500L): Boolean {
         val s = Settings(context.applicationContext)
-        if (!s.confirmCountdownEnabled || s.stealthExecution || !s.mcpVisualOverlayEnabled) return true
+        if (!s.confirmCountdownEnabled || s.stealthExecution || !s.visualPointerOverlayEnabled) return true
         if (!PointerSpringPhysics.isHighRiskConfirmLabel(label)) return true
         val ov = get(context) ?: return true
         if (!ov.canDraw()) return true
@@ -254,7 +253,7 @@ object SharedPointerHud {
     }
 
     fun setMode(context: Context, mode: PointerMode) {
-        if (!shouldShowMcpVisuals(context)) return
+        if (!shouldShowVisuals(context)) return
         get(context)?.setPointerMode(mode)
     }
 }

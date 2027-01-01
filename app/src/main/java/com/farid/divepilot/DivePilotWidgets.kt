@@ -163,8 +163,8 @@ object DivePilotWidgets {
                 views.setOnClickPendingIntent(id, trampolinePendingIntent(context, rc, act))
             }
         }
-        val bridgeOnline = McpBridgeClient.state.value.status == McpBridgeStatus.ONLINE
-        views.setTextViewText(R.id.skill_btn_bridge, if (bridgeOnline) "🟢" else "⚡")
+        val rtcConnected = WebRtcSessionController.state.value.connected
+        views.setTextViewText(R.id.skill_btn_bridge, if (rtcConnected) "●" else "↗")
         views.setOnClickPendingIntent(
             R.id.skill_btn_bridge,
             trampolinePendingIntent(context, 220, CompanionTrampolineActivity.ACTION_BRIDGE_TOGGLE)

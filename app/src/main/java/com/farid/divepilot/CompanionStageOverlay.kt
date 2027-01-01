@@ -897,7 +897,7 @@ class CompanionStageOverlay(private val context: Context) {
 
 /**
  * Shared thread-safe bus connecting MainActivity, OverlayController,
- * PilotAccessibilityService, GeminiLiveClient, and McpBridgeToolExecutor
+ * PilotAccessibilityService and GeminiLiveClient
  * to the single Skydive Cat Dual-Overlay.
  */
 object SharedCompanionBus {

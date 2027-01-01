@@ -86,13 +86,6 @@ jobs:
       - name: Remove temporary keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/release.keystore"
-      - name: Verify MCP bridge server syntax & tests
-        run: |
-          python3 -m venv "${RUNNER_TEMP}/mcp-venv"
-          "${RUNNER_TEMP}/mcp-venv/bin/pip" install --upgrade pip
-          "${RUNNER_TEMP}/mcp-venv/bin/pip" install -r server/requirements.txt
-          "${RUNNER_TEMP}/mcp-venv/bin/python" -m py_compile server/server.py
-          PYTHONPATH=server "${RUNNER_TEMP}/mcp-venv/bin/python" -m unittest discover -s server -p "test_*.py" -v
       - name: Publish release
         if: github.event_name == 'push'
         env:
@@ -102,7 +95,7 @@ jobs:
           ls -la divepilot-release.apk
           gh release create "v1.2.${{ github.run_number }}" divepilot-release.apk \
             --title "DivePilot v1.2.${{ github.run_number }}" \
-            --notes "DivePilot APK: Freedive-style UI, Secondary display + PiP Pause/STOP, Muse prompt handoff, hardened MCP Bridge (approval gates, TOCTOU, kill-switch, screenshot blocks), fail-closed Agent verification, and Gemini Live." || \
+            --notes "DivePilot APK: Real WebRTC (Stream WebRTC Android: PeerConnection, JavaAudioDeviceModule, MediaProjection NV21 frames, public STUN only, privacy blocks), Muse MCP completely removed, Secondary display + PiP Pause/STOP, fail-closed Agent verification, and Gemini Live." || \
           gh release upload "v1.2.${{ github.run_number }}" divepilot-release.apk --clobber
       - name: Job summary on failure
         if: failure()

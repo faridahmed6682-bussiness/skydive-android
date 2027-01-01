@@ -9,16 +9,43 @@ import org.junit.Test
 
 class SecurityAuditFixesTest {
 
-    // ---- 1. Fake WebRTC removed ----
+    // ---- 1. Real WebRTC installed & Muse MCP completely removed ----
     @Test
-    fun fakeWebRtcController_isRemoved() {
-        val loaded = try {
+    fun realWebRtcController_andOrgWebRtc_exist() {
+        val rtcController = try {
             Class.forName("com.farid.divepilot.WebRtcSessionController")
-            true
         } catch (_: ClassNotFoundException) {
-            false
+            null
         }
-        assertFalse("Fake WebRtcSessionController must not exist", loaded)
+        val peerConnection = try {
+            Class.forName("org.webrtc.PeerConnection")
+        } catch (_: ClassNotFoundException) {
+            null
+        }
+        assertNotNull("Real WebRtcSessionController must exist", rtcController)
+        assertNotNull("Real org.webrtc.PeerConnection library must be on classpath", peerConnection)
+    }
+
+    @Test
+    fun museMcpBridgeClasses_areCompletelyRemoved() {
+        val removedClasses = listOf(
+            "com.farid.divepilot.McpBridgeClient",
+            "com.farid.divepilot.McpBridgeService",
+            "com.farid.divepilot.McpBridgeSettingsStore",
+            "com.farid.divepilot.McpBridgeToolExecutor",
+            "com.farid.divepilot.McpProToolHandlers",
+            "com.farid.divepilot.MuseHandoff",
+            "com.farid.divepilot.ui.McpBridgeScreenKt"
+        )
+        for (name in removedClasses) {
+            val loaded = try {
+                Class.forName(name)
+                true
+            } catch (_: ClassNotFoundException) {
+                false
+            }
+            assertFalse("Removed MCP/Muse class must not exist: $name", loaded)
+        }
     }
 
     // ---- 2. High-risk tap self-retry disabled ----

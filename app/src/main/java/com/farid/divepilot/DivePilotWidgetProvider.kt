@@ -44,17 +44,16 @@ class DivePilotWidgetProvider : AppWidgetProvider() {
 
         private fun buildViews(context: Context): RemoteViews {
             val views = RemoteViews(context.packageName, R.layout.widget_divepilot)
-            val timing = McpTimingStats.snapshot()
-            val bridgeOn = McpBridgeClient.state.value.status == McpBridgeStatus.ONLINE
+            val rtcSnap = WebRtcSessionController.state.value
+            val rtcActive = rtcSnap.connected
             val statusText = when {
                 AgentService.instance != null -> context.getString(R.string.quick_tile_running)
-                timing.count > 0 -> "⚡ ${"%.1fs".format(java.util.Locale.US, timing.lastMs / 1000.0)} • ${if (bridgeOn) "Bridge ON" else timing.lastTier}"
-                PilotAccessibilityService.instance != null ->
-                    if (bridgeOn) "🟢 Bridge ON • প্রস্তুত" else context.getString(R.string.quick_tile_ready)
+                rtcActive -> "WebRTC Live • ${rtcSnap.framesSent} frames"
+                PilotAccessibilityService.instance != null -> context.getString(R.string.quick_tile_ready)
                 else -> context.getString(R.string.quick_tile_setup)
             }
             views.setTextViewText(R.id.widget_status, statusText)
-            views.setTextViewText(R.id.widget_btn_bridge, if (bridgeOn) "🟢 On" else "⚡ Bridge")
+            views.setTextViewText(R.id.widget_btn_bridge, if (rtcActive) "● Live" else "Open")
 
             views.setOnClickPendingIntent(R.id.widget_btn_voice, DivePilotWidgets.voicePendingIntent(context, 43))
             views.setOnClickPendingIntent(

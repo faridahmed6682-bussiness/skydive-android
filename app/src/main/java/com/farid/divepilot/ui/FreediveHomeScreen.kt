@@ -75,9 +75,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.farid.divepilot.DisplayModeManager
 import com.farid.divepilot.DisplayModePolicy
-import com.farid.divepilot.McpBridgeClient
-import com.farid.divepilot.McpBridgeStatus
 import com.farid.divepilot.R
+import com.farid.divepilot.WebRtcSessionController
 import com.farid.divepilot.WorkDisplayMode
 import com.farid.divepilot.ui.theme.CockpitBg
 import com.farid.divepilot.ui.theme.CockpitBorder
@@ -103,16 +102,14 @@ fun FreediveHomeScreen(
     actions: DivePilotActions,
     onOpenSettings: () -> Unit,
     onOpenModels: () -> Unit,
-    onOpenMuse: () -> Unit,
-    onOpenMcpBridge: () -> Unit,
+    onOpenWebRtc: () -> Unit,
     onEnterPip: () -> Unit,
     onOpenDisplayPicker: () -> Unit,
-    onSendToMuseQuick: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val displaySnap by DisplayModeManager.state.collectAsState()
-    val mcpSnap by McpBridgeClient.state.collectAsState()
+    val rtcSnap by WebRtcSessionController.state.collectAsState()
 
     val greeting = remember {
         when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
@@ -122,7 +119,7 @@ fun FreediveHomeScreen(
         }
     }
 
-    val isBusy = state.running || state.liveActive
+    val isBusy = state.running || state.liveActive || rtcSnap.connected || WebRtcSessionController.isActive()
     val modelPillLabel = remember(state.model, state.hasServerPairing) {
         val m = state.model.trim()
         when {
@@ -156,17 +153,6 @@ fun FreediveHomeScreen(
                         contentDescription = "Menu",
                         tint = PilotInk,
                         modifier = Modifier.size(22.dp)
-                    )
-                }
-                IconButton(
-                    onClick = onOpenMuse,
-                    modifier = Modifier.testTag("home_muse_share_btn")
-                ) {
-                    Icon(
-                        Icons.Rounded.Share,
-                        contentDescription = "Send to Muse",
-                        tint = PilotInk,
-                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -286,70 +272,40 @@ fun FreediveHomeScreen(
             )
             Spacer(Modifier.height(14.dp))
 
-            // Quick status / Muse handoff pill
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // Real WebRTC live status chip (connected/disconnected + real framesSent count)
+            val rtcDesc = stringResource(R.string.home_webrtc_desc)
+            Surface(
+                onClick = onOpenWebRtc,
+                color = CockpitSurface,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, if (rtcSnap.connected) PilotEmerald else CockpitBorder),
+                modifier = Modifier
+                    .height(48.dp)
+                    .semantics { contentDescription = rtcDesc }
+                    .testTag("home_webrtc_chip")
             ) {
-                Surface(
-                    onClick = onOpenMcpBridge,
-                    color = CockpitSurface,
-                    shape = RoundedCornerShape(22.dp),
-                    border = BorderStroke(1.dp, CockpitBorder),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("home_mcp_chip")
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (mcpSnap.status == McpBridgeStatus.ONLINE) PilotEmerald
-                                    else PilotMuted
-                                )
-                        )
-                        Text(
-                            text = if (mcpSnap.status == McpBridgeStatus.ONLINE) "MCP Online" else "MCP Bridge",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = PilotInk
-                        )
-                    }
-                }
-                Surface(
-                    onClick = {
-                        if (state.goalText.isNotBlank()) onSendToMuseQuick(state.goalText)
-                        else onOpenMuse()
-                    },
-                    color = CockpitSurface,
-                    shape = RoundedCornerShape(22.dp),
-                    border = BorderStroke(1.dp, CockpitBorder),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("home_muse_chip")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = null,
-                            tint = PilotCyan,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Ask Muse",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = PilotInk
-                        )
-                    }
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (rtcSnap.connected) PilotEmerald else PilotMuted)
+                    )
+                    Text(
+                        text = if (rtcSnap.connected) {
+                            "WebRTC Connected • ${rtcSnap.framesSent} frames"
+                        } else {
+                            "WebRTC ${rtcSnap.phase.label} • ${rtcSnap.framesSent} frames"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = PilotInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -391,7 +347,8 @@ fun FreediveHomeScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = {
-                                    DisplayModeManager.togglePaused()
+                                    val nowPaused = DisplayModeManager.togglePaused()
+                                    WebRtcSessionController.setPaused(nowPaused)
                                 },
                                 shape = RoundedCornerShape(22.dp),
                                 border = BorderStroke(1.dp, CockpitBorder),
@@ -444,6 +401,7 @@ fun FreediveHomeScreen(
                 Button(
                     onClick = {
                         DisplayModeManager.setPaused(false)
+                        WebRtcSessionController.stop()
                         actions.onStopAll()
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -569,87 +527,42 @@ fun FreediveHomeScreen(
                 }
             }
 
-            // Dual Action Row: Run with Own API (left) vs Send to Muse (right)
+            // Single Action Button: Run with Own API (Muse MCP removed)
             val ownApiDesc = stringResource(R.string.home_run_own_api_desc)
-            val sendMuseDesc = stringResource(R.string.home_send_to_muse_desc)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Button(
+                onClick = {
+                    actions.onStartGoalLocal(state.goalText)
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = PilotCyan,
+                    contentColor = PilotOnAccent
+                ),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .semantics { contentDescription = ownApiDesc }
+                    .testTag("home_send_api_btn")
             ) {
-                Button(
-                    onClick = {
-                        actions.onStartGoalLocal(state.goalText)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PilotCyan,
-                        contentColor = PilotOnAccent
-                    ),
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .semantics { contentDescription = ownApiDesc }
-                        .testTag("home_send_api_btn")
-                ) {
-                    Icon(
-                        Icons.Rounded.ArrowUpward,
-                        contentDescription = null,
-                        tint = PilotOnAccent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.home_run_own_api),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        if (state.goalText.isNotBlank()) onSendToMuseQuick(state.goalText)
-                        else onOpenMuse()
-                    },
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = CockpitSurface,
-                        contentColor = PilotInk
-                    ),
-                    border = BorderStroke(1.dp, PilotCyan.copy(alpha = 0.55f)),
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .semantics { contentDescription = sendMuseDesc }
-                        .testTag("home_send_muse_btn")
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = null,
-                        tint = PilotCyan,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.home_send_to_muse),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Icon(
+                    Icons.Rounded.ArrowUpward,
+                    contentDescription = null,
+                    tint = PilotOnAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.home_run_own_api),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             // Minimal caption
-            val museFirst by com.farid.divepilot.MuseHandoff.alwaysRouteFlow(context).collectAsState()
             Text(
-                text = if (museFirst) {
-                    "Mode: ${displaySnap.effectiveMode.label} • Voice: Muse • Buttons: Choose"
-                } else {
-                    "Mode: ${displaySnap.effectiveMode.label} • Own API or Muse MCP"
-                },
+                text = "Mode: ${displaySnap.effectiveMode.label} • Own API • WebRTC: ${rtcSnap.phase.label}",
                 style = MaterialTheme.typography.labelSmall,
                 color = PilotMuted,
                 maxLines = 1,

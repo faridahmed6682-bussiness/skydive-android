@@ -56,16 +56,13 @@ class CompanionTrampolineActivity : Activity() {
                     return
                 }
                 ACTION_BRIDGE_TOGGLE -> {
-                    val snap = McpBridgeClient.state.value
-                    if (snap.status == McpBridgeStatus.ONLINE || snap.status == McpBridgeStatus.CONNECTING) {
-                        McpBridgeService.stop(appCtx)
-                        McpBridgeClient.disconnect()
-                        toastMain(appCtx, "MCP Bridge বন্ধ করা হয়েছে")
-                    } else {
-                        val started = McpBridgeService.start(appCtx)
-                        toastMain(appCtx, if (started) "MCP Bridge চালু হচ্ছে…" else "আগে Bridge URL সেট করুন")
-                    }
-                    DivePilotWidgets.refreshAll(appCtx)
+                    try {
+                        appCtx.startActivity(
+                            Intent(appCtx, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    } catch (_: Exception) {}
                     return
                 }
                 ACTION_RUN_SKILL -> {
@@ -83,17 +80,7 @@ class CompanionTrampolineActivity : Activity() {
                         toastMain(appCtx, "নিরাপত্তার কারণে ব্যাংক/পেমেন্ট স্কিল উইজেট থেকে সরাসরি চলে না")
                         return
                     }
-                    if (PilotAccessibilityService.instance == null) {
-                        toastMain(appCtx, "আগে Setup থেকে Accessibility চালু করুন")
-                        return
-                    }
-                    Thread {
-                        val res = McpActionCache.replayCached(appCtx, plan)
-                        val ok = res.optString("status") == "success"
-                        if (ok) CompanionPetStore.recordTaskDone(appCtx)
-                        toastMain(appCtx, if (ok) "⚡ হয়ে গেছে (${res.optLong("elapsedMs", 0L)}ms)" else "স্কিল চালানো যায়নি")
-                        DivePilotWidgets.refreshAll(appCtx)
-                    }.apply { name = "widget-skill-run"; isDaemon = true; start() }
+                    toastMain(appCtx, "Remote MCP Bridge সরানো হয়েছে — অ্যাপ খুলে Own API দিয়ে চালান")
                     return
                 }
             }

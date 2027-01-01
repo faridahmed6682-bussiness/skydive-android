@@ -478,14 +478,7 @@ class MainActivity : ComponentActivity() {
                 onEnterPip = { enterPipMode() },
                 onTogglePause = { togglePauseAll() },
                 onToggleVoice = { handlePipVoiceToggle() },
-                onOpenCommand = { openTopPipCommandFromPip() },
-                onSendToMuseQuick = { prompt ->
-                    appendLog("🚀 Muse-এ পাঠানো হচ্ছে: ${SecretMasker.maskShort(prompt, 48)}")
-                    MuseHandoff.sendPromptToMuse(this, prompt) { res ->
-                        appendLog("🤖 Muse: ${res.message}")
-                        toast(res.message)
-                    }
-                }
+                onOpenCommand = { openTopPipCommandFromPip() }
             )
         }
 
@@ -587,7 +580,6 @@ class MainActivity : ComponentActivity() {
         isActivityResumed = true
         DisplayModeManager.refreshHardware(this)
         refreshAllState()
-        McpBridgeClient.autoWakeAndConnectIfConfigured(applicationContext)
         // Stealth wins over the bubble toggle: no floating chrome at all.
         if (settings.showBubble && !settings.stealthExecution && overlay.canDraw()) {
             overlay.showBubble()
@@ -651,6 +643,7 @@ class MainActivity : ComponentActivity() {
 
     private fun togglePauseAll() {
         DisplayModeManager.togglePaused()
+        WebRtcSessionController.setPaused(DisplayModeManager.state.value.paused)
         updatePipParamsIfNeeded()
     }
 
@@ -737,7 +730,7 @@ class MainActivity : ComponentActivity() {
                 DisplayModeManager.fallbackToPip(noticeBn)
                 return@runOnUiThread
             }
-            if (engine.isRunning() || liveActive) {
+            if (engine.isRunning() || liveActive || WebRtcSessionController.isActive()) {
                 stopAllBackground(appCtx)
             } else {
                 PilotAccessibilityService.setTargetDisplay(android.view.Display.DEFAULT_DISPLAY)
@@ -868,15 +861,15 @@ class MainActivity : ComponentActivity() {
     private fun buildActions() = DivePilotActions(
         onGoalChange = { txt ->
             updateState { it.copy(goalText = txt) }
-            val now = System.currentTimeMillis()
-            if (txt.trim().length >= 3 && now - lastTypingPrewarmMs > 20_000L) {
-                lastTypingPrewarmMs = now
-                McpBridgeClient.autoWakeAndConnectIfConfigured(applicationContext)
-            }
         },
         onStartGoal = { goal -> startGoal(goal) },
         onStartGoalLocal = { goal -> startGoal(goal, forceLocalApi = true) },
-        onStopAll = { engine.stop(); live?.stop(); refreshAllState() },
+        onStopAll = {
+            WebRtcSessionController.stop()
+            engine.stop()
+            live?.stop()
+            refreshAllState()
+        },
         onVoiceTap = { startListening() },
         onToggleLive = { toggleLive() },
         onResumeCheckpoint = {
@@ -1430,9 +1423,9 @@ class MainActivity : ComponentActivity() {
             settings.hapticClickEnabled = enabled
             updateState { it.copy(hapticClickEnabled = enabled) }
         },
-        onMcpVisualOverlayChange = { enabled ->
-            settings.mcpVisualOverlayEnabled = enabled
-            updateState { it.copy(mcpVisualOverlayEnabled = enabled) }
+        onVisualPointerOverlayChange = { enabled ->
+            settings.visualPointerOverlayEnabled = enabled
+            updateState { it.copy(visualPointerOverlayEnabled = enabled) }
         },
         onTopPipOverlayChange = { enabled ->
             settings.topPipOverlayEnabled = enabled
@@ -1571,7 +1564,7 @@ class MainActivity : ComponentActivity() {
                 stealthExecution = settings.stealthExecution,
                 smoothCursorEnabled = settings.smoothCursorEnabled,
                 hapticClickEnabled = settings.hapticClickEnabled,
-                mcpVisualOverlayEnabled = settings.mcpVisualOverlayEnabled,
+                visualPointerOverlayEnabled = settings.visualPointerOverlayEnabled,
                 topPipOverlayEnabled = settings.topPipOverlayEnabled,
                 confirmCountdownEnabled = settings.confirmCountdownEnabled,
                 companionEnabled = settings.companionEnabled,
@@ -1966,15 +1959,6 @@ class MainActivity : ComponentActivity() {
                 }.apply { name = "chrome-voice-cmd"; isDaemon = true; start() }
                 return "ক্রোমে কাজ শুরু হয়েছে…"
             }
-        }
-        // Route goals through Muse when enabled, unless user explicitly tapped the Own API button.
-        if (resume == null && !forceLocalApi && MuseHandoff.isAlwaysRouteThroughMuse(this)) {
-            appendLog("🚀 Muse-এ পাঠানো হচ্ছে: ${SecretMasker.maskShort(g, 48)}")
-            MuseHandoff.sendPromptToMuse(this, g) { res ->
-                appendLog("🤖 Muse: ${res.message}")
-                toast(res.message)
-            }
-            return "Muse-এ পাঠানো হয়েছে"
         }
         // Day-1 zero-LLM direct shortcut: works even before Accessibility/API keys are set.
         if (resume == null && !hasFollowUpAction(g)) {
@@ -2470,6 +2454,7 @@ class MainActivity : ComponentActivity() {
 
         private fun stopAllBackground(appCtx: android.content.Context) {
             DisplayModeManager.setPaused(false)
+            WebRtcSessionController.stop()
             retainedEngine?.stop()
             retainedLive?.stop()
             PilotAccessibilityService.setTargetDisplay(android.view.Display.DEFAULT_DISPLAY)

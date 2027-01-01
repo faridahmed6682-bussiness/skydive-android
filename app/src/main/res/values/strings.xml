@@ -6,15 +6,15 @@
     <string name="quick_tile_ready">ভয়েস শুরু</string>
     <string name="quick_tile_running">চলছে…</string>
     <string name="quick_tile_setup">Setup বাকি</string>
-    <string name="widget_description">এক ট্যাপে ভয়েস, বিড়াল আদর ও Bridge কন্ট্রোল</string>
+    <string name="widget_description">এক ট্যাপে ভয়েস, বিড়াল আদর ও অ্যাপ কন্ট্রোল</string>
     <string name="cat_widget_title">স্কাইডাইভ বিড়াল</string>
     <string name="cat_widget_desc">লিভিং বিড়াল উইজেট: লাভ আর্ট, নাচ, আদর ও ভয়েস</string>
     <string name="skills_widget_title">DivePilot স্কিল বার</string>
-    <string name="skills_widget_desc">১-সেকেন্ড ফাস্ট স্কিল, Bridge টগল ও STOP বাটন</string>
+    <string name="skills_widget_desc">দ্রুত অ্যাকশন, অ্যাপ ও STOP বাটন</string>
     <string name="widget_voice_desc">ভয়েস শুরু করুন</string>
     <string name="widget_pet_desc">বিড়ালকে আদর দিন</string>
     <string name="widget_feed_desc">মাছ খাওয়ান ও আদর দিন</string>
-    <string name="widget_bridge_desc">MCP Bridge চালু বা বন্ধ করুন</string>
+    <string name="widget_bridge_desc">DivePilot খুলুন</string>
     <string name="widget_skill_desc">দ্রুত স্কিল চালান</string>
     <string name="shortcut_heart_short">লাভ আর্ট</string>
     <string name="shortcut_heart_long">হোম স্ক্রিনে লাভ আর্ট</string>
@@ -28,7 +28,7 @@
     <string name="ime_subtype_label">Bangla / English + AI Chat</string>
     <string name="widget_btn_voice_label">🎙 Voice</string>
     <string name="widget_btn_pet_label">🐾 Pet</string>
-    <string name="widget_btn_bridge_label">⚡ Bridge</string>
+    <string name="widget_btn_bridge_label">↗ Open</string>
     <string name="cat_widget_default_title">Skydive Cat</string>
     <string name="cat_widget_default_bubble">খেলা করবে? 🐾</string>
     <string name="cat_widget_avatar_emoji">😻</string>
@@ -42,7 +42,7 @@
     <string name="skill_btn_music_label">🎵 গান</string>
     <string name="skill_btn_stop_label">STOP</string>
     <string name="home_run_own_api">Own API</string>
-    <string name="home_send_to_muse">Send to Muse</string>
     <string name="home_run_own_api_desc">Run goal using your own API key</string>
-    <string name="home_send_to_muse_desc">Send prompt directly to Muse</string>
+    <string name="home_webrtc_label">WebRTC</string>
+    <string name="home_webrtc_desc">Open real WebRTC live session settings</string>
 </resources>
