@@ -27,15 +27,22 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
         run: |
           missing=""
           [ -z "$KEYSTORE_BASE64" ] && missing="$missing ANDROID_KEYSTORE_BASE64"
           [ -z "$KEYSTORE_PASSWORD" ] && missing="$missing ANDROID_KEYSTORE_PASSWORD"
           [ -z "$KEY_ALIAS" ] && missing="$missing ANDROID_KEY_ALIAS"
           [ -z "$KEY_PASSWORD" ] && missing="$missing ANDROID_KEY_PASSWORD"
+          [ -z "$CERT_SHA256" ] && missing="$missing ANDROID_CERT_SHA256"
           if [ -n "$missing" ]; then
             echo "::error::Missing GitHub Secrets required for consistent release signing:$missing"
             echo "Missing secrets:$missing" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          NORM_CERT="$(echo "$CERT_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          if ! echo "$NORM_CERT" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::ANDROID_CERT_SHA256 secret is not a 64-hex SHA-256 fingerprint — fail-closed signing verification refused!" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           KS_PATH="${RUNNER_TEMP}/release.keystore"
